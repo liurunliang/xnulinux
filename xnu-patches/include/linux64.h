@@ -163,6 +163,11 @@ void linux64_trust_cache_late_init(void);
 int linux64_amfi_off(void);
 /* osfmk/arm64/cswitch.s, sleh.c: user space while hosted */
 void linux64_el0_run(void *saved_state, unsigned long arg) __attribute__((noreturn));
+#if defined(__x86_64__)
+void linux64_x86_user_return(void) __attribute__((noreturn));
+struct thread;
+void *linux64_fpu_ensure(struct thread *thread);
+#endif
 struct thread;
 void linux64_el0_fpu_switch_out(struct thread *old);
 void linux64_el0_fpu_flush(struct thread *thread);

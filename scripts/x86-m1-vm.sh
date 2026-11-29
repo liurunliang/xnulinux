@@ -140,6 +140,23 @@ cp "$MACHO" "$INITDIR/lib/firmware/xnu/kernel.macho"
 
 TEST_MODE="${TEST_MODE:-m1}"
 XNU_EXTRA="${XNU_EXTRA:-}"
+HOSTDISK="${HOSTDISK:-}"
+
+# 2b. For TEST_MODE=m3, build the freestanding static x86_64 Mach-O /sbin/launchd if HOSTDISK not given.
+if [ "$TEST_MODE" = "m3" ] && [ -z "$HOSTDISK" ]; then
+  APPLE_LD="$ROOT/build/dvm/toolchains/linux-x86/toolchain/bin/x86_64-apple-darwin-ld"
+  [ -x "$APPLE_LD" ] || { echo "x86-m1-vm: missing $APPLE_LD (run scripts/x86-xnu-build-toolchain.py)" >&2; exit 1; }
+  echo "=== Building static x86_64 Mach-O /sbin/launchd for M3a ==="
+  clang -target x86_64-apple-macos15 -ffreestanding -fno-builtin -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -mno-red-zone -O2 \
+    -c "$ROOT/tests/x86-m1/m3_launchd.c" -o "$WORK/m3_launchd.o"
+  "$APPLE_LD" -arch x86_64 -static -e __start "$WORK/m3_launchd.o" -o "$WORK/launchd"
+  HOSTDISK="$WORK/launchd"
+fi
+
+if [ -n "$HOSTDISK" ]; then
+  cp "$HOSTDISK" "$INITDIR/lib/firmware/xnu/hostdisk.img"
+fi
 
 cat > "$INITDIR/init" <<EOF
 #!/bin/sh
@@ -161,7 +178,20 @@ if [ "\$RC" -ne 0 ]; then
   poweroff -f
 fi
 
-if [ "$TEST_MODE" = "m2" ]; then
+if [ "$TEST_MODE" = "m3" ]; then
+  echo "=== [2] M3a Ring 3 userspace boot test (mode=4 ram_mb=$CARVE_MB hostdisk=/lib/firmware/xnu/hostdisk.img $XNU_EXTRA) ==="
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB idle_max=500 \
+    hostdisk=/lib/firmware/xnu/hostdisk.img \
+    'boot_args="debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=1 rd=md0"' \
+    $XNU_EXTRA
+  RC4=\$?
+  echo "xnu.ko mode=4 (m3) rc=\$RC4"
+  rmmod xnu 2>/dev/null || true
+  rmmod fki 2>/dev/null || true
+  echo "=== dmesg (fki / xnu / xnu-cons) ==="
+  dmesg | grep -E "fki:|xnu:|xnu\]|xnu-cons\]|BUG|Oops|RIP:|Call Trace|general protection|page fault" | tail -n 300
+  echo "=== DONE (mode4=\$RC4) ==="
+elif [ "$TEST_MODE" = "m2" ]; then
   echo "=== [2] M2 boot test (mode=4 ram_mb=$CARVE_MB $XNU_EXTRA) ==="
   insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB $XNU_EXTRA
   RC4=\$?

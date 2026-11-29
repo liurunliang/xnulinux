@@ -35,6 +35,10 @@ static int assert_fatal = 1;
 module_param(assert_fatal, int, 0444);
 static char *boot_args = "debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=1 startup_debug=1";
 module_param(boot_args, charp, 0444);
+static char *hostdisk;
+module_param(hostdisk, charp, 0444);
+static int hostdisk_rw;
+module_param(hostdisk_rw, int, 0444);
 
 #define XNU_MAX_CPUS LINUX64_MAX_CPUS
 struct xnu_world_x86 xnu_W;
@@ -46,10 +50,15 @@ static struct fki_region pdpage;
 static unsigned long long *window_slot, *window_pdpt;
 static unsigned char window_owned[512];
 static void *blob;
+static void *hd_file;
+static fki_u64 hd_size;
 static unsigned long upcall_count;
 static unsigned long kcount;
 static unsigned long idle_count;
+static unsigned long user_run_count;
 static int tables_installed;
+static char cons_line[1000];
+static unsigned cons_len;
 static u64_t diag_boot_args_va;
 static u64_t diag_version_va;
 static u64_t diag_macho_va;
@@ -309,10 +318,86 @@ static long handle_kernel_tables(unsigned long pml4_va, unsigned long pdpt_va)
 	return 0;
 }
 
+static void flush_console_line(void)
+{
+	if (!cons_len)
+		return;
+	char m[1024];
+	static const char pfx[] = "xnu-cons] ";
+	unsigned j = 0;
+
+	for (unsigned i = 0; pfx[i]; i++)
+		m[j++] = pfx[i];
+	for (unsigned i = 0; i < cons_len && j < sizeof(m) - 1; i++)
+		m[j++] = cons_line[i];
+	m[j] = 0;
+	logs(m);
+	cons_len = 0;
+}
+
 /* Linux-world upcall handler called via xnu_world_upcall(). */
 long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 {
 	upcall_count++;
+	if (call == LINUX64_CALL_X86_USER_RUN && a1) {
+		struct linux64_x86_user_req *q = (struct linux64_x86_user_req *)a1;
+		struct fki_x86_user_regs regs;
+		struct fki_x86_user_stop stop;
+		int err;
+
+		user_run_count++;
+		regs.rax    = q->rax;    regs.rbx    = q->rbx;
+		regs.rcx    = q->rcx;    regs.rdx    = q->rdx;
+		regs.rsi    = q->rsi;    regs.rdi    = q->rdi;
+		regs.rbp    = q->rbp;    regs.rsp    = q->rsp;
+		regs.r8     = q->r8;     regs.r9     = q->r9;
+		regs.r10    = q->r10;    regs.r11    = q->r11;
+		regs.r12    = q->r12;    regs.r13    = q->r13;
+		regs.r14    = q->r14;    regs.r15    = q->r15;
+		regs.rip    = q->rip;    regs.rflags = q->rflags;
+		regs.fsbase = q->fsbase; regs.gsbase = q->gsbase;
+		regs.cr3    = q->cr3;    regs.fx_ptr = q->fx_ptr;
+		x_zero(&stop, sizeof(stop));
+
+		err = fki_x86_run_user(&regs, &stop);
+		q->rax    = regs.rax;    q->rbx    = regs.rbx;
+		q->rcx    = regs.rcx;    q->rdx    = regs.rdx;
+		q->rsi    = regs.rsi;    q->rdi    = regs.rdi;
+		q->rbp    = regs.rbp;    q->rsp    = regs.rsp;
+		q->r8     = regs.r8;     q->r9     = regs.r9;
+		q->r10    = regs.r10;    q->r11    = regs.r11;
+		q->r12    = regs.r12;    q->r13    = regs.r13;
+		q->r14    = regs.r14;    q->r15    = regs.r15;
+		q->rip    = regs.rip;    q->rflags = regs.rflags;
+		q->fsbase = regs.fsbase; q->gsbase = regs.gsbase;
+		q->stop_kind = stop.kind;
+		q->vector    = stop.vector;
+		q->err_code  = stop.err_code;
+		q->cr2       = stop.cr2;
+		q->result    = err;
+		return 0;
+	}
+	if (call == LINUX64_CALL_USER_ENTER) {
+		logkv("xnu: first entry into x86_64 Ring 3 user space at rip", a1);
+		return 0;
+	}
+	if (call == LINUX64_CALL_RAMDISK_SIZE) {
+		if (a1)
+			*(u64_t *)a1 = hd_file ? hd_size : 0;
+		return 0;
+	}
+	if (call == LINUX64_CALL_RAMDISK_RW) {
+		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+		if (!q)
+			return 0;
+		if (!hd_file)
+			q->result = -6;
+		else if (q->write && !hostdisk_rw)
+			q->result = -30;
+		else
+			q->result = fki_file_rw(hd_file, (int)q->write, q->buf, (unsigned long)q->len, q->off);
+		return 0;
+	}
 	if (call == LINUX64_CALL_KPRINTF) {
 		char m[280];
 		const char *f = (const char *)a1;
@@ -335,7 +420,16 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		return 0;
 	}
 	if (call == LINUX64_CALL_CONSOLE_WRITE && a1 && a2) {
-		fki_log((const char *)a1, a2);
+		const char *b = (const char *)a1;
+		for (unsigned long i = 0; i < a2; i++) {
+			char c = b[i];
+			if (c == '\r')
+				continue;
+			if (c != '\n')
+				cons_line[cons_len++] = c;
+			if (c == '\n' || cons_len >= sizeof(cons_line) - 1)
+				flush_console_line();
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_KERNEL_TABLES)
@@ -384,6 +478,7 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		return assert_fatal;
 	}
 	if (call == LINUX64_CALL_PANIC) {
+		flush_console_line();
 		char m[512];
 		const char *f = (const char *)a1;
 		unsigned i = 0;
@@ -410,6 +505,7 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		return 1;
 	}
 	if (call == LINUX64_CALL_HALT) {
+		flush_console_line();
 		logs(a1 ? "xnu: hosted system asked for restart: run ended" : "xnu: hosted system halted: run ended");
 		return 1;
 	}
@@ -722,10 +818,18 @@ static int run_m2_boot(void)
 	diag_boot_args_va = (u64_t)ba;
 	diag_version_va = macho_sym(&img, "_version");
 	diag_macho_va = macho_sym(&img, "__mh_execute_header");
+	u64_t s_kpf = macho_sym(&img, "_linux64_x86_kernel_pf");
+	u64_t s_kgp = macho_sym(&img, "_linux64_x86_kernel_gp");
+	if (s_kpf || s_kgp) {
+		logkv("xnu: arming Ring 0 #PF/#GP trap hooks, pf", s_kpf);
+		fki_x86_kern_trap_set((unsigned long)s_kpf, (unsigned long)s_kgp);
+	}
 	tables_installed = 0;
 	upcall_count = 0;
 	kcount = 0;
 	idle_count = 0;
+	user_run_count = 0;
+	cons_len = 0;
 
 	logkv("xnu: entering _linux64_i386_init at", s_entry);
 	logkv("xnu:   boot_args VA", (u64_t)ba);
@@ -735,15 +839,25 @@ static int run_m2_boot(void)
 	logkv("xnu:   ADT len", dt_len);
 
 	long aborted = xnu_world_call(s_entry, (unsigned long)ba_gpa);
+	fki_x86_kern_trap_set(0, 0);
+	flush_console_line();
 	logkv("xnu: _linux64_i386_init returned, aborted", (u64_t)aborted);
 	logkv("xnu:   upcalls", upcall_count);
 	logkv("xnu:   kprintf lines", kcount);
 	logkv("xnu:   idle calls", idle_count);
+	logkv("xnu:   user runs", user_run_count);
 	return 0;
 }
 
 static void xnu_cleanup(void)
 {
+	fki_x86_kern_trap_set(0, 0);
+	flush_console_line();
+	if (hd_file) {
+		fki_file_close(hd_file);
+		hd_file = 0;
+		hd_size = 0;
+	}
 	xnu_W.xnu_cr3 = 0;
 	xnu_W.xnu_gsbase = 0;
 	xnu_W.xnu_fsbase = 0;
@@ -794,6 +908,15 @@ static int __init xnu_init(void)
 	err = fki_random_wait();
 	if (err)
 		return err;
+	if (hostdisk) {
+		hd_file = fki_file_open(hostdisk, hostdisk_rw, &hd_size);
+		if (!hd_file) {
+			logs("xnu: cannot open hostdisk");
+			err = -2;
+			goto fail;
+		}
+		logkv("xnu: hostdisk opened, size", hd_size);
+	}
 	err = fki_blob_get(image, &data, &size, &blob);
 	if (err) {
 		logkv("xnu: cannot read image, err", (u64_t)err);

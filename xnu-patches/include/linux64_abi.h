@@ -43,6 +43,7 @@ enum linux64_call {
 	LINUX64_CALL_ICACHE_FLUSH   = 229,	/* EL0 host: a1 = va, a2 = size: cross-CPU icache flush */
 	LINUX64_CALL_USER_PAC_OP    = 230,	/* EL0 host: a1 = struct linux64_user_pac_req: user JOP key sign/auth */
 	LINUX64_CALL_UTCB_RUN       = 231,	/* EL0 host: run user context */
+	LINUX64_CALL_X86_USER_RUN   = 232,	/* x86_64 Ring 0 host: a1 = struct linux64_x86_user_req: run Ring 3 user context */
 	LINUX64_CALL_IDLE           = 810,	/* a1 = nanoseconds to XNU's next timer (0: one is due), a2 = this CPU's pending-IPI word
 					 * (the host does not sleep while it is set); the host runs Linux meanwhile */
 	LINUX64_CALL_PREEMPTED      = 811,	/* a host interrupt is pending: let Linux handle it; a1 = 1 from the kernel, 0 from EL0 */
@@ -135,6 +136,23 @@ struct linux64_utcb_req {
 	__UINT32_TYPE__ fpu_dirty;
 	__INT32_TYPE__ stop_kind;
 	__UINT64_TYPE__ fault_addr, fault_ip, esr;
+	__INT64_TYPE__ result;
+};
+
+/* User-context execution request for native x86_64 Ring 0 host (LINUX64_CALL_X86_USER_RUN). */
+struct linux64_x86_user_req {
+	__UINT64_TYPE__ rax, rbx, rcx, rdx;
+	__UINT64_TYPE__ rsi, rdi, rbp, rsp;
+	__UINT64_TYPE__ r8, r9, r10, r11;
+	__UINT64_TYPE__ r12, r13, r14, r15;
+	__UINT64_TYPE__ rip, rflags;
+	__UINT64_TYPE__ fsbase, gsbase;
+	__UINT64_TYPE__ cr3;
+	__UINT64_TYPE__ fx_ptr;		/* optional 16-byte-aligned 512-byte FXSAVE64 area (0 = skip) */
+	__INT32_TYPE__ stop_kind;	/* LINUX64_STOP_* */
+	__INT32_TYPE__ vector;		/* IDT vector (0..255), 0 for SYSCALL */
+	__UINT64_TYPE__ err_code;	/* hardware error code (or 0) */
+	__UINT64_TYPE__ cr2;		/* faulting linear address (for PAGEFAULT) */
 	__INT64_TYPE__ result;
 };
 

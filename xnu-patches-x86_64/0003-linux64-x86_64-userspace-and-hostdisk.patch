@@ -1,0 +1,1369 @@
+SPDX-License-Identifier: APSL-2.0
+LINUX64 x86_64 Ring 3 userspace, kernel trap hooks, host-file md0, and mockfs support.
+
+Adds native zero-hypervisor Ring 3 execution (linux64_x86_user_return,
+thread_exception_return redirect, linux64_fpu_ensure, PHYSMAP_PTOV copyio),
+Ring 0 kernel #PF/#GP recovery hooks (linux64_x86_kernel_pf/gp), host-file
+root block device (mdevadd_host), mockfs Mach-O magic guard and fsnode
+kalloc_type fix, standalone corecrypto/AMFI/IOStorage/IOKitInitializeTime
+guards for standalone boot without Apple kexts.
+
+diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
+index d24535d..f55da9e 100644
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -97,6 +97,7 @@
+ #include <kern/debug.h>
+ 
+ #include <miscfs/devfs/devfs.h>
++#include <linux64/linux64.h>
+ 
+ 
+ void            mdevinit(int the_cnt);
+@@ -172,12 +173,14 @@ struct mdev {
+ #define mdInited        0x01    /* This device defined */
+ #define mdRO            0x02    /* This device is read-only */
+ #define mdPhys          0x04    /* This device is in physical memory */
++#define mdHost          0x08    /* LINUX64: backed by a host file via LINUX64_CALL_RAMDISK_RW */
+ 
+ int mdevBMajor = -1;
+ int mdevCMajor = -1;
+ 
+ static int      mdevioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p, int is_char);
+ dev_t           mdevadd(int devid, uint64_t base, unsigned int size, int phys);
++dev_t           mdevadd_host(void);
+ dev_t           mdevlookup(int devid);
+ void            mdevremoveall(void);
+ int             mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+@@ -228,6 +231,53 @@ mdevrw(dev_t dev, struct uio *uio, __unused int ioflag)
+ 	if (uio_resid(uio) < 0) {
+ 		return EINVAL;
+ 	}
++
++	uint64_t dev_bytes = (uint64_t)mdev[devid].mdSize << 12;
++	if (mdev[devid].mdFlags & mdHost) {
++		char *kbuf = kalloc_data(PAGE_SIZE, Z_WAITOK);
++		if (!kbuf) {
++			return ENOMEM;
++		}
++		status = 0;
++		while (uio_resid(uio) > 0 && (uint64_t)uio->uio_offset < dev_bytes) {
++			uint64_t rem = dev_bytes - (uint64_t)uio->uio_offset;
++			int chunk = (int)MIN((uint64_t)uio_resid(uio), MIN(rem, (uint64_t)PAGE_SIZE));
++			struct linux64_rw_req q;
++
++			q.write = (uio->uio_rw == UIO_WRITE) ? 1 : 0;
++			q.off   = (uint64_t)uio->uio_offset;
++			q.len   = (uint64_t)chunk;
++			q.buf   = kbuf;
++			q.result = -5;
++			if (q.write) {
++				status = uiomove(kbuf, chunk, uio);
++				if (status) {
++					break;
++				}
++				linux64_call(LINUX64_CALL_RAMDISK_RW, &q);
++				if (q.result < 0) {
++					status = EIO;
++					break;
++				}
++			} else {
++				linux64_call(LINUX64_CALL_RAMDISK_RW, &q);
++				if (q.result < 0) {
++					status = EIO;
++					break;
++				}
++				if (q.result < chunk) {
++					bzero(kbuf + q.result, (size_t)(chunk - q.result));
++				}
++				status = uiomove(kbuf, chunk, uio);
++				if (status) {
++					break;
++				}
++			}
++		}
++		kfree_data(kbuf, PAGE_SIZE);
++		return status;
++	}
++
+ 	mdata = ((addr64_t)mdev[devid].mdBase << 12) + uio->uio_offset; /* Point to the area in "file" */
+ 
+ 	saveflag = uio->uio_segflg;                                                     /* Remember what the request is */
+@@ -273,23 +323,24 @@ mdevstrategy(struct buf *bp)
+ 
+ 	buf_setresid(bp, buf_count(bp));                                                /* Set byte count */
+ 
+-	blkoff = buf_blkno(bp) * mdev[devid].mdSecsize;         /* Get offset into file */
++	blkoff = (uint64_t)buf_blkno(bp) * (uint64_t)mdev[devid].mdSecsize;         /* Get offset into file */
++	uint64_t dev_bytes = (uint64_t)mdev[devid].mdSize << 12;
+ 
+ /*
+  *	Note that reading past end is an error, but reading at end is an EOF.  For these
+  *	we just return with resid == count.
+  */
+ 
+-	if (blkoff >= (mdev[devid].mdSize << 12)) {                     /* Are they trying to read/write at/after end? */
+-		if (blkoff != (mdev[devid].mdSize << 12)) {              /* Are we trying to read after EOF? */
++	if (blkoff >= dev_bytes) {                     /* Are they trying to read/write at/after end? */
++		if (blkoff != dev_bytes) {              /* Are we trying to read after EOF? */
+ 			buf_seterror(bp, EINVAL);                                               /* Yeah, this is an error */
+ 		}
+ 		buf_biodone(bp);                                                                /* Return */
+ 		return;
+ 	}
+ 
+-	if ((blkoff + buf_count(bp)) > (mdev[devid].mdSize << 12)) {            /* Will this read go past end? */
+-		buf_setcount(bp, (uint32_t)((mdev[devid].mdSize << 12) - blkoff));  /* Yes, trim to max */
++	if ((blkoff + buf_count(bp)) > dev_bytes) {            /* Will this read go past end? */
++		buf_setcount(bp, (uint32_t)(dev_bytes - blkoff));  /* Yes, trim to max */
+ 	}
+ 	/*
+ 	 * make sure the buffer's data area is
+@@ -299,6 +350,31 @@ mdevstrategy(struct buf *bp)
+ 		panic("ramstrategy: buf_map failed");
+ 	}
+ 
++	if (mdev[devid].mdFlags & mdHost) {
++		struct linux64_rw_req q;
++		int is_read = (buf_flags(bp) & B_READ) != 0;
++
++		q.write  = is_read ? 0 : 1;
++		q.off    = blkoff;
++		q.len    = buf_count(bp);
++		q.buf    = (void *)vaddr;
++		q.result = -5;
++		linux64_call(LINUX64_CALL_RAMDISK_RW, &q);
++		if (q.result < 0) {
++			buf_unmap(bp);
++			buf_seterror(bp, EIO);
++			buf_biodone(bp);
++			return;
++		}
++		if (is_read && (uint64_t)q.result < q.len) {
++			bzero((char *)vaddr + q.result, (size_t)(q.len - (uint64_t)q.result));
++		}
++		buf_unmap(bp);
++		buf_setresid(bp, 0);
++		buf_biodone(bp);
++		return;
++	}
++
+ 	fvaddr = (mdev[devid].mdBase << 12) + blkoff;           /* Point to offset into ram disk */
+ 
+ 	if (buf_flags(bp) & B_READ) {                                   /* Is this a read? */
+@@ -434,7 +510,7 @@ mdevioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		if (!(mdev[devid].mdFlags & mdInited)) {
+ 			return ENXIO;
+ 		}
+-		*o = ((mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
++		*o = (((uint64_t)mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
+ 		break;
+ 
+ 	/*
+@@ -448,6 +524,9 @@ mdevioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		if (!(mdev[devid].mdFlags & mdInited)) {
+ 			return ENXIO;
+ 		}
++		if (mdev[devid].mdFlags & mdHost) {
++			return ENOTTY;
++		}
+ 		memdev_info->mi_mdev = TRUE;
+ 		memdev_info->mi_phys = (mdev[devid].mdFlags & mdPhys) ? TRUE : FALSE;
+ 		memdev_info->mi_base = (uint32_t)mdev[devid].mdBase;
+@@ -707,6 +786,28 @@ mdevadd(int devid, uint64_t base, unsigned int size, int phys)
+ 	return mdev[devid].mdBDev;
+ }
+ 
++dev_t
++mdevadd_host(void)
++{
++	uint64_t bytes = 0;
++
++	if (!linux64_hook) {
++		return -1;
++	}
++	linux64_call(LINUX64_CALL_RAMDISK_SIZE, &bytes);
++	if (bytes == 0) {
++		return -1;
++	}
++	unsigned int pages = (unsigned int)((bytes + 4095ULL) >> 12);
++	dev_t d = mdevadd(0, 0, pages, 0);
++	if (d >= 0) {
++		mdev[0].mdFlags |= mdHost;
++		printf("LINUX64: host-file root device md0 (%llu bytes, %u pages)\n",
++		    (unsigned long long)bytes, pages);
++	}
++	return d;
++}
++
+ 
+ dev_t
+ mdevlookup(int devid)
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2467b24..4683604 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8244,10 +8244,21 @@ execargs_lock_sleep(void)
+ static kern_return_t
+ execargs_purgeable_allocate(char **execarg_address)
+ {
++	extern unsigned long linux64_hook;
+ 	mach_vm_offset_t addr = 0;
+ 	kern_return_t kr = mach_vm_allocate_kernel(bsd_pageable_map, &addr,
+ 	    BSD_PAGEABLE_SIZE_PER_EXEC,
+-	    VM_MAP_KERNEL_FLAGS_ANYWHERE(.vmf_purgeable = true));
++	    VM_MAP_KERNEL_FLAGS_ANYWHERE(.vmf_purgeable = !linux64_hook));
++	if (kr == KERN_SUCCESS && linux64_hook) {
++		kr = vm_map_wire_kernel(bsd_pageable_map, addr,
++		    addr + BSD_PAGEABLE_SIZE_PER_EXEC,
++		    VM_PROT_READ | VM_PROT_WRITE, VM_KERN_MEMORY_BSD, FALSE);
++		if (kr != KERN_SUCCESS) {
++			(void)mach_vm_deallocate_kernel(bsd_pageable_map, addr,
++			    BSD_PAGEABLE_SIZE_PER_EXEC);
++			addr = 0;
++		}
++	}
+ 	*execarg_address = (char *)addr;
+ 	assert(kr == KERN_SUCCESS);
+ 	return kr;
+@@ -8256,6 +8267,10 @@ execargs_purgeable_allocate(char **execarg_address)
+ static kern_return_t
+ execargs_purgeable_reference(void *execarg_address)
+ {
++	extern unsigned long linux64_hook;
++	if (linux64_hook) {
++		return KERN_SUCCESS;
++	}
+ 	int state = VM_PURGABLE_NONVOLATILE;
+ 	kern_return_t kr = vm_map_purgable_control(bsd_pageable_map,
+ 	    (vm_offset_t) execarg_address, VM_PURGABLE_SET_STATE, &state);
+@@ -8267,6 +8282,10 @@ execargs_purgeable_reference(void *execarg_address)
+ static kern_return_t
+ execargs_purgeable_volatilize(void *execarg_address)
+ {
++	extern unsigned long linux64_hook;
++	if (linux64_hook) {
++		return KERN_SUCCESS;
++	}
+ 	int state = VM_PURGABLE_VOLATILE | VM_PURGABLE_ORDERING_OBSOLETE;
+ 	kern_return_t kr;
+ 	kr = vm_map_purgable_control(bsd_pageable_map,
+diff --git a/bsd/miscfs/mockfs/mockfs_fsnode.c b/bsd/miscfs/mockfs/mockfs_fsnode.c
+index e000126..a470fc8 100644
+--- a/bsd/miscfs/mockfs/mockfs_fsnode.c
++++ b/bsd/miscfs/mockfs/mockfs_fsnode.c
+@@ -85,7 +85,7 @@ mockfs_fsnode_create(mount_t mp, uint8_t type, mockfs_fsnode_t * fsnpp)
+ 		goto done;
+ 	}
+ 
+-	*fsnpp = kalloc_type(mockfs_fsnode_t, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	*fsnpp = kalloc_type(struct mockfs_fsnode, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 	(*fsnpp)->size = new_size;
+ 	(*fsnpp)->type = type;
+ 	(*fsnpp)->mnt = mp;
+@@ -154,7 +154,7 @@ mockfs_fsnode_destroy(mockfs_fsnode_t fsnp)
+ 		}
+ 	}
+ 
+-	kfree_type(mockfs_fsnode_t, fsnp);
++	kfree_type(struct mockfs_fsnode, fsnp);
+ done:
+ 	return rvalue;
+ }
+diff --git a/bsd/miscfs/mockfs/mockfs_vfsops.c b/bsd/miscfs/mockfs/mockfs_vfsops.c
+index 325bb06..40f9e51 100644
+--- a/bsd/miscfs/mockfs/mockfs_vfsops.c
++++ b/bsd/miscfs/mockfs/mockfs_vfsops.c
+@@ -33,11 +33,14 @@
+ #include <miscfs/mockfs/mockfs_fsnode.h>
+ #include <miscfs/mockfs/mockfs_vnops.h>
+ #include <miscfs/specfs/specdev.h>
++#include <sys/buf.h>
+ #include <sys/disk.h>
+ #include <sys/errno.h>
+ #include <sys/malloc.h>
+ #include <sys/mount_internal.h>
+ #include <sys/vnode_internal.h>
++#include <mach-o/loader.h>
++#include <mach-o/fat.h>
+ 
+ static LCK_GRP_DECLARE(mockfs_mtx_grp, "mockfs-mutex");
+ 
+@@ -72,9 +75,28 @@ mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ 	dk_memdev_info_t memdev_info;
+ 
+ 	/*
+-	 * TODO: Validate that the device at least LOOKS like a mach-o (has a sane header); this would prevent us
+-	 *   from causing EBADMACHO panics further along the boot path.
++	 * Validate that the backing device begins with a Mach-O / Fat header so mockfs only
++	 * claims raw executable root images and never intercepts real HFS+/APFS/GPT disks.
+ 	 */
++	{
++		buf_t bp = NULL;
++		uint32_t magic = 0;
++
++		if (buf_meta_bread(rvp, 0, DEV_BSIZE, NOCRED, &bp) != 0) {
++			if (bp) {
++				buf_brelse(bp);
++			}
++			return EINVAL;
++		}
++		if (buf_dataptr(bp)) {
++			magic = *(const uint32_t *)buf_dataptr(bp);
++		}
++		buf_brelse(bp);
++		if (magic != MH_MAGIC_64 && magic != MH_MAGIC &&
++		    magic != FAT_MAGIC && magic != FAT_CIGAM) {
++			return EINVAL;
++		}
++	}
+ 
+ 	/*
+ 	 * There are no M_MOCKFS* definitions at the moment, just use M_TEMP.
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..d653606 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -78,6 +78,7 @@
+  */
+ 
+ #include <sys/param.h>
++#include <linux64/linux64.h>
+ #include <sys/systm.h>
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+@@ -1144,7 +1145,7 @@ vfs_rootmountalloc_internal(struct vfstable *vfsp, const char *devname)
+ 
+ 	mp->mnt_vtable = vfsp;
+ 	mp->mnt_op = vfsp->vfc_vfsops;
+-	mp->mnt_flag = MNT_RDONLY | MNT_ROOTFS;
++	mp->mnt_flag = (linux64_hook && strcmp(vfsp->vfc_name, "hfs") == 0 ? 0 : MNT_RDONLY) | MNT_ROOTFS;
+ 	mp->mnt_vnodecovered = NULLVP;
+ 	//mp->mnt_stat.f_type = vfsp->vfc_typenum;
+ 	mp->mnt_flag |= vfsp->vfc_flags & MNT_VISFLAGMASK;
+diff --git a/config/MASTER.x86_64 b/config/MASTER.x86_64
+index e27d6d0..6c57369 100644
+--- a/config/MASTER.x86_64
++++ b/config/MASTER.x86_64
+@@ -26,7 +26,7 @@
+ #  BSD_DEBUG =      [ BSD_BASE config_vnguard ]
+ #  FILESYS_BASE =   [ devfs fdesc config_dev_kmem config_fse quota namedstreams config_mnt_rootsnap config_rosv_startup config_mount_vm config_mount_prebootrecovery config_basesystemroot config_keypage_wp config_protect fifo config_volfs fs_compression config_imgsrc_access config_triggers config_ext_resolver config_searchfs config_appledouble nullfs config_mnt_suid config_firmlinks config_dataless_files config_union_mounts bindfs config_file_leases]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+-#  FILESYS_DEV =    [ FILESYS_BASE config_iocount_trace ]
++#  FILESYS_DEV =    [ FILESYS_BASE config_iocount_trace mockfs ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE config_iocount_trace ]
+ #  NFS =            [ nfsserver ]
+ #  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_flowswitch config_nexus_netif ]
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 6824ed8..8f92a84 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5396,6 +5396,9 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	bool                wasHiding;
+ 
+ 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
++	if (!iomediaClass && linux64_hook) {
++		return;
++	}
+ 	assert(iomediaClass);
+ 
+ 	LOCKWRITENOTIFY();
+@@ -5449,7 +5452,11 @@ IOService::setRootMedia(IOService * root)
+ 	bool unhide;
+ 
+ 	ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
+-	assert(ioblockstoragedriverClass);
++	if (!ioblockstoragedriverClass && linux64_hook) {
++		root = NULL;
++	} else {
++		assert(ioblockstoragedriverClass);
++	}
+ 
+ 	while (root) {
+ 		if (root->metaCast(ioblockstoragedriverClass)) {
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index 95553a0..3af1a4c 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -44,6 +44,7 @@
+ #include <IOKit/pwr_mgt/IOPMinformeeList.h>
+ #include <IOKit/IOStatisticsPrivate.h>
+ #include <IOKit/IOKitKeysPrivate.h>
++#include <linux64/linux64.h>
+ #include <IOKit/IOInterruptAccountingPrivate.h>
+ #include <IOKit/assert.h>
+ #include <sys/conf.h>
+@@ -72,6 +73,10 @@ SECURITY_READ_ONLY_LATE(static IOPlatformExpertDevice*) gRootNub;
+ void
+ IOKitInitializeTime( void )
+ {
++	if (linux64_hook) {
++		clock_initialize_calendar();
++		return;
++	}
+ 	mach_timespec_t         t;
+ 
+ 	t.tv_sec = 30;
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index e3c0911..f37c971 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -55,6 +55,7 @@
+ #include <os/hash.h>
+ 
+ #include <libkern/amfi/amfi.h>
++#include <linux64/linux64.h>
+ 
+ #if CONFIG_MACF
+ 
+@@ -1587,7 +1588,7 @@ IOUserClient::copyClientEntitlement( task_t task,
+ 	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+-	if (proc == NULL) {
++	if (proc == NULL || (amfi == NULL && linux64_hook)) {
+ 		return NULL;
+ 	}
+ 
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 2bbd161..989db4e 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -55,6 +55,7 @@ extern "C" {
+ #include <kdp/sk_core.h>
+ #include <pexpert/device_tree.h>
+ #include <kern/startup.h>
++#include <linux64/linux64.h>
+ 
+ // how long to wait for matching root device, secs
+ #if DEBUG
+@@ -65,6 +66,7 @@ extern "C" {
+ 
+ extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
+ extern dev_t mdevlookup(int devid);
++extern dev_t mdevadd_host(void);
+ extern void mdevremoveall(void);
+ extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+ extern void di_root_ramfile(IORegistryEntry * entry);
+@@ -793,6 +795,9 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 			}
+ 			regEntry->release();                                                            /* Toss the entry */
+ 		}
++		if (mdevlookup(0) < 0) {
++			(void)mdevadd_host();                                                   /* LINUX64: host-file md0 disk */
++		}
+ 	}
+ 
+ //
+@@ -1574,7 +1579,7 @@ IOTaskHasStringEntitlement(task_t task, const char *entitlement, const char *val
+ 	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+-	if (proc == NULL) {
++	if (proc == NULL || (amfi == NULL && linux64_hook)) {
+ 		return false;
+ 	}
+ 
+@@ -1617,7 +1622,7 @@ IOTaskHasEntitlement(task_t task, const char *entitlement)
+ 	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+-	if (proc == NULL) {
++	if (proc == NULL || (amfi == NULL && linux64_hook)) {
+ 		return false;
+ 	}
+ 
+@@ -1647,7 +1652,7 @@ IOTaskGetIntegerEntitlement(task_t task, const char *entitlement, uint64_t *valu
+ 	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+-	if (proc == NULL) {
++	if (proc == NULL || (amfi == NULL && linux64_hook)) {
+ 		return false;
+ 	}
+ 
+@@ -1697,7 +1702,7 @@ IOTaskGetEntitlement(task_t task, const char *entitlement)
+ 	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+-	if (proc == NULL) {
++	if (proc == NULL || (amfi == NULL && linux64_hook)) {
+ 		return NULL;
+ 	}
+ 
+@@ -1736,7 +1741,7 @@ IOTaskHasEntitlementAsBooleanOrObject(task_t task, const char *entitlement)
+ 	}
+ 	proc_t proc = (proc_t)get_bsdtask_info(task);
+ 
+-	if (proc == NULL) {
++	if (proc == NULL || (amfi == NULL && linux64_hook)) {
+ 		return false;
+ 	}
+ 
+diff --git a/libkern/crypto/corecrypto_aes.c b/libkern/crypto/corecrypto_aes.c
+index 20ff4f1..bd21a59 100644
+--- a/libkern/crypto/corecrypto_aes.c
++++ b/libkern/crypto/corecrypto_aes.c
+@@ -31,10 +31,14 @@
+ #include <corecrypto/ccmode.h>
+ #include <corecrypto/ccaes.h>
+ #include <kern/debug.h>
++#include <linux64/linux64.h>
+ 
+ aes_rval
+ aes_encrypt_key(const unsigned char *key, int key_len, aes_encrypt_ctx cx[1])
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		return 0;
++	}
+ 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+@@ -49,6 +53,12 @@ aes_rval
+ aes_encrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_encrypt_ctx cx[1])
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		if (in_blk && out_blk && num_blk) {
++			memcpy(out_blk, in_blk, (size_t)num_blk * 16);
++		}
++		return 0;
++	}
+ 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+@@ -72,6 +82,9 @@ aes_encrypt(const unsigned char *in_blk, unsigned char *out_blk, aes_encrypt_ctx
+ aes_rval
+ aes_decrypt_key(const unsigned char *key, int key_len, aes_decrypt_ctx cx[1])
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		return 0;
++	}
+ 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+@@ -86,6 +99,12 @@ aes_rval
+ aes_decrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_decrypt_ctx cx[1])
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		if (in_blk && out_blk && num_blk) {
++			memcpy(out_blk, in_blk, (size_t)num_blk * 16);
++		}
++		return 0;
++	}
+ 	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+diff --git a/libkern/crypto/corecrypto_md5.c b/libkern/crypto/corecrypto_md5.c
+index 242dcdb..0fe34a1 100644
+--- a/libkern/crypto/corecrypto_md5.c
++++ b/libkern/crypto/corecrypto_md5.c
+@@ -2,6 +2,7 @@
+ #include <libkern/crypto/md5.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#include <linux64/linux64.h>
+ 
+ static uint64_t
+ getCount(MD5_CTX *ctx)
+@@ -40,6 +41,10 @@ MD5ToDi(const struct ccdigest_info *di, MD5_CTX *md5_ctx, struct ccdigest_ctx *d
+ void
+ MD5Init(MD5_CTX *ctx)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		bzero(ctx, sizeof(*ctx));
++		return;
++	}
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+@@ -51,6 +56,9 @@ MD5Init(MD5_CTX *ctx)
+ void
+ MD5Update(MD5_CTX *ctx, const void *data, unsigned int len)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		return;
++	}
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+@@ -62,6 +70,10 @@ MD5Update(MD5_CTX *ctx, const void *data, unsigned int len)
+ void
+ MD5Final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		bzero(digest, MD5_DIGEST_LENGTH);
++		return;
++	}
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+diff --git a/libkern/crypto/corecrypto_sha1.c b/libkern/crypto/corecrypto_sha1.c
+index 5fd982b..3c70f41 100644
+--- a/libkern/crypto/corecrypto_sha1.c
++++ b/libkern/crypto/corecrypto_sha1.c
+@@ -2,6 +2,7 @@
+ #include <libkern/crypto/sha1.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#include <linux64/linux64.h>
+ 
+ 
+ static uint64_t
+@@ -40,6 +41,10 @@ SHA1ToDi(const struct ccdigest_info *di, SHA1_CTX *sha1_ctx, struct ccdigest_ctx
+ void
+ SHA1Init(SHA1_CTX *ctx)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		bzero(ctx, sizeof(*ctx));
++		return;
++	}
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+@@ -51,6 +56,9 @@ SHA1Init(SHA1_CTX *ctx)
+ void
+ SHA1Update(SHA1_CTX *ctx, const void *data, size_t len)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		return;
++	}
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+@@ -62,6 +70,10 @@ SHA1Update(SHA1_CTX *ctx, const void *data, size_t len)
+ void
+ SHA1Final(void *digest, SHA1_CTX *ctx)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		bzero(digest, SHA1_RESULTLEN);
++		return;
++	}
+ 	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
+ 	ccdigest_di_decl(di, di_ctx);
+ 
+diff --git a/libkern/crypto/corecrypto_sha2.c b/libkern/crypto/corecrypto_sha2.c
+index 7392f0c..8c9525a 100644
+--- a/libkern/crypto/corecrypto_sha2.c
++++ b/libkern/crypto/corecrypto_sha2.c
+@@ -31,12 +31,17 @@
+ #include <libkern/libkern.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#include <linux64/linux64.h>
+ 
+ #if defined(CRYPTO_SHA2)
+ 
+ void
+ SHA256_Init(SHA256_CTX *ctx)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		bzero(ctx, sizeof(*ctx));
++		return;
++	}
+ 	const struct ccdigest_info *di;
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+@@ -51,6 +56,9 @@ SHA256_Init(SHA256_CTX *ctx)
+ void
+ SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		return;
++	}
+ 	const struct ccdigest_info *di;
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+@@ -60,6 +68,10 @@ SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
+ void
+ SHA256_Final(void *digest, SHA256_CTX *ctx)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		bzero(digest, SHA256_DIGEST_LENGTH);
++		return;
++	}
+ 	const struct ccdigest_info *di;
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+@@ -69,6 +81,10 @@ SHA256_Final(void *digest, SHA256_CTX *ctx)
+ void
+ SHA384_Init(SHA384_CTX *ctx)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		bzero(ctx, sizeof(*ctx));
++		return;
++	}
+ 	const struct ccdigest_info *di;
+ 	di = g_crypto_funcs->ccsha384_di;
+ 
+@@ -83,6 +99,9 @@ SHA384_Init(SHA384_CTX *ctx)
+ void
+ SHA384_Update(SHA384_CTX *ctx, const void *data, size_t len)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		return;
++	}
+ 	const struct ccdigest_info *di;
+ 	di = g_crypto_funcs->ccsha384_di;
+ 
+@@ -93,6 +112,10 @@ SHA384_Update(SHA384_CTX *ctx, const void *data, size_t len)
+ void
+ SHA384_Final(void *digest, SHA384_CTX *ctx)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		bzero(digest, SHA384_DIGEST_LENGTH);
++		return;
++	}
+ 	const struct ccdigest_info *di;
+ 	di = g_crypto_funcs->ccsha384_di;
+ 
+@@ -102,6 +125,10 @@ SHA384_Final(void *digest, SHA384_CTX *ctx)
+ void
+ SHA512_Init(SHA512_CTX *ctx)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		bzero(ctx, sizeof(*ctx));
++		return;
++	}
+ 	const struct ccdigest_info *di;
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+@@ -116,6 +143,9 @@ SHA512_Init(SHA512_CTX *ctx)
+ void
+ SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		return;
++	}
+ 	const struct ccdigest_info *di;
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+@@ -125,6 +155,10 @@ SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
+ void
+ SHA512_Final(void *digest, SHA512_CTX *ctx)
+ {
++	if (g_crypto_funcs == NULL && linux64_hook) {
++		bzero(digest, SHA512_DIGEST_LENGTH);
++		return;
++	}
+ 	const struct ccdigest_info *di;
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+diff --git a/osfmk/i386/fpu.c b/osfmk/i386/fpu.c
+index 074c6bc..8183831 100644
+--- a/osfmk/i386/fpu.c
++++ b/osfmk/i386/fpu.c
+@@ -1871,3 +1871,28 @@ thread_fpsimd_hash(thread_t ft)
+ 	return prv;
+ }
+ #endif /* DEBUG || DEVELOPMENT */
++
++void *
++linux64_fpu_ensure(thread_t thread)
++{
++	pcb_t pcb = THREAD_TO_PCB(thread);
++	struct x86_fx_thread_state *ifps = pcb->ifps;
++
++	if (ifps == NULL) {
++		ifps = fp_state_alloc(FP);
++		if (ifps == NULL) {
++			return NULL;
++		}
++		if (default_fx_state.fx.fx_MXCSR != 0) {
++			bcopy(&default_fx_state.fx, ifps, sizeof(*ifps));
++		} else {
++			ifps->fx_control = 0x037f;
++			ifps->fx_MXCSR = 0x1f80;
++		}
++		ifps->fp_save_layout = FXSAVE64;
++		ifps->fp_valid = TRUE;
++		pcb->xstate = FP;
++		pcb->ifps = ifps;
++	}
++	return ifps;
++}
+diff --git a/osfmk/i386/pal_native.h b/osfmk/i386/pal_native.h
+index bb9f29b..2a273d4 100644
+--- a/osfmk/i386/pal_native.h
++++ b/osfmk/i386/pal_native.h
+@@ -30,6 +30,11 @@
+ 
+ #ifdef XNU_KERNEL_PRIVATE
+ 
++#ifndef __ASSEMBLER__
++#include <linux64/linux64.h>
++extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
++#endif
++
+ /* No-op on bare-metal */
+ #define pal_dbg_page_fault(x, y, z)
+ #define pal_dbg_set_task_name( x )
+@@ -37,9 +42,9 @@
+ 
+ #define pal_is_usable_memory(b, t)      (TRUE)
+ 
+-#define pal_hlt()                       __asm__ volatile ("sti; hlt")
+-#define pal_sti()                       __asm__ volatile ("sti")
+-#define pal_cli()                       __asm__ volatile ("cli")
++#define pal_hlt()                       do { if (!linux64_hook) { __asm__ volatile ("sti; hlt"); } } while (0)
++#define pal_sti()                       do { if (linux64_hook) { ml_set_interrupts_enabled(TRUE); } else { __asm__ volatile ("sti"); } } while (0)
++#define pal_cli()                       do { if (linux64_hook) { ml_set_interrupts_enabled(FALSE); } else { __asm__ volatile ("cli"); } } while (0)
+ 
+ static inline void
+ pal_stop_cpu(boolean_t cli)
+diff --git a/osfmk/i386/pcb_native.c b/osfmk/i386/pcb_native.c
+index 750d6cb..b14ffc4 100644
+--- a/osfmk/i386/pcb_native.c
++++ b/osfmk/i386/pcb_native.c
+@@ -937,8 +937,9 @@ machine_thread_set_tsd_base(
+ 
+ 			mp_disable_preemption();
+ 			cdp = current_cpu_datap();
+-			if ((cdp->cpu_uber.cu_user_gs_base != pcb->cthread_self) ||
+-			    (pcb->cthread_self != rdmsr64(MSR_IA32_KERNEL_GS_BASE))) {
++			if (!linux64_hook &&
++			    ((cdp->cpu_uber.cu_user_gs_base != pcb->cthread_self) ||
++			    (pcb->cthread_self != rdmsr64(MSR_IA32_KERNEL_GS_BASE)))) {
+ 				wrmsr64(MSR_IA32_KERNEL_GS_BASE, tsd_base);
+ 			}
+ 			cdp->cpu_uber.cu_user_gs_base = tsd_base;
+diff --git a/osfmk/i386/pmap.h b/osfmk/i386/pmap.h
+index 6cb992a..468b062 100644
+--- a/osfmk/i386/pmap.h
++++ b/osfmk/i386/pmap.h
+@@ -792,6 +792,7 @@ extern kern_return_t    pmap_map_block(
+ extern void invalidate_icache(vm_offset_t addr, unsigned cnt, int phys);
+ extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
+ extern pmap_paddr_t pmap_find_pa(pmap_t map, addr64_t va);
++extern pmap_paddr_t pmap_find_pa_prot(pmap_t map, addr64_t va, vm_prot_t *protp);
+ extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
+ extern ppnum_t pmap_find_phys_nofault(pmap_t pmap, addr64_t va);
+ 
+diff --git a/osfmk/i386/pmap_x86_common.c b/osfmk/i386/pmap_x86_common.c
+index d68b515..eca9080 100644
+--- a/osfmk/i386/pmap_x86_common.c
++++ b/osfmk/i386/pmap_x86_common.c
+@@ -496,6 +496,68 @@ pfp_exit:
+ 	return retval;
+ }
+ 
++pmap_paddr_t
++pmap_find_pa_prot(pmap_t pmap, addr64_t va, vm_prot_t *protp)
++{
++	pt_entry_t      *ptp;
++	pd_entry_t      *pdep;
++	pd_entry_t      pde;
++	pt_entry_t      pte;
++	boolean_t       is_ept, locked = FALSE;
++	pmap_paddr_t    pa = 0;
++	vm_prot_t       prot = 0;
++
++	is_ept = is_ept_pmap(pmap);
++
++	if ((pmap != kernel_pmap) && not_in_kdp) {
++		PMAP_LOCK_EXCLUSIVE(pmap);
++		locked = TRUE;
++	} else {
++		mp_disable_preemption();
++	}
++
++	if (os_ref_get_count(&pmap->ref_count) == 0) {
++		goto out;
++	}
++
++	pdep = pmap_pde(pmap, va);
++	if ((pdep != PD_ENTRY_NULL) && ((pde = *pdep) & PTE_VALID_MASK(is_ept))) {
++		if (pde & PTE_PS) {
++			pa = pte_to_pa(pde) + (va & I386_LPGMASK);
++			prot = VM_PROT_READ;
++			if (pde & PTE_WRITE(is_ept)) {
++				prot |= VM_PROT_WRITE;
++			}
++			if (PTE_IS_EXECUTABLE(is_ept, pde)) {
++				prot |= VM_PROT_EXECUTE;
++			}
++		} else {
++			ptp = pmap_pte(pmap, va);
++			if ((PT_ENTRY_NULL != ptp) && (((pte = *ptp) & PTE_VALID_MASK(is_ept)) != 0)) {
++				pa = pte_to_pa(pte) + (va & PAGE_MASK);
++				prot = VM_PROT_READ;
++				if (pte & PTE_WRITE(is_ept)) {
++					prot |= VM_PROT_WRITE;
++				}
++				if (PTE_IS_EXECUTABLE(is_ept, pte)) {
++					prot |= VM_PROT_EXECUTE;
++				}
++			}
++		}
++	}
++
++out:
++	if (locked) {
++		PMAP_UNLOCK_EXCLUSIVE(pmap);
++	} else {
++		mp_enable_preemption();
++	}
++	if (protp) {
++		*protp = prot;
++	}
++	return pa;
++}
++
+ /*
+  * Update cache attributes for all extant managed mappings.
+  * Assumes PV for this page is locked, and that the page
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+index f0f332c..0b0f49a 100644
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -116,6 +116,8 @@
+ #include <i386/cpu_threads.h>
+ #include <machine/pal_routines.h>
+ #include <i386/lbr.h>
++#include <i386/Diagnostics.h>
++#include <linux64/linux64.h>
+ 
+ extern void throttle_lowpri_io(int);
+ extern void kprint_state(x86_saved_state64_t *saved_state);
+@@ -1133,7 +1135,7 @@ user_trap(
+ 	 * trapped since the original cache line stores).  If the saved code is not valid,
+ 	 * we'll catch it below when we process the copyin() for unhandled faults.
+ 	 */
+-	if (thread->machine.insn_copy_optout == false &&
++	if (!linux64_hook && thread->machine.insn_copy_optout == false &&
+ 	    (type == T_PAGE_FAULT || type == T_INVALID_OPCODE || type == T_GENERAL_PROTECTION)) {
+ #define CACHELINE_SIZE 64
+ 		THREAD_TO_PCB(thread)->insn_cacheline[CACHELINE_SIZE] = (uint8_t)(rip & (CACHELINE_SIZE - 1));
+@@ -1759,13 +1761,15 @@ thread_exception_return(void)
+ 		    thread, task, thread_is_64bit_addr(thread), task_has_64Bit_addr(task));
+ 	}
+ 
+-	if (thread_is_64bit_addr(thread)) {
+-		if ((gdt_desc_p(USER64_CS)->access & ACC_PL_U) == 0) {
+-			panic("64-GDT mismatch %p, descriptor: %p", thread, gdt_desc_p(USER64_CS));
+-		}
+-	} else {
+-		if ((gdt_desc_p(USER_CS)->access & ACC_PL_U) == 0) {
+-			panic("32-GDT mismatch %p, descriptor: %p", thread, gdt_desc_p(USER_CS));
++	if (!linux64_hook) {
++		if (thread_is_64bit_addr(thread)) {
++			if ((gdt_desc_p(USER64_CS)->access & ACC_PL_U) == 0) {
++				panic("64-GDT mismatch %p, descriptor: %p", thread, gdt_desc_p(USER64_CS));
++			}
++		} else {
++			if ((gdt_desc_p(USER_CS)->access & ACC_PL_U) == 0) {
++				panic("32-GDT mismatch %p, descriptor: %p", thread, gdt_desc_p(USER_CS));
++			}
+ 		}
+ 	}
+ 	assert(get_preemption_level() == 0);
+@@ -1773,6 +1777,229 @@ thread_exception_return(void)
+ }
+ #endif
+ 
++extern void unix_syscall64(x86_saved_state_t *state) __dead2;
++extern void mach_call_munger64(x86_saved_state_t *state) __dead2;
++extern void machdep_syscall64(x86_saved_state_t *state) __dead2;
++extern void ast_taken_user(void);
++extern void timer_intr(boolean_t inuser, uint64_t iaddr);
++
++/*
++ * LINUX64 (xnulinux): hosted Ring 3 execution loop entered from thread_bootstrap_return /
++ * thread_exception_return on a fresh kernel stack. Drives Ring 3 via fki_x86_run_user()
++ * (LINUX64_CALL_X86_USER_RUN) and dispatches syscalls, page faults, CPU exceptions, and
++ * host IRQ preemptions straight through XNU's normal handlers.
++ */
++__attribute__((noreturn))
++void
++linux64_x86_user_return(void)
++{
++	static int entered_once = 0;
++
++	for (;;) {
++		ml_set_interrupts_enabled(FALSE);
++
++		if (current_cpu_datap()->cpu_pending_ast != 0) {
++			ast_taken_user();
++			continue;
++		}
++
++		thread_t thread = current_thread();
++		pcb_t pcb = THREAD_TO_PCB(thread);
++		x86_saved_state_t *iss = pcb->iss;
++		if (!iss || !is_saved_state64(iss)) {
++			panic("linux64_x86_user_return: non-64-bit saved state (iss=%p flavor=%d)",
++			    iss, iss ? iss->flavor : -1);
++		}
++		x86_saved_state64_t *regs = saved_state64(iss);
++		pmap_t pmap = thread->map->pmap;
++		if (pcb->ifps == NULL) {
++			ml_set_interrupts_enabled(TRUE);
++			(void)linux64_fpu_ensure(thread);
++			continue;
++		}
++		void *fx_area = pcb->ifps;
++
++		thread->iotier_override = -1;
++
++		if (!entered_once) {
++			entered_once = 1;
++			linux64_call2(LINUX64_CALL_USER_ENTER, (unsigned long)regs->isf.rip, 0);
++		}
++
++		uint8_t fx_bounce[512] __attribute__((aligned(64)));
++		uint64_t fx_ptr = (uint64_t)(uintptr_t)fx_area;
++		boolean_t fx_bounced = FALSE;
++		if (fx_area != NULL && fx_ptr < 0xffffff8000000000ULL) {
++			bcopy(fx_area, fx_bounce, 512);
++			fx_ptr = (uint64_t)(uintptr_t)fx_bounce;
++			fx_bounced = TRUE;
++		}
++
++		struct linux64_x86_user_req req;
++		bzero(&req, sizeof(req));
++		req.rax    = regs->rax;    req.rbx    = regs->rbx;
++		req.rcx    = regs->rcx;    req.rdx    = regs->rdx;
++		req.rsi    = regs->rsi;    req.rdi    = regs->rdi;
++		req.rbp    = regs->rbp;    req.rsp    = regs->isf.rsp;
++		req.r8     = regs->r8;     req.r9     = regs->r9;
++		req.r10    = regs->r10;    req.r11    = regs->r11;
++		req.r12    = regs->r12;    req.r13    = regs->r13;
++		req.r14    = regs->r14;    req.r15    = regs->r15;
++		req.rip    = regs->isf.rip;
++		req.rflags = regs->isf.rflags;
++		req.fsbase = 0;
++		req.gsbase = pcb->cthread_self;
++		req.cr3    = pmap->pm_cr3;
++		req.fx_ptr = fx_ptr;
++
++		linux64_call(LINUX64_CALL_X86_USER_RUN, &req);
++		if (fx_bounced) {
++			bcopy(fx_bounce, fx_area, 512);
++		}
++		if (req.result != 0) {
++			panic("linux64_x86_user_return: LINUX64_CALL_X86_USER_RUN failed: %lld",
++			    (long long)req.result);
++		}
++
++		regs->rax        = req.rax;    regs->rbx        = req.rbx;
++		regs->rcx        = req.rcx;    regs->rdx        = req.rdx;
++		regs->rsi        = req.rsi;    regs->rdi        = req.rdi;
++		regs->rbp        = req.rbp;    regs->isf.rsp    = req.rsp;
++		regs->r8         = req.r8;     regs->r9         = req.r9;
++		regs->r10        = req.r10;    regs->r11        = req.r11;
++		regs->r12        = req.r12;    regs->r13        = req.r13;
++		regs->r14        = req.r14;    regs->r15        = req.r15;
++		regs->isf.rip    = req.rip;
++		regs->isf.rflags = req.rflags;
++		regs->isf.cs     = USER64_CS;
++		regs->isf.ss     = USER_DS;
++		pcb->cthread_self = req.gsbase;
++
++		linux64_count(LINUX64_CTR_EL0_EXC);
++		linux64_dbg[LINUX64_CTR_EL0_ESR] = ((uint64_t)(uint32_t)req.stop_kind << 32) | (uint32_t)req.vector;
++		linux64_dbg[LINUX64_CTR_EL0_FAR] = req.cr2;
++		linux64_dbg[LINUX64_CTR_EL0_PC]  = req.rip;
++
++		if (req.stop_kind == LINUX64_STOP_SYSCALL) {
++			uint32_t sclass = (uint32_t)req.rax & SYSCALL_CLASS_MASK;
++			regs->isf.cs = SYSCALL_CS;
++			regs->isf.err = req.rax;
++			regs->isf.trapno = T_SYSCALL;
++			thread->iotier_override = -1;
++
++			if (sclass == (SYSCALL_CLASS_UNIX << SYSCALL_CLASS_SHIFT)) {
++				thread->syscalls_unix++;
++				ml_set_interrupts_enabled(TRUE);
++				unix_syscall64(iss);
++				/* NOTREACHED */
++			} else if (sclass == (SYSCALL_CLASS_MACH << SYSCALL_CLASS_SHIFT)) {
++				thread->syscalls_mach++;
++				ml_set_interrupts_enabled(TRUE);
++				mach_call_munger64(iss);
++				/* NOTREACHED */
++			} else if (sclass == (SYSCALL_CLASS_MDEP << SYSCALL_CLASS_SHIFT)) {
++				ml_set_interrupts_enabled(TRUE);
++				machdep_syscall64(iss);
++				/* NOTREACHED */
++			} else if (sclass == (SYSCALL_CLASS_DIAG << SYSCALL_CLASS_SHIFT)) {
++				if (diagCall64(iss)) {
++					continue;
++				}
++				ml_set_interrupts_enabled(TRUE);
++				i386_exception(EXC_SYSCALL, 0x6000, 1);
++				/* NOTREACHED */
++			} else {
++				ml_set_interrupts_enabled(TRUE);
++				i386_exception(EXC_SYSCALL, (uint32_t)req.rax, 1);
++				/* NOTREACHED */
++			}
++		} else if (req.stop_kind == LINUX64_STOP_PAGEFAULT ||
++		    req.stop_kind == LINUX64_STOP_EXCEPTION) {
++			regs->isf.trapno = (uint16_t)req.vector;
++			regs->isf.err    = req.err_code;
++			regs->cr2        = req.cr2;
++			thread->iotier_override = -1;
++			user_trap(iss);
++		} else if (req.stop_kind == LINUX64_STOP_INTERRUPT) {
++			cpu_data_t *cdp = current_cpu_datap();
++			uint64_t now;
++
++			linux64_call2(LINUX64_CALL_PREEMPTED, 0, 0);
++			now = mach_absolute_time();
++			if (now >= cdp->rtclock_timer.deadline ||
++			    now >= cdp->rtclock_timer.queue.earliest_soft_deadline) {
++				linux64_count(LINUX64_CTR_RTCLOCK);
++				timer_intr(TRUE, req.rip);
++			}
++		} else {
++			panic("linux64_x86_user_return: unknown stop_kind=%d vector=%d",
++			    req.stop_kind, req.vector);
++		}
++	}
++}
++
++/*
++ * LINUX64 (xnulinux): Ring 0 kernel #PF (vector 14) handler invoked directly by
++ * fki_x86_kern_pf_entry while XNU's CR3 and GSBASE are live. Resolves legitimate
++ * XNU pageable kernel-map faults (skmem, bsd_pageable_map, UBC, etc.) via vm_fault()
++ * and checks recover_table before panicking cleanly via LINUX64_CALL_PANIC.
++ */
++void linux64_x86_kernel_pf(uint64_t cr2, uint64_t err_code, uint64_t *rip_ptr);
++void
++linux64_x86_kernel_pf(uint64_t cr2, uint64_t err_code, uint64_t *rip_ptr)
++{
++	uintptr_t rip = (uintptr_t)(*rip_ptr);
++	const struct recovery *rp;
++
++	if (kernel_map != VM_MAP_NULL &&
++	    cr2 >= 0xffffff8000000000ULL && cr2 < 0xffffffee00000000ULL) {
++		vm_prot_t prot = VM_PROT_READ;
++		if (err_code & T_PF_WRITE) {
++			prot |= VM_PROT_WRITE;
++		}
++		if (err_code & T_PF_EXECUTE) {
++			prot |= VM_PROT_EXECUTE;
++		}
++		if (ml_get_interrupts_enabled() || startup_phase < STARTUP_SUB_EARLY_BOOT) {
++			kern_return_t kr = vm_fault(kernel_map, (vm_map_offset_t)cr2, prot,
++			    FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
++			if (kr == KERN_SUCCESS) {
++				return;
++			}
++		}
++	}
++
++	rp = find_recovery_entry(rip);
++	if (rp != NULL) {
++		*rip_ptr = (uint64_t)rp->recover_addr;
++		return;
++	}
++
++	panic("LINUX64 unhandled kernel #PF: cr2=0x%llx err=0x%llx rip=0x%llx",
++	    (unsigned long long)cr2, (unsigned long long)err_code, (unsigned long long)rip);
++}
++
++/*
++ * LINUX64 (xnulinux): Ring 0 kernel #GP (vector 13) handler invoked directly by
++ * fki_x86_kern_gp_entry. Supports recover_table (rdmsr_carefully / wrmsr_carefully)
++ * and turns any other kernel #GP into a clean XNU panic instead of a Linux double fault.
++ */
++void linux64_x86_kernel_gp(uint64_t err_code, uint64_t *rip_ptr);
++void
++linux64_x86_kernel_gp(uint64_t err_code, uint64_t *rip_ptr)
++{
++	uintptr_t rip = (uintptr_t)(*rip_ptr);
++	const struct recovery *rp = find_recovery_entry(rip);
++
++	if (rp != NULL) {
++		*rip_ptr = (uint64_t)rp->recover_addr;
++		return;
++	}
++
++	panic("LINUX64 unhandled kernel #GP: err=0x%llx rip=0x%llx",
++	    (unsigned long long)err_code, (unsigned long long)rip);
++}
++
+ #if DEVELOPMENT || DEBUG
+ static int trap_handled;
+ 
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index c3df6c2..1f78530 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -368,7 +368,9 @@ random_cpu_init(int cpu)
+ 		panic("random_cpu_init: kernel prng has not been installed");
+ 	}
+ 
+-	prng_funcs.initgen(prng_ctx, cpu);
++	if (prng_funcs.initgen != NULL) {
++		prng_funcs.initgen(prng_ctx, cpu);
++	}
+ }
+ 
+ /* export good random numbers to the rest of the kernel */
+@@ -437,7 +439,9 @@ write_random(void * buffer, u_int numbytes)
+ 		memcpy(seed, buffer, numbytes);
+ 	}
+ 
+-	prng_funcs.reseed(prng_ctx, sizeof(seed), seed);
++	if (prng_funcs.reseed != NULL) {
++		prng_funcs.reseed(prng_ctx, sizeof(seed), seed);
++	}
+ 	cc_clear(sizeof(seed), seed);
+ 
+ 	return 0;
+diff --git a/osfmk/x86_64/copyio.c b/osfmk/x86_64/copyio.c
+index efa4a8d..d1ed4df 100644
+--- a/osfmk/x86_64/copyio.c
++++ b/osfmk/x86_64/copyio.c
+@@ -45,6 +45,7 @@
+ 
+ #include <kern/copyout_shim.h>
+ #include <kern/zalloc_internal.h>
++#include <linux64/linux64.h>
+ 
+ #undef copyin
+ #undef copyout
+@@ -164,6 +165,110 @@ user_access_disable(void)
+ #define COPYIO_TRACE(x, a, b, c, d, e) do { } while(0)
+ #endif
+ 
++static int
++linux64_copyio(int copy_type, user_addr_t user_addr, char *kernel_addr,
++    vm_size_t nbytes, vm_size_t *lencopied)
++{
++	thread_t        thread = current_thread();
++	vm_map_t        map = thread->map;
++	pmap_t          pmap = map->pmap;
++	boolean_t       need_write;
++	vm_prot_t       need_prot;
++	vm_size_t       done = 0;
++
++	need_write = (copy_type == COPYOUT || copy_type == COPYOUTPHYS ||
++	    copy_type == COPYOUTATOMIC32 || copy_type == COPYOUTATOMIC64);
++	need_prot = need_write ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
++
++	while (done < nbytes) {
++		user_addr_t     uva = user_addr + done;
++		vm_size_t       page_rem = PAGE_SIZE - (uva & PAGE_MASK);
++		vm_size_t       chunk = nbytes - done;
++		vm_prot_t       prot = 0;
++		pmap_paddr_t    pa;
++		char            *kva;
++
++		if (chunk > page_rem) {
++			chunk = page_rem;
++		}
++
++		pa = pmap_find_pa_prot(pmap, uva, &prot);
++		if ((prot & need_prot) != need_prot) {
++			if (get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
++				return EFAULT;
++			}
++			kern_return_t kr = vm_fault(map, trunc_page_64(uva), need_prot,
++			    FALSE, VM_KERN_MEMORY_NONE, THREAD_ABORTSAFE, NULL, 0);
++			if (kr != KERN_SUCCESS) {
++				return EFAULT;
++			}
++			prot = 0;
++			pa = pmap_find_pa_prot(pmap, uva, &prot);
++			if ((prot & need_prot) != need_prot) {
++				return EFAULT;
++			}
++		}
++
++		kva = (char *)PHYSMAP_PTOV(pa);
++
++		switch (copy_type) {
++		case COPYIN:
++			bcopy(kva, kernel_addr + done, chunk);
++			break;
++		case COPYOUT:
++			bcopy(kernel_addr + done, kva, chunk);
++			pmap_set_modify((ppnum_t)i386_btop(pa));
++			break;
++		case COPYINPHYS:
++			bcopy(kva, (void *)PHYSMAP_PTOV((addr64_t)(uintptr_t)kernel_addr + done), chunk);
++			break;
++		case COPYOUTPHYS:
++			bcopy((const void *)PHYSMAP_PTOV((addr64_t)(uintptr_t)kernel_addr + done), kva, chunk);
++			pmap_set_modify((ppnum_t)i386_btop(pa));
++			break;
++		case COPYINATOMIC32:
++			*(uint32_t *)(void *)kernel_addr = __atomic_load_n((uint32_t *)(void *)kva, __ATOMIC_RELAXED);
++			return 0;
++		case COPYINATOMIC64:
++			*(uint64_t *)(void *)kernel_addr = __atomic_load_n((uint64_t *)(void *)kva, __ATOMIC_RELAXED);
++			return 0;
++		case COPYOUTATOMIC32:
++			__atomic_store_n((uint32_t *)(void *)kva, *(uint32_t *)(void *)kernel_addr, __ATOMIC_RELAXED);
++			pmap_set_modify((ppnum_t)i386_btop(pa));
++			return 0;
++		case COPYOUTATOMIC64:
++			__atomic_store_n((uint64_t *)(void *)kva, *(uint64_t *)(void *)kernel_addr, __ATOMIC_RELAXED);
++			pmap_set_modify((ppnum_t)i386_btop(pa));
++			return 0;
++		case COPYINSTR: {
++			for (vm_size_t i = 0; i < chunk; i++) {
++				char c = kva[i];
++				kernel_addr[done + i] = c;
++				if (c == '\0') {
++					if (lencopied) {
++						*lencopied = done + i + 1;
++					}
++					return 0;
++				}
++			}
++			break;
++		}
++		default:
++			return EFAULT;
++		}
++
++		done += chunk;
++	}
++
++	if (copy_type == COPYINSTR) {
++		if (lencopied) {
++			*lencopied = done;
++		}
++		return ENAMETOOLONG;
++	}
++	return 0;
++}
++
+ static int
+ copyio(int copy_type, user_addr_t user_addr, char *kernel_addr,
+     vm_size_t nbytes, vm_size_t *lencopied, int use_kernel_map)
+@@ -232,6 +337,11 @@ copyio(int copy_type, user_addr_t user_addr, char *kernel_addr,
+ 	}
+ #endif
+ 
++	if (linux64_hook && pmap != kernel_pmap && !use_kernel_map) {
++		error = linux64_copyio(copy_type, user_addr, kernel_addr, nbytes, lencopied);
++		goto out;
++	}
++
+ 	/*
+ 	 * If the no_shared_cr3 boot-arg is set (true), the kernel runs on
+ 	 * its own pmap and cr3 rather than the user's -- so that wild accesses
+diff --git a/osfmk/x86_64/locore.s b/osfmk/x86_64/locore.s
+index 9aef121..6c01a53 100644
+--- a/osfmk/x86_64/locore.s
++++ b/osfmk/x86_64/locore.s
+@@ -181,6 +181,13 @@ LEXT(thread_exception_return_internal)
+ #else
+ LEXT(thread_exception_return)
+ #endif
++	cmpq	$0, EXT(linux64_hook)(%rip)
++	je	L_ter_native
++	movq	%gs:CPU_KERNEL_STACK, %rsp
++	andq	$-16, %rsp
++	xorq	%rbp, %rbp
++	jmp	EXT(linux64_x86_user_return)
++L_ter_native:
+ 	cli
+ 	xorl	%ecx, %ecx		/* don't check if we're in the PFZ */
+ 	jmp	EXT(return_from_trap)

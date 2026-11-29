@@ -63,6 +63,27 @@ struct fki_utcb_stop {
 	fki_u64 fault_addr, fault_ip, esr;
 };
 
+#if defined(__x86_64__)
+/* Native Ring 0 -> Ring 3 user execution state on x86_64. */
+struct fki_x86_user_regs {
+	fki_u64 rax, rbx, rcx, rdx;
+	fki_u64 rsi, rdi, rbp, rsp;
+	fki_u64 r8, r9, r10, r11;
+	fki_u64 r12, r13, r14, r15;
+	fki_u64 rip, rflags;
+	fki_u64 fsbase, gsbase;
+	fki_u64 cr3;
+	fki_u64 fx_ptr;		/* optional 16-byte-aligned 512-byte FXSAVE64 area (0 = skip) */
+};
+
+struct fki_x86_user_stop {
+	int kind;		/* FKI_STOP_SYSCALL / PAGEFAULT / EXCEPTION / INTERRUPT */
+	int vector;		/* IDT vector (0..255), 0 for SYSCALL */
+	fki_u64 err_code;	/* hardware error code (or 0) */
+	fki_u64 cr2;		/* faulting linear address (for PAGEFAULT) */
+};
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -140,6 +161,19 @@ int fki_utcb_resume(void *utcb, struct fki_utcb_regs *regs, struct fki_utcb_stop
 int fki_utcb_sync_regs(void *utcb, struct fki_utcb_regs *regs);
 int fki_utcb_fpu_read(void *utcb, void *buf, unsigned long len);
 int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len);
+#if defined(__x86_64__)
+/* Run Ring 3 user code on this CPU (called inside fki_enter, IRQs & preemption off). */
+int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *stop);
+/*
+ * Native Ring 0 XNU kernel #PF (vector 14) and #GP (vector 13) trap hooks.
+ * pf_fn(cr2, err_code, &rip) and gp_fn(err_code, &rip) execute directly in XNU Ring 0
+ * with XNU's CR3 and GSBASE live, then iretq back to the faulting instruction (or
+ * updated recovery RIP). Pass 0, 0 to disarm.
+ */
+void fki_x86_kern_trap_set(unsigned long pf_fn, unsigned long gp_fn);
+void fki_x86_kern_idt_load(void);
+void fki_x86_linux_idt_load(void);
+#endif
 /*
  * Called from inside fki_enter() (preemption and IRQs off): let Linux run (IRQs and preemption on)
  * until the counter reaches deadline or max_ns pass, or fki_kick_cpu() is called for this CPU, then return with them off

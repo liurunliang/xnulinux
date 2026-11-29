@@ -20,11 +20,15 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <asm/cpufeature.h>
+#include <asm/desc.h>
 #include <asm/fpu/api.h>
+#include <asm/fsgsbase.h>
+#include <asm/msr.h>
 #include <asm/nospec-branch.h>
 #include <asm/page.h>
 #include <asm/pgtable.h>
 #include <asm/processor.h>
+#include <asm/segment.h>
 #include <asm/special_insns.h>
 #include <asm/tlbflush.h>
 #include <asm/tsc.h>
@@ -613,6 +617,216 @@ EXPORT_SYMBOL(fki_utcb_fpu_read);
 int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len) { return -EOPNOTSUPP; }
 EXPORT_SYMBOL(fki_utcb_fpu_write);
 
+/* ---- Native Ring 0 -> Ring 3 user execution (x86_64) ---- */
+
+struct fki_x86_user_ctx {
+	u8 trap_stack[0xe00];		/* 3.5 KiB Ring 0 trap landing stack (grows down from &self) */
+	u64 self;			/* 0xe00: pointer to this struct; TSS.sp0 points here */
+	u64 host_rsp;			/* 0xe08 */
+	u64 regs_ptr;			/* 0xe10 */
+	u64 stop_ptr;			/* 0xe18 */
+	u64 linux_cr3;			/* 0xe20 */
+	u64 linux_gsbase;		/* 0xe28 */
+	u64 linux_fsbase;		/* 0xe30 */
+	u64 linux_kgsbase;		/* 0xe38 */
+	u64 linux_lstar;		/* 0xe40 */
+	u64 linux_sp0;			/* 0xe48 */
+	u64 linux_idt_table;		/* 0xe50 */
+	u64 sp0_ptr;			/* 0xe58 */
+	u64 tmp_user_rsp;		/* 0xe60 */
+	u64 tmp_rax;			/* 0xe68 */
+	u64 tmp_rdi;			/* 0xe70 */
+	u64 tmp_rcx;			/* 0xe78 */
+	u64 tmp_rdx;			/* 0xe80 */
+	struct desc_ptr linux_idtr;	/* 0xe88 (10 bytes + 6 pad) */
+	u8 _pad_linux_idtr[6];
+	struct desc_ptr user_idtr;	/* 0xe98 (10 bytes + 6 pad) */
+	u8 _pad_user_idtr[6];
+	u64 user_cs;			/* 0xea8 */
+	u64 user_ds;			/* 0xeb0 */
+	u64 kern_cs;			/* 0xeb8 */
+	u64 kern_ds;			/* 0xec0 */
+};
+
+extern int fki_x86_user_enter(struct fki_x86_user_ctx *ctx);
+extern u8 fki_x86_idt_stubs[];
+
+static gate_desc fki_x86_user_idt[256] __page_aligned_bss;
+static struct desc_ptr fki_x86_user_idtr;
+static struct fki_x86_user_ctx *fki_user_ctx[NR_CPUS];
+
+static void fki_x86_init_user_idt(void)
+{
+	int vec;
+
+	for (vec = 0; vec < 256; vec++) {
+		unsigned long addr = (unsigned long)(fki_x86_idt_stubs + vec * 16);
+		gate_desc g = {
+			.offset_low    = (u16)(addr & 0xffffUL),
+			.segment       = __KERNEL_CS,
+			.bits = {
+				.ist  = 0,
+				.zero = 0,
+				.type = GATE_INTERRUPT,
+				.dpl  = (vec == 3 || vec == 4) ? 3 : 0,
+				.p    = 1,
+			},
+			.offset_middle = (u16)((addr >> 16) & 0xffffUL),
+			.offset_high   = (u32)(addr >> 32),
+			.reserved      = 0,
+		};
+		fki_x86_user_idt[vec] = g;
+	}
+	fki_x86_user_idtr.size = sizeof(fki_x86_user_idt) - 1;
+	fki_x86_user_idtr.address = (unsigned long)fki_x86_user_idt;
+}
+
+int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *stop)
+{
+	struct fki_x86_user_ctx *ctx;
+	u64 user_rflags;
+	int cpu;
+
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, self) != 0xe00);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, host_rsp) != 0xe08);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, regs_ptr) != 0xe10);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, stop_ptr) != 0xe18);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, linux_cr3) != 0xe20);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, linux_gsbase) != 0xe28);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, linux_fsbase) != 0xe30);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, linux_kgsbase) != 0xe38);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, linux_lstar) != 0xe40);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, linux_sp0) != 0xe48);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, linux_idt_table) != 0xe50);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, sp0_ptr) != 0xe58);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, tmp_user_rsp) != 0xe60);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, linux_idtr) != 0xe88);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, user_idtr) != 0xe98);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, user_cs) != 0xea8);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, user_ds) != 0xeb0);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, kern_cs) != 0xeb8);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, kern_ds) != 0xec0);
+	BUILD_BUG_ON(sizeof(struct fki_x86_user_ctx) > PAGE_SIZE);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, rip) != 0x80);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, rflags) != 0x88);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, fsbase) != 0x90);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, gsbase) != 0x98);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, cr3) != 0xa0);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, fx_ptr) != 0xa8);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_stop, kind) != 0x00);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_stop, vector) != 0x04);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_stop, err_code) != 0x08);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_stop, cr2) != 0x10);
+
+	if (!regs || !stop || !regs->cr3)
+		return -EINVAL;
+	if (!irqs_disabled())
+		return -EINVAL;
+
+	/* Guard iretq against non-canonical or kernel-half user RIP/RSP/TLS bases. */
+	if (regs->rip >= 0x0000800000000000ULL || regs->rsp >= 0x0000800000000000ULL) {
+		stop->kind = FKI_STOP_EXCEPTION;
+		stop->vector = 13; /* #GP */
+		stop->err_code = 0;
+		stop->cr2 = 0;
+		return 0;
+	}
+	if (regs->fsbase >= 0x0000800000000000ULL)
+		regs->fsbase = 0;
+	if (regs->gsbase >= 0x0000800000000000ULL)
+		regs->gsbase = 0;
+	if (regs->fx_ptr && (regs->fx_ptr & 15ULL))
+		return -EINVAL;
+
+	cpu = smp_processor_id();
+	ctx = fki_user_ctx[cpu];
+	if (!ctx)
+		return -ENOMEM;
+
+	/* Sanitize user RFLAGS: preserve safe user flags, force IF=1 & bit1=1, clear IOPL/NT/VM/VIF/VIP. */
+	user_rflags = (regs->rflags & 0x00250dd5ULL) | 0x202ULL;
+	regs->rflags = user_rflags;
+
+	ctx->self = (u64)ctx;
+	ctx->regs_ptr = (u64)regs;
+	ctx->stop_ptr = (u64)stop;
+	ctx->linux_cr3 = __read_cr3();
+	ctx->linux_gsbase = rdgsbase();
+	ctx->linux_fsbase = rdfsbase();
+	rdmsrl(MSR_KERNEL_GS_BASE, ctx->linux_kgsbase);
+	rdmsrl(MSR_LSTAR, ctx->linux_lstar);
+	ctx->sp0_ptr = (u64)&this_cpu_ptr(&cpu_tss_rw)->x86_tss.sp0;
+	ctx->linux_sp0 = *(u64 *)ctx->sp0_ptr;
+	store_idt(&ctx->linux_idtr);
+	ctx->linux_idt_table = ctx->linux_idtr.address;
+	ctx->user_idtr = fki_x86_user_idtr;
+	ctx->user_cs = __USER_CS;
+	ctx->user_ds = __USER_DS;
+	ctx->kern_cs = __KERNEL_CS;
+	ctx->kern_ds = __KERNEL_DS;
+
+	return fki_x86_user_enter(ctx);
+}
+EXPORT_SYMBOL(fki_x86_run_user);
+
+/* ---- Native Ring 0 XNU kernel #PF / #GP trap IDT ---- */
+
+extern void fki_x86_kern_pf_entry(void);
+extern void fki_x86_kern_gp_entry(void);
+
+static gate_desc fki_x86_kern_idt[256] __page_aligned_bss;
+struct desc_ptr fki_x86_kern_idtr;
+struct desc_ptr fki_x86_linux_idtr;
+int fki_x86_kern_idt_armed;
+unsigned long fki_x86_kern_pf_cb;
+unsigned long fki_x86_kern_gp_cb;
+
+EXPORT_SYMBOL(fki_x86_kern_idt_load);
+EXPORT_SYMBOL(fki_x86_linux_idt_load);
+
+static void fki_x86_set_gate(gate_desc *idt, int vec, unsigned long addr)
+{
+	gate_desc g = {
+		.offset_low    = (u16)(addr & 0xffffUL),
+		.segment       = __KERNEL_CS,
+		.bits = {
+			.ist  = 0,
+			.zero = 0,
+			.type = GATE_INTERRUPT,
+			.dpl  = 0,
+			.p    = 1,
+		},
+		.offset_middle = (u16)((addr >> 16) & 0xffffUL),
+		.offset_high   = (u32)(addr >> 32),
+		.reserved      = 0,
+	};
+	idt[vec] = g;
+}
+
+void fki_x86_kern_trap_set(unsigned long pf_fn, unsigned long gp_fn)
+{
+	if (!pf_fn && !gp_fn) {
+		WRITE_ONCE(fki_x86_kern_idt_armed, 0);
+		WRITE_ONCE(fki_x86_kern_pf_cb, 0);
+		WRITE_ONCE(fki_x86_kern_gp_cb, 0);
+		return;
+	}
+	store_idt(&fki_x86_linux_idtr);
+	memcpy(fki_x86_kern_idt, (const void *)fki_x86_linux_idtr.address,
+	       min_t(size_t, sizeof(fki_x86_kern_idt), fki_x86_linux_idtr.size + 1));
+	if (pf_fn)
+		fki_x86_set_gate(fki_x86_kern_idt, 14, (unsigned long)fki_x86_kern_pf_entry);
+	if (gp_fn)
+		fki_x86_set_gate(fki_x86_kern_idt, 13, (unsigned long)fki_x86_kern_gp_entry);
+	fki_x86_kern_idtr.size = sizeof(fki_x86_kern_idt) - 1;
+	fki_x86_kern_idtr.address = (unsigned long)fki_x86_kern_idt;
+	WRITE_ONCE(fki_x86_kern_pf_cb, pf_fn);
+	WRITE_ONCE(fki_x86_kern_gp_cb, gp_fn);
+	wmb();
+	WRITE_ONCE(fki_x86_kern_idt_armed, 1);
+}
+EXPORT_SYMBOL(fki_x86_kern_trap_set);
+
 /* ---- arch init / exit ---- */
 
 static void fki_free_alt_stacks(void)
@@ -623,6 +837,9 @@ static void fki_free_alt_stacks(void)
 		if (fki_alt_stack[cpu])
 			free_pages((unsigned long)fki_alt_stack[cpu], FKI_ALT_STACK_ORDER);
 		fki_alt_stack[cpu] = NULL;
+		if (fki_user_ctx[cpu])
+			free_page((unsigned long)fki_user_ctx[cpu]);
+		fki_user_ctx[cpu] = NULL;
 	}
 }
 
@@ -652,17 +869,26 @@ int fki_arch_init(void)
 	if (static_cpu_has(X86_FEATURE_PTI))
 		pr_warn("fki: Linux PTI (KPTI) is enabled; M2/M3 hosted XNU recommends booting with pti=off\n");
 #endif
+	fki_x86_init_user_idt();
 	for_each_possible_cpu(cpu) {
 		struct page *pg = alloc_pages(GFP_KERNEL, FKI_ALT_STACK_ORDER);
+		struct page *upg;
 
 		if (!pg) {
 			fki_free_alt_stacks();
 			return -ENOMEM;
 		}
 		fki_alt_stack[cpu] = page_address(pg);
+
+		upg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!upg) {
+			fki_free_alt_stacks();
+			return -ENOMEM;
+		}
+		fki_user_ctx[cpu] = page_address(upg);
 	}
 	fki_reserve();
-	pr_info("fki: x86_64 Ring 0 backend ready (tsc_khz=%u, 4-level paging, FSGSBASE, RDTSCP)\n", tsc_khz);
+	pr_info("fki: x86_64 Ring 0/3 backend ready (tsc_khz=%u, 4-level paging, FSGSBASE, RDTSCP)\n", tsc_khz);
 	return 0;
 }
 

@@ -43,6 +43,7 @@
 	jz	103f
 	wrfsbase %rax
 103:
+	call	fki_x86_kern_idt_load
 .endm
 
 /*
@@ -77,6 +78,7 @@
 	je	203f
 	wrfsbase %rcx
 203:
+	call	fki_x86_linux_idt_load
 .endm
 
 	.text
