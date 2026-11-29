@@ -96,7 +96,9 @@ static unsigned int xnu_cpu_to_slot[XNU_MAX_CPUS];
 static void *cpu_threads[XNU_MAX_CPUS];
 static volatile unsigned long cpu_start_arg[XNU_MAX_CPUS];
 static volatile int cpu_running[XNU_MAX_CPUS];
-static volatile int stop_run;
+static int stop_run;		/* writing 1 ends the run at XNU's next host call */
+module_param(stop_run, int, 0644);
+static int stop_logged;
 static u64_t a_slave_init;
 static volatile unsigned int *xnu_ipi_pending;
 static unsigned long upcalls_slot[LINUX64_CPU_SLOTS];
@@ -145,6 +147,7 @@ static void trigger_stop_all(void)
 {
 	int me_slot = (int)this_slot();
 
+	__atomic_store_n(&stop_logged, 1, __ATOMIC_RELEASE);
 	__atomic_store_n(&stop_run, 1, __ATOMIC_RELEASE);
 	for (int c = 0; c < ncpus_active; c++) {
 		unsigned int s = xnu_cpu_to_slot[c];
@@ -767,15 +770,21 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 {
 	unsigned slot = this_slot();
 
-	if (__atomic_load_n(&stop_run, __ATOMIC_ACQUIRE))
+	if (__atomic_load_n(&stop_run, __ATOMIC_ACQUIRE)) {
+		if (!__atomic_exchange_n(&stop_logged, 1, __ATOMIC_ACQ_REL))
+			logs("xnu: run stopped by the host (stop_run)");
 		return 1;
+	}
 	long r = xnu_hook_body(call, a1, a2, slot);
 	if (r) {
 		trigger_stop_all();
 		return 1;
 	}
-	if (__atomic_load_n(&stop_run, __ATOMIC_ACQUIRE))
+	if (__atomic_load_n(&stop_run, __ATOMIC_ACQUIRE)) {
+		if (!__atomic_exchange_n(&stop_logged, 1, __ATOMIC_ACQ_REL))
+			logs("xnu: run stopped by the host (stop_run)");
 		return 1;
+	}
 	return 0;
 }
 
@@ -826,6 +835,7 @@ static int run_m1(void)
 		unsigned s0 = this_slot();
 		upcalls_slot[s0] = 0;
 		stop_run = 0;
+	stop_logged = 0;
 		aborted = xnu_world_call(up, (unsigned long)xnu_world_upcall);
 		logkv("xnu: upcall test aborted", (u64_t)aborted);
 		logkv("xnu: upcall test count", upcalls_slot[s0]);
@@ -1209,6 +1219,7 @@ static int run_m2_boot(void)
 	}
 	tables_installed = 0;
 	stop_run = 0;
+	stop_logged = 0;
 	kcount = 0;
 	cons_len = 0;
 	x_zero(upcalls_slot, sizeof(upcalls_slot));

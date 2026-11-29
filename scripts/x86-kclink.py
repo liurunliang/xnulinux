@@ -265,10 +265,10 @@ def patch_x86_code_refs(seg_buf, seg_vm, seg_sects, in_old_k, old_k_addrs, our_k
 
         # Pass 1: detect LLVM PIC switch jump tables embedded at function tails
         # (referenced by `lea tgt(%rip)` with signed int32 entries pointing back
-        # into [fn_start, tgt)). Mask them with NOPs in a scratch buffer before
-        # final disassembly so jump-table words are never misdecoded or patched.
+        # into [fn_start, tgt)). Walk exact 4-byte entries so static functions
+        # placed after a jump table (absent from LC_SYMTAB) are never masked.
         lines = disasm(sec_bytes, sec_addr)
-        jt_by_fn = {}
+        jt_ranges = []
         for line in lines:
             if "lea" not in line:
                 continue
@@ -284,15 +284,19 @@ def patch_x86_code_refs(seg_buf, seg_vm, seg_sects, in_old_k, old_k_addrs, our_k
             fn_end = fn_starts[fidx + 1] if fidx + 1 < len(fn_starts) else sec_end
             if tgt >= fn_end or tgt + 4 > fn_end:
                 continue
-            d0 = struct.unpack_from("<i", sec_bytes, tgt - sec_addr)[0]
-            if fn_start <= tgt + d0 < tgt:
-                prev = jt_by_fn.get(fidx)
-                if prev is None or tgt < prev[0]:
-                    jt_by_fn[fidx] = (tgt, fn_end)
+            jt_e = tgt
+            while jt_e + 4 <= fn_end:
+                d = struct.unpack_from("<i", sec_bytes, jt_e - sec_addr)[0]
+                if fn_start <= tgt + d < tgt:
+                    jt_e += 4
+                else:
+                    break
+            if jt_e > tgt:
+                jt_ranges.append((tgt, jt_e))
 
-        if jt_by_fn:
+        if jt_ranges:
             masked = bytearray(sec_bytes)
-            for jt_s, jt_e in jt_by_fn.values():
+            for jt_s, jt_e in jt_ranges:
                 masked[jt_s - sec_addr:jt_e - sec_addr] = b"\x90" * (jt_e - jt_s)
             lines = disasm(bytes(masked), sec_addr)
 
