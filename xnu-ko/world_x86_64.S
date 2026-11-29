@@ -182,7 +182,7 @@ xnu_world_upcall:
 	TO_LINUX_STATE
 
 	/*
-	 * If XNU has already pivoted onto its own stack (inside [0xffffff8000000000, 0xffffffee00000000)),
+	 * If XNU has already pivoted onto its own stack (inside [0xffffff8000000000, 0xffffffef00000000)),
 	 * switch back to Linux's saved kernel stack (48(%r11) - 8) so fki_leave/schedule/printk run
 	 * on Linux's task stack. If XNU is still on Linux's stack (early boot before x86_init_wrapper),
 	 * stay below XNU's live frames on that stack.
@@ -191,7 +191,7 @@ xnu_world_upcall:
 	movabsq	$0xffffff8000000000, %rcx
 	cmpq	%rcx, %rax
 	jb	301f
-	movabsq	$0xffffffee00000000, %rcx
+	movabsq	$0xffffffef00000000, %rcx
 	cmpq	%rcx, %rax
 	jae	301f
 	movq	48(%r11), %rsp

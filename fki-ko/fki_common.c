@@ -93,6 +93,19 @@ int fki_cpu_map(int cpu)
 	return cpu >= 0 && cpu < cpu_list_n ? cpu_list[cpu] : -1;
 }
 
+int fki_lcpu_to_xnu_cpu(int lcpu)
+{
+	int i;
+
+	if (!cpu_list_n)
+		return lcpu;
+	for (i = 0; i < cpu_list_n; i++) {
+		if (cpu_list[i] == lcpu)
+			return i;
+	}
+	return 0;
+}
+
 int fki_bind_cpu(int cpu)
 {
 	cpu = fki_cpu_map(cpu);

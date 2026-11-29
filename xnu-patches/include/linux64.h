@@ -43,6 +43,7 @@ extern unsigned long linux64_phys_base;
 extern unsigned long linux64_mem_size;
 extern unsigned long linux64_tsc_hz;
 extern unsigned int linux64_ncpus;
+extern unsigned int linux64_cpu_slots[LINUX64_MAX_CPUS];
 #endif
 /* This CPU's slot in the per-CPU arrays: valid before XNU knows its cpu number */
 static inline unsigned

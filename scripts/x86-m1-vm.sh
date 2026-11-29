@@ -144,10 +144,11 @@ HOSTDISK="${HOSTDISK:-}"
 TRUSTCACHE="${TRUSTCACHE:-}"
 SHARE_DIR="${SHARE_DIR:-}"
 M3B_DISK="${M3B_DISK:-x86_64SURamDisk.dmg}"
-M3B_BOOT_ARGS="${M3B_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=1 rd=md0}"
+XNU_CPUS="${XNU_CPUS:-1}"
+M3B_BOOT_ARGS="${M3B_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0}"
 M4A_DISK="${M4A_DISK:-$ROOT/build/macos26-intel/macos26-root.hfs}"
 M4A_SNAPSHOT="${M4A_SNAPSHOT:-1}"
-M4A_BOOT_ARGS="${M4A_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=1 rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050}"
+M4A_BOOT_ARGS="${M4A_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050}"
 
 # 2b. For TEST_MODE=m3, build the freestanding static x86_64 Mach-O /sbin/launchd if HOSTDISK not given.
 if [ "$TEST_MODE" = "m3" ] && [ -z "$HOSTDISK" ]; then
@@ -219,7 +220,7 @@ if [ "$TEST_MODE" = "m4a" ]; then
     CI_ARG="console_in=/tmp/xnu_cons_in"
     (sleep ${M4A_CONSOLE_DELAY:-20}; cat /tmp/xnu_cmd.txt >> /tmp/xnu_cons_in) &
   fi
-  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB idle_max=${M4A_IDLE_MAX:-2000} \
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS idle_max=${M4A_IDLE_MAX:-2000} \
     hostdisk=/dev/vda hostdisk_rw=1 \$TC_ARG \$CI_ARG \
     'boot_args="$M4A_BOOT_ARGS"' \
     $XNU_EXTRA
@@ -246,7 +247,7 @@ elif [ "$TEST_MODE" = "m3b" ]; then
     CI_ARG="console_in=/tmp/xnu_cons_in"
     (sleep ${M3B_CONSOLE_DELAY:-8}; cat /tmp/xnu_cmd.txt >> /tmp/xnu_cons_in) &
   fi
-  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB idle_max=500 \
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS idle_max=500 \
     hostdisk=/mnt/$M3B_DISK \$TC_ARG \$CI_ARG \
     'boot_args="$M3B_BOOT_ARGS"' \
     $XNU_EXTRA
@@ -259,9 +260,9 @@ elif [ "$TEST_MODE" = "m3b" ]; then
   echo "=== DONE (mode4=\$RC4) ==="
 elif [ "$TEST_MODE" = "m3" ]; then
   echo "=== [2] M3a Ring 3 userspace boot test (mode=4 ram_mb=$CARVE_MB hostdisk=/lib/firmware/xnu/hostdisk.img $XNU_EXTRA) ==="
-  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB idle_max=500 \
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS idle_max=500 \
     hostdisk=/lib/firmware/xnu/hostdisk.img \
-    'boot_args="debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=1 rd=md0"' \
+    'boot_args="debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0"' \
     $XNU_EXTRA
   RC4=\$?
   echo "xnu.ko mode=4 (m3) rc=\$RC4"
@@ -272,7 +273,7 @@ elif [ "$TEST_MODE" = "m3" ]; then
   echo "=== DONE (mode4=\$RC4) ==="
 elif [ "$TEST_MODE" = "m2" ]; then
   echo "=== [2] M2 boot test (mode=4 ram_mb=$CARVE_MB $XNU_EXTRA) ==="
-  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB $XNU_EXTRA
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS $XNU_EXTRA
   RC4=\$?
   echo "xnu.ko mode=4 rc=\$RC4"
   rmmod xnu 2>/dev/null || true

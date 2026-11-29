@@ -63,10 +63,22 @@ static void *hd_file;
 static fki_u64 hd_size;
 static void *ci_file;
 static fki_u64 ci_off;
-static unsigned long upcall_count;
-static unsigned long kcount;
-static unsigned long idle_count;
-static unsigned long user_run_count;
+static int ci_lock;
+static int cons_lock;
+static int tables_lock;
+static int ncpus_active = 1;
+static int slot_to_xnu_cpu[LINUX64_CPU_SLOTS];
+static unsigned int xnu_cpu_to_slot[XNU_MAX_CPUS];
+static void *cpu_threads[XNU_MAX_CPUS];
+static volatile unsigned long cpu_start_arg[XNU_MAX_CPUS];
+static volatile int cpu_running[XNU_MAX_CPUS];
+static volatile int stop_run;
+static u64_t a_slave_init;
+static volatile unsigned int *xnu_ipi_pending;
+static unsigned long upcalls_slot[LINUX64_CPU_SLOTS];
+static unsigned long idle_slot[LINUX64_CPU_SLOTS];
+static unsigned long user_run_slot[LINUX64_CPU_SLOTS];
+static volatile unsigned long kcount;
 static int tables_installed;
 static char cons_line[1000];
 static unsigned cons_len;
@@ -76,8 +88,49 @@ static u64_t diag_macho_va;
 
 /* XNU x86_64 kernel window inside Linux PML4[511]: PDPT[0..443] (444 GiB, below EFI at 0xffffffef00000000). */
 #define XNU_X86_VA_LO     0xffffff8000000000ULL
-#define XNU_X86_VA_HI     0xffffffee00000000ULL
+#define XNU_X86_VA_HI     0xffffffef00000000ULL
 #define XNU_X86_PDPT_LAST 443
+
+static inline unsigned this_slot(void)
+{
+	unsigned int aux;
+
+	__asm__ volatile ("rdtscp" : "=c"(aux) :: "rax", "rdx");
+	return aux & (LINUX64_CPU_SLOTS - 1);
+}
+
+static inline struct xnu_world_x86 *this_world(void)
+{
+	struct xnu_world_x86 *w = xnu_worlds[this_slot()];
+
+	return w ? w : &xnu_W;
+}
+
+static inline void xnu_spin_lock(int *lk)
+{
+	while (__atomic_exchange_n(lk, 1, __ATOMIC_ACQUIRE) != 0)
+		__builtin_ia32_pause();
+}
+
+static inline void xnu_spin_unlock(int *lk)
+{
+	__atomic_store_n(lk, 0, __ATOMIC_RELEASE);
+}
+
+static void trigger_stop_all(void)
+{
+	int me_slot = (int)this_slot();
+
+	__atomic_store_n(&stop_run, 1, __ATOMIC_RELEASE);
+	for (int c = 0; c < ncpus_active; c++) {
+		unsigned int s = xnu_cpu_to_slot[c];
+
+		if (xnu_ipi_pending && s < LINUX64_CPU_SLOTS)
+			__atomic_store_n(&xnu_ipi_pending[s], 1U, __ATOMIC_RELEASE);
+		if ((int)s != me_slot && (c == 0 || __atomic_load_n(&cpu_running[c], __ATOMIC_ACQUIRE)))
+			fki_kick_cpu(c);
+	}
+}
 
 /* ---- x86_64 XNU boot_args / EFI memory map (pexpert/pexpert/i386/boot.h) ---- */
 
@@ -201,6 +254,8 @@ static int setup_boot_world(void)
 {
 	int err = fki_bind_cpu(0);
 	fki_u64 cpu_id = 0;
+	int avail = fki_num_cpus();
+	int want = cpus > 0 ? cpus : 1;
 
 	if (err) {
 		logkv("xnu: fki_bind_cpu(0) failed, err", (u64_t)err);
@@ -211,17 +266,34 @@ static int setup_boot_world(void)
 		logkv("xnu: invalid boot CPU slot", cpu_id);
 		return -22;
 	}
+	if (want > XNU_MAX_CPUS)
+		want = XNU_MAX_CPUS;
+	if (avail > 0 && want > avail)
+		want = avail;
 	x_zero(&xnu_W, sizeof(xnu_W));
-	for (unsigned i = 0; i < LINUX64_CPU_SLOTS; i++)
+	for (unsigned i = 0; i < LINUX64_CPU_SLOTS; i++) {
 		xnu_worlds[i] = 0;
+		slot_to_xnu_cpu[i] = -1;
+	}
 	xnu_worlds[(unsigned)cpu_id] = &xnu_W;
-	for (int c = 1; c < cpus && c < XNU_MAX_CPUS; c++) {
+	slot_to_xnu_cpu[(unsigned)cpu_id] = 0;
+	xnu_cpu_to_slot[0] = (unsigned int)cpu_id;
+	ncpus_active = 1;
+	for (int c = 1; c < want; c++) {
 		fki_u64 cid = 0;
+
 		x_zero(&worlds[c], sizeof(worlds[c]));
-		if (!fki_cpu_mpidr(c, &cid) && cid < LINUX64_CPU_SLOTS && !xnu_worlds[(unsigned)cid])
+		if (!fki_cpu_mpidr(c, &cid) && cid < LINUX64_CPU_SLOTS && !xnu_worlds[(unsigned)cid]) {
 			xnu_worlds[(unsigned)cid] = &worlds[c];
+			slot_to_xnu_cpu[(unsigned)cid] = c;
+			xnu_cpu_to_slot[c] = (unsigned int)cid;
+			ncpus_active++;
+		} else {
+			break;
+		}
 	}
 	logkv("xnu: boot CPU slot (IA32_TSC_AUX)", cpu_id);
+	logkv("xnu: active host CPUs for XNU", (u64_t)ncpus_active);
 	logkv("xnu: host TSC frequency (Hz)", fki_counter_frequency());
 	return 0;
 }
@@ -243,11 +315,13 @@ static int setup_boot_world(void)
 static long handle_kernel_tables(unsigned long pml4_va, unsigned long pdpt_va)
 {
 	static u64_t pdpt_copy[512];
+	long ret = 0;
 
 	if (!window_pdpt || !pml4_va || !pdpt_va) {
 		logs("xnu: KERNEL_TABLES missing window_pdpt or table pointers");
 		return 1;
 	}
+	xnu_spin_lock(&tables_lock);
 	/* Copy IdlePDPT before modifying window_pdpt[0], which currently maps IdlePDPT! */
 	x_memcpy(pdpt_copy, (const void *)pdpt_va, sizeof(pdpt_copy));
 
@@ -259,14 +333,16 @@ static long handle_kernel_tables(unsigned long pml4_va, unsigned long pdpt_va)
 
 		if (!linux_pml4_pa) {
 			logs("xnu: KERNEL_TABLES: linux_cr3 is zero");
-			return 1;
+			ret = 1;
+			goto out;
 		}
 		/* Mirror Linux PML4[256..509] into empty slots of XNU's IdlePML4. */
 		for (int i = 256; i <= 509; i++) {
 			u64_t le = fki_phys_peek(linux_pml4_pa + (u64_t)i * 8ULL);
 			if (le == ~0ULL) {
 				logkv("xnu: fki_phys_peek failed for Linux PML4 slot", (u64_t)i);
-				return 1;
+				ret = 1;
+				goto out;
 			}
 			if (!(le & 1ULL))
 				continue;
@@ -274,7 +350,8 @@ static long handle_kernel_tables(unsigned long pml4_va, unsigned long pdpt_va)
 				logkv("xnu: PML4 collision with Linux at slot", (u64_t)i);
 				logkv("xnu:   Linux PML4 entry", le);
 				logkv("xnu:   XNU   PML4 entry", xnu_pml4[i]);
-				return 1;
+				ret = 1;
+				goto out;
 			}
 			xnu_pml4[i] = le;
 			mirrored_pml4++;
@@ -286,7 +363,8 @@ static long handle_kernel_tables(unsigned long pml4_va, unsigned long pdpt_va)
 				continue;
 			if (xnu_pdpt[i] & 1ULL) {
 				logkv("xnu: PML4[511] PDPT collision with Linux at slot", (u64_t)i);
-				return 1;
+				ret = 1;
+				goto out;
 			}
 			xnu_pdpt[i] = le;
 			mirrored_pdpt++;
@@ -302,7 +380,8 @@ static long handle_kernel_tables(unsigned long pml4_va, unsigned long pdpt_va)
 			continue;
 		if (window_pdpt[i] && !window_owned[i]) {
 			logkv("xnu: Linux PML4[511] PDPT slot occupied, refusing:", (u64_t)i);
-			return 1;
+			ret = 1;
+			goto out;
 		}
 		if (window_pdpt[i] != pdpt_copy[i]) {
 			window_pdpt[i] = pdpt_copy[i];
@@ -326,10 +405,12 @@ static long handle_kernel_tables(unsigned long pml4_va, unsigned long pdpt_va)
 		if (diag_version_va)
 			logs((const char *)diag_version_va);
 	}
-	return 0;
+out:
+	xnu_spin_unlock(&tables_lock);
+	return ret;
 }
 
-static void flush_console_line(void)
+static void flush_console_line_locked(void)
 {
 	if (!cons_len)
 		return;
@@ -342,21 +423,53 @@ static void flush_console_line(void)
 	for (unsigned i = 0; i < cons_len && j < sizeof(m) - 1; i++)
 		m[j++] = cons_line[i];
 	m[j] = 0;
-	logs(m);
 	cons_len = 0;
+	logs(m);
+}
+
+static void flush_console_line(void)
+{
+	xnu_spin_lock(&cons_lock);
+	flush_console_line_locked();
+	xnu_spin_unlock(&cons_lock);
+}
+
+/* Secondary CPU kthread: waits for LINUX64_CALL_CPU_START, runs XNU in its own world. */
+static int cpu_fn(void *arg)
+{
+	int c = (int)(unsigned long)arg;
+
+	fki_thread_wait(&cpu_start_arg[c]);
+	unsigned long start_val = __atomic_load_n(&cpu_start_arg[c], __ATOMIC_ACQUIRE);
+	if (!start_val || __atomic_load_n(&stop_run, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&cpu_running[c], 0, __ATOMIC_RELEASE);
+		while (!fki_thread_should_stop())
+			fki_msleep(10);
+		return 0;
+	}
+	unsigned long cpu_num = start_val & 0xffffUL;
+	logkv("xnu: secondary XNU CPU starting, id", cpu_num);
+	long r = xnu_world_call(a_slave_init, cpu_num);
+	if (!r)
+		logkv("xnu: _linux64_i386_slave_init returned unexpectedly on CPU", cpu_num);
+	trigger_stop_all();
+	__atomic_store_n(&cpu_running[c], 0, __ATOMIC_RELEASE);
+	while (!fki_thread_should_stop())
+		fki_msleep(10);
+	return 0;
 }
 
 /* Linux-world upcall handler called via xnu_world_upcall(). */
-long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
+static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2, unsigned slot)
 {
-	upcall_count++;
+	upcalls_slot[slot]++;
 	if (call == LINUX64_CALL_X86_USER_RUN && a1) {
 		struct linux64_x86_user_req *q = (struct linux64_x86_user_req *)a1;
 		struct fki_x86_user_regs regs;
 		struct fki_x86_user_stop stop;
 		int err;
 
-		user_run_count++;
+		user_run_slot[slot]++;
 		regs.rax    = q->rax;    regs.rbx    = q->rbx;
 		regs.rcx    = q->rcx;    regs.rdx    = q->rdx;
 		regs.rsi    = q->rsi;    regs.rdi    = q->rdi;
@@ -386,9 +499,9 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		q->err_code  = stop.err_code;
 		q->cr2       = stop.cr2;
 		q->result    = err;
-		if (trace_user > 0 && user_run_count >= (unsigned long)trace_user &&
-		    user_run_count < (unsigned long)trace_user + 60) {
-			logkv("xnu: ustop #", user_run_count);
+		if (trace_user > 0 && user_run_slot[slot] >= (unsigned long)trace_user &&
+		    user_run_slot[slot] < (unsigned long)trace_user + 60) {
+			logkv("xnu: ustop #", user_run_slot[slot]);
 			logkv("xnu:   kind|vec", ((u64_t)(unsigned int)stop.kind << 32) | (unsigned int)stop.vector);
 			logkv("xnu:   rax", q->rax);
 			logkv("xnu:   rdi", q->rdi);
@@ -400,6 +513,27 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		}
 		return 0;
 	}
+	if (call == LINUX64_CALL_IPI) {
+		unsigned target_slot = (unsigned)(a1 & (LINUX64_CPU_SLOTS - 1));
+		int tc = slot_to_xnu_cpu[target_slot];
+
+		if (tc >= 0 && tc < ncpus_active)
+			fki_kick_cpu(tc);
+		return 0;
+	}
+	if (call == LINUX64_CALL_CPU_START) {
+		unsigned target_slot = (unsigned)(a1 & (LINUX64_CPU_SLOTS - 1));
+		int tc = slot_to_xnu_cpu[target_slot];
+
+		if (tc <= 0 || tc >= ncpus_active || !cpu_threads[tc] || !a_slave_init) {
+			logkv("xnu: CPU_START invalid target slot", a1);
+			return 0;
+		}
+		__atomic_store_n(&cpu_running[tc], 1, __ATOMIC_RELEASE);
+		__atomic_store_n(&cpu_start_arg[tc], (a2 & 0xffffUL) | 0x10000UL, __ATOMIC_RELEASE);
+		fki_thread_wake(cpu_threads[tc]);
+		return 0;
+	}
 	if (call == LINUX64_CALL_USER_ENTER) {
 		logkv("xnu: first entry into x86_64 Ring 3 user space at rip", a1);
 		return 0;
@@ -409,12 +543,13 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		if (!q)
 			return 0;
 		q->result = 0;
-		if (ci_file) {
+		if (ci_file && __atomic_exchange_n(&ci_lock, 1, __ATOMIC_ACQUIRE) == 0) {
 			long n = fki_file_rw(ci_file, 0, q->buf, (unsigned long)q->len, ci_off);
 			if (n > 0) {
 				ci_off += (fki_u64)n;
 				q->result = n;
 			}
+			__atomic_store_n(&ci_lock, 0, __ATOMIC_RELEASE);
 		}
 		return 0;
 	}
@@ -439,6 +574,7 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		char m[280];
 		const char *f = (const char *)a1;
 		unsigned i = 0, j = 0;
+		unsigned long kc;
 
 		m[j++] = 'x'; m[j++] = 'n'; m[j++] = 'u'; m[j++] = ']'; m[j++] = ' ';
 		while (f && f[i] && j < sizeof(m) - 1) {
@@ -447,10 +583,10 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 			i++;
 		}
 		m[j] = 0;
-		kcount++;
+		kc = __atomic_add_fetch(&kcount, 1, __ATOMIC_RELAXED);
 		if (!(f && !x_strncmp(f, "kernel_startup_initialize_upto[", 31)))
 			logs(m);
-		if (kmax && kcount >= (unsigned long)kmax) {
+		if (kmax && kc >= (unsigned long)kmax) {
 			logs("xnu: kprintf budget reached");
 			return 1;
 		}
@@ -458,6 +594,7 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	}
 	if (call == LINUX64_CALL_CONSOLE_WRITE && a1 && a2) {
 		const char *b = (const char *)a1;
+		xnu_spin_lock(&cons_lock);
 		for (unsigned long i = 0; i < a2; i++) {
 			char c = b[i];
 			if (c == '\r')
@@ -465,16 +602,18 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 			if (c != '\n')
 				cons_line[cons_len++] = c;
 			if (c == '\n' || cons_len >= sizeof(cons_line) - 1)
-				flush_console_line();
+				flush_console_line_locked();
 		}
+		xnu_spin_unlock(&cons_lock);
 		return 0;
 	}
 	if (call == LINUX64_CALL_KERNEL_TABLES)
 		return handle_kernel_tables(a1, a2);
 	if (call == LINUX64_CALL_IDLE) {
-		idle_count++;
-		if ((idle_count & (idle_count - 1)) == 0)
-			logkv("xnu: XNU idle, count", idle_count);
+		unsigned long ic = ++idle_slot[slot];
+
+		if (slot_to_xnu_cpu[slot] == 0 && (ic & (ic - 1)) == 0)
+			logkv("xnu: XNU idle, count", ic);
 		if (!a1) {
 			fki_yield();
 		} else {
@@ -483,7 +622,7 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 			fki_idle_until(fki_counter() + (ns * (freq / 1000ULL)) / 1000000ULL,
 			    ns, (const volatile unsigned int *)a2);
 		}
-		return idle_max && idle_count >= (unsigned long)idle_max;
+		return slot_to_xnu_cpu[slot] == 0 && idle_max && ic >= (unsigned long)idle_max;
 	}
 	if (call == LINUX64_CALL_PREEMPTED) {
 		fki_yield();
@@ -528,8 +667,9 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		logs_alert("xnu: XNU panic:");
 		logs_alert(m);
 		logkv("xnu: panic caller", a2);
+		logkv("xnu: panic CPU slot", (u64_t)slot);
 		/* Walk saved XNU RBP chain safely via fki_high_read_u64x2. */
-		unsigned long fp = (unsigned long)xnu_W.xnu_regs[1]; /* saved XNU %rbp */
+		unsigned long fp = (unsigned long)this_world()->xnu_regs[1]; /* saved XNU %rbp */
 		for (int k = 0; k < 20 && fp >= XNU_X86_VA_LO && fp + 16 <= XNU_X86_VA_HI && !(fp & 7UL); k++) {
 			fki_u64 next_fp = 0, ret_rip = 0;
 			if (fki_high_read_u64x2(fp, &next_fp, &ret_rip) != 0)
@@ -547,6 +687,22 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		return 1;
 	}
 	logkv("xnu: unhandled x86_64 upcall", call);
+	return 0;
+}
+
+long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
+{
+	unsigned slot = this_slot();
+
+	if (__atomic_load_n(&stop_run, __ATOMIC_ACQUIRE))
+		return 1;
+	long r = xnu_hook_body(call, a1, a2, slot);
+	if (r) {
+		trigger_stop_all();
+		return 1;
+	}
+	if (__atomic_load_n(&stop_run, __ATOMIC_ACQUIRE))
+		return 1;
 	return 0;
 }
 
@@ -594,10 +750,12 @@ static int run_m1(void)
 
 	u64_t up = macho_sym(&img, "_xnu_m1_upcall_test");
 	if (up) {
-		upcall_count = 0;
+		unsigned s0 = this_slot();
+		upcalls_slot[s0] = 0;
+		stop_run = 0;
 		aborted = xnu_world_call(up, (unsigned long)xnu_world_upcall);
 		logkv("xnu: upcall test aborted", (u64_t)aborted);
-		logkv("xnu: upcall test count", upcall_count);
+		logkv("xnu: upcall test count", upcalls_slot[s0]);
 		logkv("xnu: upcall test return", xnu_W.call_ret);
 	}
 	return 0;
@@ -887,7 +1045,17 @@ static int run_m2_boot(void)
 	*(volatile unsigned long *)s_pbase = (unsigned long)img.region.pa;
 	*(volatile unsigned long *)s_msize = (unsigned long)img.region.size;
 	*(volatile unsigned long *)s_tsc   = (unsigned long)fki_counter_frequency();
-	*(volatile unsigned int *)s_ncpus  = (unsigned int)(cpus > 0 ? cpus : 1);
+	*(volatile unsigned int *)s_ncpus  = (unsigned int)ncpus_active;
+
+	u64_t s_cslots = macho_sym(&img, "_linux64_cpu_slots");
+	if (s_cslots) {
+		volatile unsigned int *cs = (volatile unsigned int *)s_cslots;
+		for (int c = 0; c < ncpus_active && c < XNU_MAX_CPUS; c++)
+			cs[c] = xnu_cpu_to_slot[c];
+	}
+	a_slave_init = macho_sym(&img, "_linux64_i386_slave_init");
+	u64_t s_ipi = macho_sym(&img, "_linux64_ipi_pending");
+	xnu_ipi_pending = s_ipi ? (volatile unsigned int *)s_ipi : 0;
 
 	diag_boot_args_va = (u64_t)ba;
 	diag_version_va = macho_sym(&img, "_version");
@@ -899,11 +1067,39 @@ static int run_m2_boot(void)
 		fki_x86_kern_trap_set((unsigned long)s_kpf, (unsigned long)s_kgp);
 	}
 	tables_installed = 0;
-	upcall_count = 0;
+	stop_run = 0;
 	kcount = 0;
-	idle_count = 0;
-	user_run_count = 0;
 	cons_len = 0;
+	x_zero(upcalls_slot, sizeof(upcalls_slot));
+	x_zero(idle_slot, sizeof(idle_slot));
+	x_zero(user_run_slot, sizeof(user_run_slot));
+	for (int c = 1; c < XNU_MAX_CPUS; c++) {
+		cpu_start_arg[c] = 0;
+		cpu_running[c] = 0;
+		cpu_threads[c] = 0;
+	}
+	if (ncpus_active > 1 && a_slave_init) {
+		for (int c = 1; c < ncpus_active; c++) {
+			char tname[16];
+			tname[0] = 'x'; tname[1] = 'n'; tname[2] = 'u'; tname[3] = '-';
+			if (c >= 10) {
+				tname[4] = (char)('0' + c / 10);
+				tname[5] = (char)('0' + c % 10);
+				tname[6] = 0;
+			} else {
+				tname[4] = (char)('0' + c);
+				tname[5] = 0;
+			}
+			cpu_threads[c] = fki_thread_start(cpu_fn, (void *)(unsigned long)c, c, tname);
+			if (!cpu_threads[c]) {
+				logkv("xnu: failed to start secondary thread for CPU", (u64_t)c);
+				ncpus_active = c;
+				*(volatile unsigned int *)s_ncpus = (unsigned int)ncpus_active;
+				break;
+			}
+		}
+		logkv("xnu: secondary CPU threads ready", (u64_t)(ncpus_active - 1));
+	}
 
 	logkv("xnu: entering _linux64_i386_init at", s_entry);
 	logkv("xnu:   boot_args VA", (u64_t)ba);
@@ -913,13 +1109,38 @@ static int run_m2_boot(void)
 	logkv("xnu:   ADT len", dt_len);
 
 	long aborted = xnu_world_call(s_entry, (unsigned long)ba_gpa);
+	trigger_stop_all();
+	for (int c = 1; c < XNU_MAX_CPUS; c++) {
+		if (cpu_threads[c]) {
+			fki_thread_wake(cpu_threads[c]);
+			fki_thread_stop(cpu_threads[c]);
+			cpu_threads[c] = 0;
+		}
+		worlds[c].xnu_cr3 = 0;
+		worlds[c].xnu_gsbase = 0;
+		worlds[c].xnu_fsbase = 0;
+	}
+	xnu_ipi_pending = 0;
 	fki_x86_kern_trap_set(0, 0);
 	flush_console_line();
+	unsigned long tot_up = 0, tot_idle = 0, tot_user = 0;
+	for (int c = 0; c < ncpus_active; c++) {
+		unsigned s = xnu_cpu_to_slot[c];
+		tot_up += upcalls_slot[s];
+		tot_idle += idle_slot[s];
+		tot_user += user_run_slot[s];
+	}
 	logkv("xnu: _linux64_i386_init returned, aborted", (u64_t)aborted);
-	logkv("xnu:   upcalls", upcall_count);
+	logkv("xnu:   upcalls", tot_up);
 	logkv("xnu:   kprintf lines", kcount);
-	logkv("xnu:   idle calls", idle_count);
-	logkv("xnu:   user runs", user_run_count);
+	logkv("xnu:   idle calls", tot_idle);
+	logkv("xnu:   user runs", tot_user);
+	if (ncpus_active > 1) {
+		for (int c = 0; c < ncpus_active; c++) {
+			unsigned s = xnu_cpu_to_slot[c];
+			logkv("xnu:   cpu user runs", ((u64_t)(unsigned)c << 48) | (user_run_slot[s] & 0xffffffffffffULL));
+		}
+	}
 	return 0;
 }
 

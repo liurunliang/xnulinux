@@ -568,7 +568,7 @@ int fki_high_read_u64x2(unsigned long va, fki_u64 *out0, fki_u64 *out1)
 {
 	fki_u64 pair[2];
 
-	if (!out0 || !out1 || (va & 7UL) || va < 0xffffff8000000000UL || va > 0xffffffee00000000UL - sizeof(pair))
+	if (!out0 || !out1 || (va & 7UL) || va < 0xffffff8000000000UL || va > 0xffffffef00000000UL - sizeof(pair))
 		return -EFAULT;
 	if (copy_from_kernel_nofault(pair, (const void *)va, sizeof(pair)) != 0)
 		return -EFAULT;
@@ -764,6 +764,8 @@ int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *s
 	store_idt(&ctx->linux_idtr);
 	ctx->linux_idt_table = ctx->linux_idtr.address;
 	ctx->user_idtr = fki_x86_user_idtr;
+	/* Encode XNU logical CPU number in IDTR.limit & 0xfff for _os_cpu_number() (sidt). */
+	ctx->user_idtr.size = (u16)(0x1000 + (fki_lcpu_to_xnu_cpu(cpu) & 0xfff));
 	ctx->user_cs = __USER_CS;
 	ctx->user_ds = __USER_DS;
 	ctx->kern_cs = __KERNEL_CS;

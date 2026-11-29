@@ -1,0 +1,773 @@
+# SPDX-License-Identifier: APSL-2.0
+# x86_64 multi-core SMP support for zero-hypervisor Linux hosting (M4b):
+# - Secondary CPU startup (linux64_i386_slave_init, i386_start_cpu -> LINUX64_CALL_CPU_START)
+# - Cross-CPU IPI delivery (lapic_send_ipi/nmi -> LINUX64_CALL_IPI, linux64_ipi_take, linux64_spin_relax)
+# - Pre-commpage SMP processor registration and per-CPU PRNG initialization
+# - Normalized CPUID package/cache topology and disabled KVM PV-ticket sti/hlt under linux64_hook
+# - Waitlist inner-owner kevent fix for multi-core libdispatch
+
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index a7b2742..a07e4e2 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -2050,6 +2050,14 @@ filt_wlupdate_inheritor(struct kqworkloop *kqwl, struct turnstile *ts,
+ 	turnstile_update_inheritor(ts, inheritor, flags);
+ }
+ 
++/*
++ * LINUX64 (xnulinux): macOS 26/27 libdispatch sets bit 0x200 on
++ * NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_OWNER for an inner queue targeting a
++ * workloop. Do not wake a waiting owner knote from that inner-owner discovery
++ * event (same fix as xnu-patches/0015).
++ */
++#define NOTE_WL_INNER_OWNER 0x00000200
++
+ #define EVFILT_WORKLOOP_EFAULT_RETRY_COUNT 100
+ #define FILT_WLATTACH 0
+ #define FILT_WLTOUCH  1
+@@ -2720,6 +2728,14 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
+ 	}
+ 
+ 	uint32_t command = kev->fflags & NOTE_WL_COMMANDS_MASK;
++	if (command == NOTE_WL_SYNC_WAKE) {
++		if (kev->fflags & NOTE_WL_INNER_OWNER) {
++			return 0;
++		}
++		kn->kn_sfflags &= ~NOTE_WL_INNER_OWNER;
++	} else if (command == NOTE_WL_SYNC_WAIT && (kn->kn_sfflags & NOTE_WL_INNER_OWNER)) {
++		kn->kn_sfflags &= ~(NOTE_WL_INNER_OWNER | NOTE_WL_SYNC_WAKE);
++	}
+ 	if (command == NOTE_WL_SYNC_IPC) {
+ 		error = filt_wlupdate_sync_ipc(kqwl, kn, kev, FILT_WLTOUCH);
+ 	} else {
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index 278be13..e28f84e 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -43,6 +43,7 @@ extern void kperf_kernel_configure(char *);
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOKitKeysPrivate.h>
+ #include <IOKit/IOCPU.h>
++#include <linux64/linux64.h>
+ #include "IOKitKernelInternal.h"
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+@@ -145,6 +146,9 @@ PE_cpu_signal_cancel(cpu_id_t source, cpu_id_t target)
+ void
+ PE_cpu_machine_init(cpu_id_t target, boolean_t bootb)
+ {
++	if (linux64_hook && target == NULL) {
++		return;
++	}
+ 	IOCPU *targetCPU = OSDynamicCast(IOCPU, (OSObject *)target);
+ 
+ 	if (targetCPU == NULL) {
+@@ -190,6 +194,9 @@ PE_cpu_machine_init(cpu_id_t target, boolean_t bootb)
+ void
+ PE_cpu_machine_quiesce(cpu_id_t target)
+ {
++	if (linux64_hook && target == NULL) {
++		return;
++	}
+ 	IOCPU *targetCPU = (IOCPU*)target;
+ #if defined(__arm64__)
+ 	if (targetCPU->getCPUNumber() == (UInt32)boot_cpu_id) {
+diff --git a/osfmk/i386/cpuid.c b/osfmk/i386/cpuid.c
+index 6f45b8f..bc49c3f 100644
+--- a/osfmk/i386/cpuid.c
++++ b/osfmk/i386/cpuid.c
+@@ -1008,9 +1008,23 @@ cpuid_set_info(void)
+ 	 * Not all VMMs emulate MSR_CORE_THREAD_COUNT (0x35).
+ 	 */
+ 	if (linux64_hook) {
+-		info_p->core_count = linux64_ncpus ? linux64_ncpus : 1;
+-		info_p->thread_count = info_p->core_count;
++		uint32_t n = linux64_ncpus ? linux64_ncpus : 1;
++		int llc_idx = -1;
++
++		info_p->core_count = n;
++		info_p->thread_count = n;
+ 		cpuid_set_cache_info(info_p);
++		info_p->cpuid_cores_per_package = n;
++		info_p->cpuid_logical_per_package = n;
++		for (int ci = 0; ci < LCACHE_MAX; ci++) {
++			if (info_p->cache_size[ci] != 0) {
++				info_p->cache_sharing[ci] = 1;
++				llc_idx = ci;
++			}
++		}
++		if (llc_idx >= 0) {
++			info_p->cache_sharing[llc_idx] = n;
++		}
+ 	} else if (0 != (info_p->cpuid_features & CPUID_FEATURE_VMM) &&
+ 	    PE_parse_boot_argn("-nomsr35h", NULL, 0)) {
+ 		info_p->core_count = 1;
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+index ca858d3..b1542b7 100644
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -135,6 +135,7 @@ unsigned long linux64_phys_base;
+ unsigned long linux64_mem_size;
+ unsigned long linux64_tsc_hz;
+ unsigned int linux64_ncpus = 1;
++unsigned int linux64_cpu_slots[LINUX64_MAX_CPUS];
+ unsigned int linux64_vint[LINUX64_CPU_SLOTS];
+ unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
+ unsigned long linux64_dbg[LINUX64_NCOUNTERS];
+@@ -912,6 +913,24 @@ linux64_i386_init(vm_offset_t boot_args_gpa)
+ 	__builtin_unreachable();
+ }
+ 
++/*
++ * LINUX64 (xnulinux): hosted x86_64 secondary CPU entry called from xnu.ko's
++ * per-CPU kthread via xnu_world_call(_linux64_i386_slave_init, cpu_num).
++ */
++__attribute__((noreturn, no_stack_protector))
++void
++linux64_i386_slave_init(unsigned long cpu_num)
++{
++	cpu_data_t *cdp = cpu_datap((int)cpu_num);
++
++	set_cr3_raw(kernel_pmap->pm_cr3);
++	cpu_desc_load(cdp);
++	linux64_vint[linux64_cpu_slot()] = 0;
++
++	x86_init_wrapper((uintptr_t)i386_init_slave, cdp->cpu_int_stack_top);
++	__builtin_unreachable();
++}
++
+ void
+ pstate_trace(void)
+ {
+@@ -1120,58 +1139,68 @@ do_init_slave(boolean_t fast_restart)
+ 	postcode(I386_INIT_SLAVE);
+ 
+ 	if (!fast_restart) {
+-		/* Ensure that caching and write-through are enabled */
+-		set_cr0(get_cr0() & ~(CR0_NW | CR0_CD));
++		if (!linux64_hook) {
++			/* Ensure that caching and write-through are enabled */
++			set_cr0(get_cr0() & ~(CR0_NW | CR0_CD));
++		}
+ 
+ 		DBG("i386_init_slave() CPU%d: phys (%d) active.\n",
+ 		    get_cpu_number(), get_cpu_phys_number());
+ 
+ 		assert(!ml_get_interrupts_enabled());
+ 
+-		cpu_syscall_init(current_cpu_datap());
++		if (!linux64_hook) {
++			cpu_syscall_init(current_cpu_datap());
++		}
+ 		pmap_cpu_init();
+ 
++		if (!linux64_hook) {
+ #if CONFIG_MCA
+-		mca_cpu_init();
++			mca_cpu_init();
+ #endif
+ 
+-		LAPIC_INIT();
+-		/*
+-		 * Note that the true argument here does not necessarily mean we're
+-		 * here from a resume (this code path is also executed on boot).
+-		 * The implementation of lapic_configure checks to see if the
+-		 * state variable has been initialized, as it would be before
+-		 * sleep.  If it has not been, it's construed as an indicator of
+-		 * first boot.
+-		 */
+-		lapic_configure(true);
+-		LAPIC_DUMP();
+-		LAPIC_CPU_MAP_DUMP();
++			LAPIC_INIT();
++			/*
++			 * Note that the true argument here does not necessarily mean we're
++			 * here from a resume (this code path is also executed on boot).
++			 * The implementation of lapic_configure checks to see if the
++			 * state variable has been initialized, as it would be before
++			 * sleep.  If it has not been, it's construed as an indicator of
++			 * first boot.
++			 */
++			lapic_configure(true);
++			LAPIC_DUMP();
++			LAPIC_CPU_MAP_DUMP();
++		}
+ 
+ 		init_fpu();
+ 
++		if (!linux64_hook) {
+ #if CONFIG_MTRR
+-		mtrr_update_cpu();
++			mtrr_update_cpu();
+ #endif
+-		/* update CPU microcode and apply CPU workarounds */
+-		ucode_update_wake_and_apply_cpu_was();
++			/* update CPU microcode and apply CPU workarounds */
++			ucode_update_wake_and_apply_cpu_was();
+ 
+-		/* Enable LBRs on non-boot CPUs */
+-		i386_lbr_init(cpuid_info(), false);
++			/* Enable LBRs on non-boot CPUs */
++			i386_lbr_init(cpuid_info(), false);
+ #if CONFIG_CPU_COUNTERS
+-		cpc_cpu_transition(CPC_CPU_EARLY_INIT, current_cpu_datap());
++			cpc_cpu_transition(CPC_CPU_EARLY_INIT, current_cpu_datap());
+ #endif /* CONFIG_CPU_COUNTERS */
++		}
+ 	} else {
+ 		init_param = FAST_SLAVE_INIT;
+ 	}
+ 
+ #if CONFIG_VMX
+ 	/* resume VT operation */
+-	vmx_resume(FALSE);
++	if (!linux64_hook) {
++		vmx_resume(FALSE);
++	}
+ #endif
+ 
+ #if CONFIG_MTRR
+-	if (!fast_restart) {
++	if (!fast_restart && !linux64_hook) {
+ 		pat_init();
+ 	}
+ #endif
+@@ -1182,7 +1211,9 @@ do_init_slave(boolean_t fast_restart)
+ 
+ 
+ #if CONFIG_CPU_COUNTERS
+-	cpc_cpu_transition(CPC_CPU_ONLINE, current_cpu_datap());
++	if (!linux64_hook) {
++		cpc_cpu_transition(CPC_CPU_ONLINE, current_cpu_datap());
++	}
+ #endif /* CONFIG_CPU_COUNTERS */
+ 
+ #if KPERF
+diff --git a/osfmk/i386/lapic_native.c b/osfmk/i386/lapic_native.c
+index 3e4a2c7..6c2adf2 100644
+--- a/osfmk/i386/lapic_native.c
++++ b/osfmk/i386/lapic_native.c
+@@ -1066,8 +1066,12 @@ void
+ lapic_send_ipi(int cpu, int vector)
+ {
+ 	if (linux64_hook) {
+-		(void)cpu;
+ 		(void)vector;
++		if (cpu >= 0 && cpu < LINUX64_MAX_CPUS) {
++			unsigned int slot = linux64_cpu_slots[cpu];
++			os_atomic_store(&linux64_ipi_pending[slot], 1U, release);
++			linux64_call2(LINUX64_CALL_IPI, (unsigned long)slot, 0);
++		}
+ 		return;
+ 	}
+ 	boolean_t       state;
+@@ -1095,7 +1099,11 @@ void
+ lapic_send_nmi(int cpu)
+ {
+ 	if (linux64_hook) {
+-		(void)cpu;
++		if (cpu >= 0 && cpu < LINUX64_MAX_CPUS) {
++			unsigned int slot = linux64_cpu_slots[cpu];
++			os_atomic_store(&linux64_ipi_pending[slot], 1U, release);
++			linux64_call2(LINUX64_CALL_IPI, (unsigned long)slot, 0);
++		}
+ 		return;
+ 	}
+ 	if (!is_x2apic) {
+diff --git a/osfmk/i386/locks_i386.c b/osfmk/i386/locks_i386.c
+index c71bc54..9c52527 100644
+--- a/osfmk/i386/locks_i386.c
++++ b/osfmk/i386/locks_i386.c
+@@ -90,6 +90,7 @@
+ #include <kern/cpu_number.h>
+ #include <os/hash.h>
+ #include <i386/cpuid.h>
++#include <linux64/linux64.h>
+ 
+ #define ANY_LOCK_DEBUG  (USLOCK_DEBUG || LOCK_DEBUG || MUTEX_DEBUG)
+ 
+@@ -2239,7 +2240,7 @@ lck_init_pv(void)
+ 	if (pvtck == 0) {
+ 		return;
+ 	}
+-	has_lock_pv = cpuid_vmm_present() &&
++	has_lock_pv = !linux64_hook && cpuid_vmm_present() &&
+ 	    (cpuid_vmm_get_kvm_features() & CPUID_KVM_FEATURE_PV_UNHALT) != 0;
+ }
+ STARTUP(LOCKS, STARTUP_RANK_FIRST, lck_init_pv);
+diff --git a/osfmk/i386/machine_cpu.h b/osfmk/i386/machine_cpu.h
+index e8911fd..1614ebf 100644
+--- a/osfmk/i386/machine_cpu.h
++++ b/osfmk/i386/machine_cpu.h
+@@ -53,10 +53,20 @@ cpu_halt(void)
+ 	asm volatile ( "wbinvd; cli; hlt");
+ }
+ 
++#ifdef XNU_KERNEL_PRIVATE
++extern unsigned long linux64_hook;
++extern void linux64_spin_relax(void);
++#endif
++
+ static inline void
+ cpu_pause(void)
+ {
+ 	__builtin_ia32_pause();
++#ifdef XNU_KERNEL_PRIVATE
++	if (__builtin_expect(linux64_hook != 0, 0)) {
++		linux64_spin_relax();
++	}
++#endif
+ }
+ 
+ #endif /* _I386_MACHINE_CPU_H_ */
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index 125bcb9..beb4b2e 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -385,17 +385,41 @@ ml_set_interrupts_enabled(boolean_t enable)
+ 
+ 	if (linux64_hook) {
+ 		extern void ast_taken_kernel(void);
++		extern void timer_intr(boolean_t inuser, uint64_t iaddr);
++		static uint64_t linux64_last_kyield[LINUX64_CPU_SLOTS];
++		unsigned int slot = linux64_cpu_slot();
+ 
+ 		assert(get_interrupt_level() ? (enable == FALSE) : TRUE);
+-		istate = (LINUX64_VINT != 0);
+-		if (enable) {
+-			if ((get_preemption_level() == 0) && (*ast_pending() & AST_URGENT)) {
+-				LINUX64_VINT = 0;
+-				ast_taken_kernel();
++		istate = (linux64_vint[slot] != 0);
++		if (enable && !istate) {
++			cpu_data_t *cdp = current_cpu_datap();
++			if (cdp != NULL && cdp->cpu_int_state == NULL) {
++				if (linux64_tsc_hz && cdp->cpu_running) {
++					uint64_t now_tsc = rdtsc64();
++					if (now_tsc - linux64_last_kyield[slot] > (linux64_tsc_hz / 500ULL)) {
++						linux64_last_kyield[slot] = now_tsc;
++						if (get_preemption_level() == 0) {
++							linux64_call2(LINUX64_CALL_PREEMPTED, 1, 0);
++						}
++						uint64_t now = mach_absolute_time();
++						if (now >= cdp->rtclock_timer.deadline ||
++						    now >= cdp->rtclock_timer.queue.earliest_soft_deadline) {
++							linux64_count(LINUX64_CTR_RTCLOCK);
++							timer_intr(FALSE, 0);
++						}
++					}
++				}
++				linux64_ipi_take();
++			}
++			if (get_preemption_level() == 0) {
++				while (*ast_pending() & AST_URGENT) {
++					ast_taken_kernel();
++				}
+ 			}
+-			LINUX64_VINT = 1;
+-		} else {
+-			LINUX64_VINT = 0;
++			/* ast_taken_kernel may have migrated this thread to another CPU */
++			linux64_vint[linux64_cpu_slot()] = 1;
++		} else if (!enable) {
++			linux64_vint[slot] = 0;
+ 		}
+ 		return istate;
+ 	}
+@@ -583,7 +607,9 @@ register_cpu(
+ 	this_cpu_datap->cpu_phys_number = lapic_id;
+ 
+ #if CONFIG_CPU_COUNTERS
+-	cpc_cpu_transition(CPC_CPU_INIT, this_cpu_datap);
++	if (!linux64_hook) {
++		cpc_cpu_transition(CPC_CPU_INIT, this_cpu_datap);
++	}
+ #endif /* CONFIG_CPU_COUNTERS */
+ 
+ 	if (!boot_cpu) {
+@@ -1065,7 +1091,7 @@ ml_init_lock_timeout(void)
+ 		nanoseconds_to_absolutetime(prt * NSEC_PER_SEC, &panic_restart_timeout);
+ 	}
+ 
+-	virtualized = ((cpuid_features() & CPUID_FEATURE_VMM) != 0);
++	virtualized = (linux64_hook != 0) || ((cpuid_features() & CPUID_FEATURE_VMM) != 0);
+ 	if (virtualized) {
+ 		unsigned int vti;
+ 
+@@ -1289,11 +1315,20 @@ kernel_preempt_check(void)
+ 
+ 	if (linux64_hook) {
+ 		extern void ast_taken_kernel(void);
+-
+-		if (__improbable(*ast_pending() & AST_URGENT) && LINUX64_VINT) {
+-			LINUX64_VINT = 0;
+-			ast_taken_kernel();
+-			LINUX64_VINT = 1;
++		unsigned int slot = linux64_cpu_slot();
++
++		if (linux64_vint[slot]) {
++			if (os_atomic_load(&linux64_ipi_pending[slot], relaxed) ||
++			    os_atomic_load(&current_cpu_datap()->cpu_signals, relaxed) != 0) {
++				linux64_vint[slot] = 0;
++				linux64_ipi_take();
++				linux64_vint[linux64_cpu_slot()] = 1;
++			}
++			if (__improbable(*ast_pending() & AST_URGENT)) {
++				linux64_vint[linux64_cpu_slot()] = 0;
++				ast_taken_kernel();
++				linux64_vint[linux64_cpu_slot()] = 1;
++			}
+ 		}
+ 		return;
+ 	}
+diff --git a/osfmk/i386/mp.c b/osfmk/i386/mp.c
+index f693bbf..269d593 100644
+--- a/osfmk/i386/mp.c
++++ b/osfmk/i386/mp.c
+@@ -76,6 +76,7 @@
+ #include <i386/machine_check.h>
+ #endif
+ #include <i386/acpi.h>
++#include <linux64/linux64.h>
+ 
+ #include <sys/kdebug.h>
+ 
+@@ -235,7 +236,7 @@ smp_init(void)
+ 	if (PE_parse_boot_argn("TSC_sync_margin",
+ 	    &TSC_sync_margin, sizeof(TSC_sync_margin))) {
+ 		kprintf("TSC sync Margin 0x%x\n", TSC_sync_margin);
+-	} else if (cpuid_vmm_present()) {
++	} else if (linux64_hook || cpuid_vmm_present()) {
+ 		kprintf("TSC sync margin disabled\n");
+ 		TSC_sync_margin = 0;
+ 	}
+@@ -565,6 +566,106 @@ cpu_signal_handler(x86_saved_state_t *regs)
+ 	return 0;
+ }
+ 
++/*
++ * LINUX64 (xnulinux): software IPI delivery and spin-wait relaxation for hosted
++ * x86_64 SMP. Hardware IF stays masked during XNU Ring 0, so incoming IPIs are
++ * serviced here (from ml_set_interrupts_enabled, machine_idle, user return, and
++ * cpu_pause) without recursing inside cpu_signal_handler.
++ */
++static volatile uint8_t linux64_in_ipi[LINUX64_CPU_SLOTS];
++static uint64_t linux64_last_relax[LINUX64_CPU_SLOTS];
++
++void
++linux64_ipi_take(void)
++{
++	unsigned int slot;
++	cpu_data_t *cdp;
++	volatile int *my_word;
++	int my_cpu;
++
++	if (!smp_initialized) {
++		return;
++	}
++	slot = linux64_cpu_slot();
++	if (linux64_in_ipi[slot]) {
++		return;
++	}
++	cdp = current_cpu_datap();
++	if (cdp == NULL || !cdp->cpu_running) {
++		return;
++	}
++	if (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) &&
++	    os_atomic_load(&cdp->cpu_signals, relaxed) == 0) {
++		return;
++	}
++	linux64_in_ipi[slot] = 1;
++	os_atomic_xchg(&linux64_ipi_pending[slot], 0U, acquire);
++	my_cpu = cdp->cpu_number;
++	my_word = &cdp->cpu_signals;
++
++	do {
++		if (i_bit(MP_KDP, my_word) || i_bit(MP_TLB_FLUSH, my_word) ||
++		    i_bit(MP_CALL, my_word) || i_bit(MP_CALL_PM, my_word)) {
++			cpu_signal_handler(NULL);
++		}
++		if (i_bit(MP_MAINTENANCE, my_word)) {
++			DBGLOG(cpu_handle, my_cpu, MP_MAINTENANCE);
++			i_bit_clear(MP_MAINTENANCE, my_word);
++			maintenance_ack_ipi(my_cpu);
++		}
++		if (i_bit(MP_AST, my_word)) {
++			DBGLOG(cpu_handle, my_cpu, MP_AST);
++			i_bit_clear(MP_AST, my_word);
++			ast_check(cpu_to_processor(my_cpu));
++		}
++	} while (*my_word);
++
++	linux64_in_ipi[slot] = 0;
++}
++
++void
++linux64_spin_relax(void)
++{
++	extern int early_boot;
++	unsigned int slot;
++	uint64_t now, thresh;
++	cpu_data_t *cdp;
++
++	if (!smp_initialized || !linux64_tsc_hz || early_boot) {
++		return;
++	}
++	slot = linux64_cpu_slot();
++	cdp = current_cpu_datap();
++	if (cdp != NULL && cdp->cpu_running && !linux64_in_ipi[slot]) {
++		int sigs = os_atomic_load(&cdp->cpu_signals, relaxed);
++		if (sigs & (1 << MP_TLB_FLUSH)) {
++			unsigned int was_vint = linux64_vint[slot];
++			linux64_vint[slot] = 0;
++			linux64_in_ipi[slot] = 1;
++			handle_pending_TLB_flushes();
++			linux64_in_ipi[slot] = 0;
++			linux64_vint[slot] = was_vint;
++		}
++		if (linux64_vint[slot] && cdp->cpu_int_state == NULL &&
++		    (os_atomic_load(&cdp->cpu_signals, relaxed) &
++		    ((1 << MP_KDP) | (1 << MP_TLB_FLUSH) | (1 << MP_CALL) | (1 << MP_CALL_PM)))) {
++			linux64_vint[slot] = 0;
++			linux64_in_ipi[slot] = 1;
++			os_atomic_xchg(&linux64_ipi_pending[slot], 0U, acquire);
++			cpu_signal_handler(NULL);
++			linux64_in_ipi[slot] = 0;
++			linux64_vint[slot] = 1;
++		}
++	}
++	now = rdtsc64();
++	thresh = linux64_tsc_hz / 1000ULL;
++	if (now - linux64_last_relax[slot] < thresh) {
++		return;
++	}
++	linux64_last_relax[slot] = now;
++	linux64_call2(LINUX64_CALL_PREEMPTED, 1, 0);
++}
++
+ long
+ NMI_pte_corruption_callback(__unused void *arg0, __unused void *arg1, uint16_t lcpu)
+ {
+@@ -1594,7 +1695,9 @@ i386_deactivate_cpu(void)
+ 	mp_cpus_call(cpu_to_cpumask(boot_cpu_id), NOSYNC, timer_queue_expire_local, NULL);
+ 
+ #if CONFIG_CPU_COUNTERS
+-	cpc_cpu_transition(CPC_CPU_OFFLINE, cdp);
++	if (!linux64_hook) {
++		cpc_cpu_transition(CPC_CPU_OFFLINE, cdp);
++	}
+ #endif /* CONFIG_CPU_COUNTERS */
+ #if KPERF
+ 	kptimer_stop_curcpu();
+@@ -1878,7 +1981,9 @@ mp_kdp_wait(boolean_t flush, boolean_t isNMI)
+ 	current_cpu_datap()->debugger_ipi_time = mach_absolute_time();
+ #if CONFIG_MCA
+ 	/* If we've trapped due to a machine-check, save MCA registers */
+-	mca_check_save();
++	if (!linux64_hook) {
++		mca_check_save();
++	}
+ #endif
+ 
+ 	/* If this is a stackshot, setup the CPU state before signalling we've entered the debugger. */
+diff --git a/osfmk/i386/mp_native.c b/osfmk/i386/mp_native.c
+index 2a8e655..1b4e33e 100644
+--- a/osfmk/i386/mp_native.c
++++ b/osfmk/i386/mp_native.c
+@@ -77,8 +77,14 @@ i386_smp_init(int nmi_vector, i386_intr_func_t nmi_handler, int ipi_vector, i386
+ }
+ 
+ void
+-i386_start_cpu(int lapic_id, __unused int cpu_num )
++i386_start_cpu(int lapic_id, int cpu_num)
+ {
++	if (linux64_hook) {
++		unsigned int slot = (cpu_num >= 0 && cpu_num < LINUX64_MAX_CPUS) ?
++		    linux64_cpu_slots[cpu_num] : (unsigned int)lapic_id;
++		linux64_call2(LINUX64_CALL_CPU_START, (unsigned long)slot, (unsigned long)cpu_num);
++		return;
++	}
+ 	LAPIC_WRITE_ICR(lapic_id, LAPIC_ICR_DM_INIT);
+ 	delay(100);
+ 	LAPIC_WRITE_ICR(lapic_id,
+diff --git a/osfmk/i386/pmCPU.c b/osfmk/i386/pmCPU.c
+index 72621c2..336dcc1 100644
+--- a/osfmk/i386/pmCPU.c
++++ b/osfmk/i386/pmCPU.c
+@@ -189,6 +189,7 @@ machine_idle(void)
+ 		my_cpu->cpu_idle_exits++;
+ 		my_cpu->cpu_itime_total += (now - ctime);
+ 
++		linux64_ipi_take();
+ 		if (now >= my_cpu->rtclock_timer.deadline ||
+ 		    now >= my_cpu->rtclock_timer.queue.earliest_soft_deadline) {
+ 			linux64_count(LINUX64_CTR_RTCLOCK);
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+index 9ed7a34..1eb95b5 100644
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -1933,6 +1933,7 @@ linux64_x86_user_return(void)
+ 
+ 	for (;;) {
+ 		ml_set_interrupts_enabled(FALSE);
++		linux64_ipi_take();
+ 
+ 		if (current_cpu_datap()->cpu_pending_ast != 0) {
+ 			ast_taken_user();
+@@ -1957,11 +1958,17 @@ linux64_x86_user_return(void)
+ 
+ 		thread->iotier_override = -1;
+ 
+-		if (!entered_once) {
+-			entered_once = 1;
++		if (os_atomic_xchg(&entered_once, 1, acq_rel) == 0) {
+ 			linux64_call2(LINUX64_CALL_USER_ENTER, (unsigned long)regs->isf.rip, 0);
+ 		}
+ 
++		/* Do not enter Ring 3 if an IPI or AST arrived while preparing state. */
++		if (os_atomic_load(&linux64_ipi_pending[linux64_cpu_slot()], acquire) ||
++		    os_atomic_load(&current_cpu_datap()->cpu_signals, relaxed) != 0 ||
++		    current_cpu_datap()->cpu_pending_ast != 0) {
++			continue;
++		}
++
+ 		uint8_t fx_bounce[512] __attribute__((aligned(64)));
+ 		uint64_t fx_ptr = (uint64_t)(uintptr_t)fx_area;
+ 		boolean_t fx_bounced = FALSE;
+@@ -2061,6 +2068,7 @@ linux64_x86_user_return(void)
+ 			uint64_t now;
+ 
+ 			linux64_call2(LINUX64_CALL_PREEMPTED, 0, 0);
++			linux64_ipi_take();
+ 			now = mach_absolute_time();
+ 			if (now >= cdp->rtclock_timer.deadline ||
+ 			    now >= cdp->rtclock_timer.queue.earliest_soft_deadline) {
+diff --git a/osfmk/i386/x86_hypercall.c b/osfmk/i386/x86_hypercall.c
+index 8c6865c..89ef501 100644
+--- a/osfmk/i386/x86_hypercall.c
++++ b/osfmk/i386/x86_hypercall.c
+@@ -35,6 +35,7 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_map_xnu.h>
+ #include <x86_64/lowglobals.h>
++#include <linux64/linux64.h>
+ 
+ bool
+ hvg_is_hcall_available(hvg_hcall_code_t hcall)
+@@ -48,7 +49,7 @@ hvg_is_hcall_available(hvg_hcall_code_t hcall)
+ 		[HVG_HCALL_GET_MABS_OFFSET]   = CPUID_LEAF_FEATURE_MABS_OFFSET,
+ 		[HVG_HCALL_GET_BOOTSESSIONUUID] = CPUID_LEAF_FEATURE_BOOTSESSIONUUID,
+ 	};
+-	return cpuid_vmm_present() && (features & hcall_feature[hcall]) != 0;
++	return !linux64_hook && cpuid_vmm_present() && (features & hcall_feature[hcall]) != 0;
+ }
+ 
+ /*
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index c977c98..0b5c042 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -119,6 +119,7 @@
+ #include <machine/pmap.h>
+ #include <machine/commpage.h>
+ #include <machine/machine_routines.h>
++#include <linux64/linux64.h>
+ #include <machine/static_if.h>
+ #include <libkern/version.h>
+ #include <pexpert/device_tree.h>
+@@ -816,6 +817,31 @@ kernel_bootstrap_thread(void)
+ #endif
+ 	(void) spllo();         /* Allow interruptions */
+ 
++#if defined(__x86_64__)
++	/*
++	 * LINUX64 (xnulinux): register and start secondary CPUs before
++	 * vm_commpage_init() (so _COMM_PAGE_NCPUS / kNumCPUs / kUP /
++	 * _COMM_PAGE_LOGICAL_CPUS reflect all CPUs) and before
++	 * machine_lockdown() locks __DATA_CONST (processor_count / processor_array).
++	 */
++	if (linux64_hook != 0) {
++		unsigned int n = linux64_ncpus ? linux64_ncpus : 1;
++
++		ml_set_max_cpus(n);
++		if (n > 1) {
++			processor_t proc = PROCESSOR_NULL;
++
++			printf("linux64: registering and starting %u x86_64 CPUs\n", n);
++			for (unsigned int c = 0; c < n; c++) {
++				ml_processor_register(NULL, c, &proc, c == 0, FALSE);
++			}
++			for (unsigned int c = 0; c < n; c++) {
++				ml_processor_register(NULL, c, &proc, c == 0, TRUE);
++			}
++		}
++	}
++#endif
++
+ 	/*
+ 	 * This will start displaying progress to the user, start as early as possible
+ 	 */
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index 1f78530..b83a3fc 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -336,7 +336,9 @@ read_frandom(void * buffer, u_int numBytes)
+ void
+ register_and_init_prng(struct cckprng_ctx *ctx, const struct cckprng_funcs *funcs)
+ {
+-	assert3s(cpu_number(), ==, boot_cpu_id);
++	if (!linux64_hook) {
++		assert3s(cpu_number(), ==, boot_cpu_id);
++	}
+ 	assert(!prng_ready);
+ 
+ 	entropy_init(sizeof(entropyseed), entropyseed);
+@@ -347,6 +349,14 @@ register_and_init_prng(struct cckprng_ctx *ctx, const struct cckprng_funcs *func
+ 	uint64_t nonce = ml_get_timebase();
+ 	prng_funcs.init_with_getentropy(prng_ctx, MAX_CPUS, sizeof(kprngseed), kprngseed, sizeof(nonce), &nonce, entropy_provide, NULL);
+ 	prng_funcs.initgen(prng_ctx, boot_cpu_id);
++	if (linux64_hook && prng_funcs.initgen != NULL) {
++		int maxcpu = ml_early_cpu_max_number();
++		for (int c = 0; c <= maxcpu; c++) {
++			if (c != boot_cpu_id) {
++				prng_funcs.initgen(prng_ctx, c);
++			}
++		}
++	}
+ 	prng_ready = 1;
+ 
+ 	// Reseed with a key that has been securely combined with kernel-sourced platform randomness, where it was available.
+@@ -364,6 +374,9 @@ random_cpu_init(int cpu)
+ {
+ 	assert3s(cpu, !=, boot_cpu_id);
+ 
++	if (linux64_hook && !prng_ready) {
++		return;
++	}
+ 	if (!prng_ready) {
+ 		panic("random_cpu_init: kernel prng has not been installed");
+ 	}
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+index 7a3fec4..1df9ada 100644
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -2876,6 +2876,9 @@ pmap_flush(
+ 					if (responded) {
+ 						cpus_to_respond &= ~cpu_bit;
+ 					}
++					if (linux64_hook) {
++						handle_pending_TLB_flushes();
++					}
+ 					cpu_pause();
+ 				}
+ 
+@@ -3085,6 +3088,9 @@ pmap_flush_tlbs(pmap_t  pmap, vm_map_offset_t startv, vm_map_offset_t endv, int
+ 					if (responded) {
+ 						cpus_to_respond &= ~cpu_bit;
+ 					}
++					if (linux64_hook) {
++						handle_pending_TLB_flushes();
++					}
+ 					cpu_pause();
+ 				}
+ 				if (cpus_to_respond == 0) {
