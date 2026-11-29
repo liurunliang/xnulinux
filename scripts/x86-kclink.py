@@ -207,8 +207,40 @@ def decode_base_fixups(kc, kc_segs, fixup_off):
     return out
 
 
-def patch_x86_code_refs(seg_buf, seg_vm, seg_sects, in_old_k, old_k_addrs, our_k_names, fn_addrs=()):
-    """Rewrite all RIP-relative x86_64 code refs targeting old_kernel to our_kernel."""
+def decode_sys_fixups(buf, fixup_off, base_fo=0):
+    """Decode DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE fixups with cacheLevel from a SystemKC or kext."""
+    starts_off = struct.unpack_from("<I", buf, fixup_off + 4)[0]
+    sc_off = fixup_off + starts_off
+    seg_cnt = struct.unpack_from("<I", buf, sc_off)[0]
+    seg_offs = struct.unpack_from(f"<{seg_cnt}I", buf, sc_off + 4)
+    out = {}
+    for so in seg_offs:
+        if so == 0:
+            continue
+        _, page_sz, ptr_fmt, seg_off, _, page_cnt = struct.unpack_from("<IHHQIH", buf, sc_off + so)
+        assert page_sz == PAGE_SIZE and ptr_fmt == DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE
+        starts = struct.unpack_from(f"<{page_cnt}H", buf, sc_off + so + 22)
+        for pi, st in enumerate(starts):
+            if st == DYLD_CHAINED_PTR_START_NONE:
+                continue
+            assert (st & 0x8000) == 0, f"multi-start page unsupported (0x{st:x})"
+            cur = base_fo + seg_off + pi * PAGE_SIZE + st
+            while True:
+                val = struct.unpack_from("<Q", buf, cur)[0]
+                assert (val >> 63) == 0, f"unexpected auth fixup at 0x{cur:x}"
+                lvl = (val >> 30) & 3
+                tgt = val & 0x3fffffff
+                nxt = (val >> 51) & 0xfff
+                out[cur] = (val, lvl, tgt, nxt)
+                if nxt == 0:
+                    break
+                cur += nxt
+    return out
+
+
+def patch_x86_code_refs(seg_buf, seg_vm, seg_sects, in_old_k, old_k_addrs, our_k_names,
+                        fn_addrs=(), stub_resolve=None, va_delta=0):
+    """Rewrite RIP-relative x86_64 code refs (to old_kernel or SysKC branch stubs)."""
     def disasm(blob, base_va):
         with tempfile.NamedTemporaryFile() as tf:
             tf.write(blob)
@@ -283,14 +315,20 @@ def patch_x86_code_refs(seg_buf, seg_vm, seg_sects, in_old_k, old_k_addrs, our_k
                 hex_bytes.extend(mc.group(1).strip().split())
                 j += 1
             i = j
-            if not in_old_k(tgt):
-                continue
-            if tgt not in old_k_addrs:
-                sys.exit(f"x86-kclink: no exact symbol in base kernel for code ref 0x{tgt:x} at 0x{pc:x}")
-            sym = old_k_addrs[tgt]
-            if sym not in our_k_names:
-                sys.exit(f"x86-kclink: symbol {sym} (from code ref at 0x{pc:x}) missing in our kernel")
-            new_tgt = our_k_names[sym]
+            if stub_resolve is not None:
+                new_tgt = stub_resolve(tgt, pc)
+                if new_tgt is None:
+                    continue
+                sym = f"stub(0x{tgt:x})"
+            else:
+                if not in_old_k(tgt):
+                    continue
+                if tgt not in old_k_addrs:
+                    sys.exit(f"x86-kclink: no exact symbol in base kernel for code ref 0x{tgt:x} at 0x{pc:x}")
+                sym = old_k_addrs[tgt]
+                if sym not in our_k_names:
+                    sys.exit(f"x86-kclink: symbol {sym} (from code ref at 0x{pc:x}) missing in our kernel")
+                new_tgt = our_k_names[sym]
             ilen = len(hex_bytes)
             ibytes = bytes(int(b, 16) for b in hex_bytes)
             next_ip = pc + ilen
@@ -312,7 +350,7 @@ def patch_x86_code_refs(seg_buf, seg_vm, seg_sects, in_old_k, old_k_addrs, our_k
                     f"want={old_disp_le.hex()} cands={cands}"
                 )
                 dpos = cands[0]
-            new_disp = new_tgt - next_ip
+            new_disp = new_tgt - (next_ip + va_delta)
             assert -(1 << 31) <= new_disp < (1 << 31), f"disp32 overflow for {sym}: {new_disp}"
             patch_off = (pc - seg_vm) + dpos
             assert bytes(seg_buf[patch_off:patch_off + 4]) == old_disp_le
@@ -376,13 +414,17 @@ def encode_chained_fixups(outer_segs, seg_fixup_offsets):
 
 
 def rewrite_sub_macho_header(seg_buf, seg_vm, new_fileoffs_by_name, unified_le_vm, unified_le_sz,
-                             unified_le_fo, new_symoff, new_stroff, new_strsize=None, k_le_delta=None, set_in_cache=False):
+                             unified_le_fo, new_symoff, new_stroff, new_strsize=None, k_le_delta=None,
+                             set_in_cache=False, va_delta=0, strip_chained_fixups=False,
+                             clear_dysymtab_indirect=False):
     """Patch a kernel or kext Mach-O header inside its __TEXT segment buffer."""
     if set_in_cache:
         flags = struct.unpack_from("<I", seg_buf, 24)[0]
         struct.pack_into("<I", seg_buf, 24, flags | MH_DYLIB_IN_CACHE)
-    ncmds = struct.unpack_from("<I", seg_buf, 16)[0]
+    ncmds, sizeofcmds = struct.unpack_from("<II", seg_buf, 16)
+    cmds_end = 32 + sizeofcmds
     off = 32
+    drop_ranges = []
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<II", seg_buf, off)
         if cmd == LC_SEGMENT_64:
@@ -391,13 +433,19 @@ def rewrite_sub_macho_header(seg_buf, seg_vm, new_fileoffs_by_name, unified_le_v
                 struct.pack_into("<QQQQ", seg_buf, off + 24,
                                  unified_le_vm, unified_le_sz, unified_le_fo, unified_le_sz)
             elif sn in new_fileoffs_by_name:
+                old_vm = struct.unpack_from("<Q", seg_buf, off + 24)[0]
                 old_fo = struct.unpack_from("<Q", seg_buf, off + 40)[0]
                 new_fo = new_fileoffs_by_name[sn]
                 delta = new_fo - old_fo
+                if va_delta:
+                    struct.pack_into("<Q", seg_buf, off + 24, (old_vm + va_delta) & 0xffffffffffffffff)
                 struct.pack_into("<Q", seg_buf, off + 40, new_fo)
                 nsects = struct.unpack_from("<I", seg_buf, off + 64)[0]
                 for s in range(nsects):
                     so = off + 72 + s * 80
+                    if va_delta:
+                        saddr = struct.unpack_from("<Q", seg_buf, so + 32)[0]
+                        struct.pack_into("<Q", seg_buf, so + 32, (saddr + va_delta) & 0xffffffffffffffff)
                     sfo = struct.unpack_from("<I", seg_buf, so + 48)[0]
                     if sfo != 0:
                         struct.pack_into("<I", seg_buf, so + 48, (sfo + delta) & 0xffffffff)
@@ -406,17 +454,32 @@ def rewrite_sub_macho_header(seg_buf, seg_vm, new_fileoffs_by_name, unified_le_v
             struct.pack_into("<I", seg_buf, off + 16, new_stroff)
             if new_strsize is not None:
                 struct.pack_into("<I", seg_buf, off + 20, new_strsize)
-        elif cmd == LC_DYSYMTAB and k_le_delta is not None:
-            # Shift non-zero offset fields in LC_DYSYMTAB (tocoff, modtaboff, extrefsymoff, indirectsymoff, extreloff, locreloff)
-            for field_off in (32, 40, 48, 56, 64, 72):
-                v = struct.unpack_from("<I", seg_buf, off + field_off)[0]
-                if v != 0:
-                    struct.pack_into("<I", seg_buf, off + field_off, v + k_le_delta)
+        elif cmd == LC_DYSYMTAB:
+            if k_le_delta is not None:
+                # Shift non-zero offset fields in LC_DYSYMTAB (tocoff, modtaboff, extrefsymoff, indirectsymoff, extreloff, locreloff)
+                for field_off in (32, 40, 48, 56, 64, 72):
+                    v = struct.unpack_from("<I", seg_buf, off + field_off)[0]
+                    if v != 0:
+                        struct.pack_into("<I", seg_buf, off + field_off, v + k_le_delta)
+            elif clear_dysymtab_indirect:
+                struct.pack_into("<II", seg_buf, off + 56, 0, 0)
         elif cmd in (LC_SEGMENT_SPLIT_INFO, LC_FUNCTION_STARTS, LC_DATA_IN_CODE) and k_le_delta is not None:
             v = struct.unpack_from("<I", seg_buf, off + 8)[0]
             if v != 0:
                 struct.pack_into("<I", seg_buf, off + 8, v + k_le_delta)
+        elif cmd == LC_DYLD_CHAINED_FIXUPS and strip_chained_fixups:
+            drop_ranges.append((off, off + cmdsize))
         off += cmdsize
+    if drop_ranges:
+        new_cmds = bytearray()
+        cur = 32
+        for ds, de in drop_ranges:
+            new_cmds.extend(seg_buf[cur:ds])
+            cur = de
+        new_cmds.extend(seg_buf[cur:cmds_end])
+        seg_buf[32:32 + len(new_cmds)] = new_cmds
+        seg_buf[32 + len(new_cmds):cmds_end] = b"\x00" * (cmds_end - (32 + len(new_cmds)))
+        struct.pack_into("<II", seg_buf, 16, ncmds - len(drop_ranges), len(new_cmds))
 
 
 NATIVE_PLACEMENT = {
@@ -971,7 +1034,9 @@ def main():
     ap.add_argument("base_kc", help="Apple BootKernelExtensions.kc (x86_64 MH_FILESET)")
     ap.add_argument("our_kernel", help="Locally built xnu-12377 x86_64 kernel")
     ap.add_argument("output", help="Output MH_FILESET kernel collection path")
-    ap.add_argument("--keep", nargs="*", default=DEFAULT_KEEP, help="Apple kext bundle IDs to keep")
+    ap.add_argument("--keep", nargs="*", default=DEFAULT_KEEP, help="Apple kext bundle IDs to keep from BASE_KC")
+    ap.add_argument("--sys-kc", default=None, help="Optional Apple SystemKernelExtensions.kc (x86_64 MH_FILESET)")
+    ap.add_argument("--keep-sys", nargs="*", default=[], help="Apple kext bundle IDs to relocate from --sys-kc")
     ap.add_argument("--native", nargs="*", default=[], help="Native kext JSON specs (e.g. kexts/XnuDisk/XnuDisk.json)")
     ap.add_argument("--native-dir", default="build/macos26-intel/native-kexts",
                     help="Directory containing <Name>/objects.json for native x86_64 kexts")
@@ -983,6 +1048,49 @@ def main():
     assert struct.unpack_from("<II", kc, 0) == (MH_MAGIC_64, CPU_TYPE_X86_64)
     assert struct.unpack_from("<I", kc, 12)[0] == MH_FILESET
     assert struct.unpack_from("<II", our_k, 0) == (MH_MAGIC_64, CPU_TYPE_X86_64)
+
+    # Parse optional SystemKernelExtensions.kc if provided
+    sys_kc = None
+    sys_entries = {}
+    sys_by_id = {}
+    sys_stub_map = {}
+    if args.sys_kc:
+        sys_kc = Path(args.sys_kc).read_bytes()
+        assert struct.unpack_from("<II", sys_kc, 0) == (MH_MAGIC_64, CPU_TYPE_X86_64)
+        assert struct.unpack_from("<I", sys_kc, 12)[0] == MH_FILESET
+        sys_segs = parse_segments(sys_kc, 0)
+        s_ncmds = struct.unpack_from("<I", sys_kc, 16)[0]
+        s_off = 32
+        sys_cf_off = 0
+        for _ in range(s_ncmds):
+            scmd, scsz = struct.unpack_from("<II", sys_kc, s_off)
+            if scmd == LC_FILESET_ENTRY:
+                svm, sfo, seoff, _ = struct.unpack_from("<QQII", sys_kc, s_off + 8)
+                seid = sys_kc[s_off + seoff:sys_kc.index(b"\x00", s_off + seoff)].decode()
+                sys_entries[seid] = (svm, sfo)
+            elif scmd == LC_DYLD_CHAINED_FIXUPS:
+                sys_cf_off = struct.unpack_from("<I", sys_kc, s_off + 8)[0]
+            s_off += scsz
+        sys_prelink_seg = next(s for s in sys_segs if s["name"] == "__PRELINK_INFO")
+        sys_prelink_info = plistlib.loads(
+            sys_kc[sys_prelink_seg["fileoff"]:sys_prelink_seg["fileoff"] + sys_prelink_seg["filesize"]].rstrip(b"\x00")
+        )
+        sys_by_id = {d["CFBundleIdentifier"]: d for d in sys_prelink_info["_PrelinkInfoDictionary"]}
+        sys_got_fixups = decode_sys_fixups(sys_kc, sys_cf_off, 0)
+        stubs_seg = next(s for s in sys_segs if s["name"] == "__BRANCH_STUBS")
+        spc = stubs_seg["vmaddr"]
+        s_end = spc + stubs_seg["vmsize"]
+        while spc + 6 <= s_end:
+            sfo_b = stubs_seg["fileoff"] + (spc - stubs_seg["vmaddr"])
+            if sys_kc[sfo_b:sfo_b + 2] == b"\xff\x25":
+                disp = struct.unpack_from("<i", sys_kc, sfo_b + 2)[0]
+                got_va = spc + 6 + disp
+                if got_va in sys_got_fixups:
+                    _, glvl, gtgt, _ = sys_got_fixups[got_va]
+                    sys_stub_map[spc] = (glvl, gtgt)
+                spc += 6
+            else:
+                spc += 1
 
     # Parse base KC load commands
     kc_segs = parse_segments(kc, 0)
@@ -1004,7 +1112,7 @@ def main():
     prelink_info = plistlib.loads(kc[prelink_seg["fileoff"]:prelink_seg["fileoff"] + prelink_seg["filesize"]].rstrip(b"\x00"))
     by_id = {d["CFBundleIdentifier"]: d for d in prelink_info["_PrelinkInfoDictionary"]}
 
-    # Load native kext specs upfront so their non-KPI Apple kext dependencies enter `keep`
+    # Load native kext specs upfront so their non-KPI Apple kext dependencies enter `keep` / `keep_sys`
     native_specs = []
     for sp_path in args.native:
         sp = json.loads(Path(sp_path).read_text())
@@ -1014,9 +1122,34 @@ def main():
         obj_paths = json.loads(objs_json.read_text())
         native_specs.append((sp, obj_paths))
 
-    # Transitive dependency closure of kept kexts
+    # Transitive dependency closure of kept SystemKC kexts (and their BootKC deps)
+    keep_sys = set()
+    sys_stack = list(args.keep_sys)
+    for sp, _ in native_specs:
+        for dep in sp.get("libraries", {}):
+            if not dep.startswith("com.apple.kpi.") and dep not in by_id and dep in sys_by_id:
+                sys_stack.append(dep)
+    if sys_stack and sys_kc is None:
+        sys.exit("x86-kclink: --keep-sys requires --sys-kc")
+    boot_extra_from_sys = []
+    while sys_stack:
+        bid = sys_stack.pop()
+        if bid in keep_sys or bid.startswith("com.apple.kpi."):
+            continue
+        if bid in by_id:
+            boot_extra_from_sys.append(bid)
+            continue
+        if bid not in sys_by_id:
+            sys.exit(f"x86-kclink: requested SystemKC kext {bid} not found in --sys-kc __PRELINK_INFO")
+        keep_sys.add(bid)
+        for dep in sys_by_id[bid].get("OSBundleLibraries", {}):
+            if not dep.startswith("com.apple.kpi."):
+                sys_stack.append(dep)
+    keep_sys_sorted = sorted(keep_sys)
+
+    # Transitive dependency closure of kept BootKC kexts
     keep = set()
-    stack = list(args.keep)
+    stack = list(args.keep) + boot_extra_from_sys
     for sp, _ in native_specs:
         for dep in sp.get("libraries", {}):
             if not dep.startswith("com.apple.kpi.") and dep in by_id:
@@ -1032,7 +1165,7 @@ def main():
             if not dep.startswith("com.apple.kpi."):
                 stack.append(dep)
     keep_sorted = sorted(keep)
-    print(f"x86-kclink: keeping {len(keep_sorted)} Apple x86_64 kexts (transitive closure)")
+    print(f"x86-kclink: keeping {len(keep_sorted)} BootKC + {len(keep_sys_sorted)} SystemKC Apple x86_64 kexts")
 
     # Parse symbols of old_kernel and our_kernel
     old_k_names, old_k_addrs, _ = parse_symtab(kc, entries["com.apple.kernel"][1])
@@ -1069,7 +1202,10 @@ def main():
         vm, fo = entries[bid]
         ksegs = [s for s in parse_segments(kc, fo) if s["name"] not in ("__LINKEDIT", "__LINKINFO") and s["vmsize"] > 0]
         knames, _, ksym = parse_symtab(kc, fo)
-        krec = {"id": bid, "vm": vm, "fo": fo, "segs": ksegs, "symtab": ksym, "names": knames}
+        krec = {
+            "id": bid, "vm": vm, "fo": fo, "segs": ksegs, "symtab": ksym, "names": knames,
+            "src_buf": kc, "va_delta": 0, "from_sys_kc": False,
+        }
         kept_kexts.append(krec)
         kept_kext_by_id[bid] = krec
         kept_kext_syms.update(knames)
@@ -1142,10 +1278,147 @@ def main():
 
     print(f"x86-kclink: rebound {total_fixups_rebound} chained fixups + {total_code_rebound} x86_64 code refs (100% exact)")
 
-    # Link native x86_64 kexts into free gap [NATIVE_KEXT_VA, lowest_kext_va)
+    # Relocate and link kept SystemKC kexts into free gap [NATIVE_KEXT_VA, lowest_kext_va)
+    gap_va_cursor = NATIVE_KEXT_VA
+    sys_kept_kexts = []
+    if keep_sys_sorted:
+        sys_va_map = []  # (orig_lo, orig_hi, va_delta, bid)
+        for bid in keep_sys_sorted:
+            if bid not in sys_entries:
+                sys.exit(f"x86-kclink: SystemKC kext {bid} missing LC_FILESET_ENTRY")
+            svm, sfo = sys_entries[bid]
+            ssegs = [s for s in parse_segments(sys_kc, sfo)
+                     if s["name"] not in ("__LINKEDIT", "__LINKINFO") and s["vmsize"] > 0]
+            orig_lo = min(s["vmaddr"] for s in ssegs)
+            orig_hi = max(s["vmaddr"] + s["vmsize"] for s in ssegs)
+            gap_va_cursor = align(gap_va_cursor, PAGE_SIZE)
+            va_delta = gap_va_cursor - orig_lo
+            gap_va_cursor += align(orig_hi - orig_lo, PAGE_SIZE)
+            assert gap_va_cursor <= lowest_kext_va, (
+                f"x86-kclink: SystemKC kext {bid} overflowed lowest Apple BootKC kext 0x{lowest_kext_va:x}"
+            )
+            orig_names, _, ksym = parse_symtab(sys_kc, sfo)
+            shifted_names = {n: v + va_delta for n, v in orig_names.items()}
+            # Find kext's own LC_DYLD_CHAINED_FIXUPS offset
+            k_ncmds = struct.unpack_from("<I", sys_kc, sfo + 16)[0]
+            k_off = sfo + 32
+            k_cf_off = 0
+            for _ in range(k_ncmds):
+                kc_cmd, kc_sz = struct.unpack_from("<II", sys_kc, k_off)
+                if kc_cmd == LC_DYLD_CHAINED_FIXUPS:
+                    k_cf_off = struct.unpack_from("<I", sys_kc, k_off + 8)[0]
+                k_off += kc_sz
+            krec = {
+                "id": bid, "vm": svm + va_delta, "orig_vm": svm, "fo": sfo,
+                "orig_lo": orig_lo, "orig_hi": orig_hi, "va_delta": va_delta,
+                "segs": ssegs, "symtab": ksym, "orig_names": orig_names, "names": shifted_names,
+                "cf_off": k_cf_off, "src_buf": sys_kc, "from_sys_kc": True, "out_segs": [],
+            }
+            sys_kept_kexts.append(krec)
+            sys_va_map.append((orig_lo, orig_hi, va_delta, bid))
+            kept_kext_by_id[bid] = krec
+            kept_kext_syms.update(shifted_names)
+
+        def remap_sys_va(va, who):
+            for lo, hi, vd, _ in sys_va_map:
+                if lo <= va < hi:
+                    return va + vd
+            sys.exit(f"x86-kclink: SystemKC lvl1 target 0x{va:x} in {who} outside kept SystemKC kexts")
+
+        def remap_boot_va(old_t, who):
+            if in_old_k(old_t):
+                if old_t not in old_k_addrs:
+                    sys.exit(f"x86-kclink: no exact base kernel symbol for 0x{old_t:x} in {who}")
+                sym = old_k_addrs[old_t]
+                if sym not in our_k_names:
+                    sys.exit(f"x86-kclink: symbol {sym} (in {who}) missing in our kernel")
+                return our_k_names[sym]
+            assert in_kept_kext(old_t), f"x86-kclink: {who} targets unkept BootKC VA 0x{old_t:x}"
+            return old_t
+
+        sys_fix_cnt = 0
+        sys_code_cnt = 0
+        for k in sys_kept_kexts:
+            k_fixups = decode_sys_fixups(sys_kc, k["cf_off"], k["fo"]) if k["cf_off"] else {}
+            vd = k["va_delta"]
+            olo, ohi = k["orig_lo"], k["orig_hi"]
+
+            def make_stub_resolver(bid=k["id"], lo=olo, hi=ohi):
+                def _resolve(tgt, pc):
+                    if lo <= tgt < hi:
+                        return None
+                    if tgt in sys_stub_map:
+                        glvl, gtgt = sys_stub_map[tgt]
+                        if glvl == 0:
+                            return remap_boot_va(KC_BASE_VA + gtgt, f"{bid}@0x{pc:x}")
+                        return remap_sys_va(gtgt, f"{bid}@0x{pc:x}")
+                    sys.exit(f"x86-kclink: unexpected external code ref 0x{tgt:x} at 0x{pc:x} in {bid}")
+                return _resolve
+
+            stub_res = make_stub_resolver()
+            for s in k["segs"]:
+                buf = bytearray(sys_kc[s["fileoff"]:s["fileoff"] + s["filesize"]])
+                if len(buf) < s["vmsize"]:
+                    buf.extend(b"\x00" * (s["vmsize"] - len(buf)))
+                rel_fixups = []
+                s_fo = s["fileoff"]
+                for pfo in range(s_fo, s_fo + s["filesize"]):
+                    if pfo not in k_fixups:
+                        continue
+                    raw, lvl, tgt, nxt = k_fixups[pfo]
+                    rel = pfo - s_fo
+                    rel_fixups.append(rel)
+                    if lvl == 0:
+                        new_t = remap_boot_va(KC_BASE_VA + tgt, k["id"])
+                    elif lvl == 1:
+                        new_t = remap_sys_va(tgt, k["id"])
+                    else:
+                        sys.exit(f"x86-kclink: unsupported cacheLevel {lvl} in {k['id']}")
+                    new_off = new_t - KC_BASE_VA
+                    assert 0 <= new_off < (1 << 30), f"fixup target out of 30-bit range: 0x{new_t:x}"
+                    # Clear both target (0..29) and cacheLevel (30..31 -> 0)
+                    new_raw = (raw & ~0xffffffff) | new_off
+                    struct.pack_into("<Q", buf, rel, new_raw)
+                    sys_fix_cnt += 1
+
+                sys_code_cnt += patch_x86_code_refs(
+                    buf, s["vmaddr"], s["sects"], in_old_k, old_k_addrs, our_k_names,
+                    fn_addrs=k["orig_names"].values(), stub_resolve=stub_res, va_delta=vd,
+                )
+                rec = {
+                    "kext": k,
+                    "orig_seg": s,
+                    "vmaddr": s["vmaddr"] + vd,
+                    "vmsize": s["vmsize"],
+                    "maxprot": s["maxprot"],
+                    "initprot": s["initprot"],
+                    "data": buf,
+                    "fixups": rel_fixups,
+                }
+                k["out_segs"].append(rec)
+                kext_seg_records.append(rec)
+            # Update un-fixup'd kmod_info->address (+156) when relocating from SystemKC
+            km_orig = sys_by_id[k["id"]].get("_PrelinkKmodInfo")
+            if km_orig is not None:
+                km_va = ((km_orig & 0xffffffffffffffff) + vd) & 0xffffffffffffffff
+                for rec in k["out_segs"]:
+                    if rec["vmaddr"] <= km_va < rec["vmaddr"] + rec["vmsize"]:
+                        km_off = km_va - rec["vmaddr"]
+                        old_addr = struct.unpack_from("<Q", rec["data"], km_off + 156)[0]
+                        if old_addr == k["orig_vm"]:
+                            struct.pack_into("<Q", rec["data"], km_off + 156, k["vm"])
+                        break
+            kept_kexts.append(k)
+            print(
+                f"x86-kclink: relocated SystemKC kext {k['id']} "
+                f"0x{olo:x}..0x{ohi:x} -> 0x{olo + vd:x}..0x{ohi + vd:x}"
+            )
+        print(f"x86-kclink: SystemKC rebound {sys_fix_cnt} fixups + {sys_code_cnt} stub code refs (100% exact)")
+
+    # Link native x86_64 kexts into free gap [gap_va_cursor, lowest_kext_va)
     native_kexts = []
     native_syms = {}
-    native_va_cursor = NATIVE_KEXT_VA
+    native_va_cursor = gap_va_cursor
 
     def read_rebound_vtable_slot(base_bid, base_class, slot_idx):
         bk = kept_kext_by_id.get(base_bid)
@@ -1203,6 +1476,15 @@ def main():
             d_copy = dict(d)
             new_dicts.append(d_copy)
             dict_by_id[bid] = d_copy
+    for sk in sys_kept_kexts:
+        sd = dict(sys_by_id[sk["id"]])
+        vd = sk["va_delta"]
+        for key in ("_PrelinkExecutableLoadAddr", "_PrelinkExecutableSourceAddr", "_PrelinkKmodInfo"):
+            if key in sd:
+                orig_u64 = sd[key] & 0xffffffffffffffff
+                sd[key] = signed64((orig_u64 + vd) & 0xffffffffffffffff)
+        new_dicts.append(sd)
+        dict_by_id[sk["id"]] = sd
     for nk in native_kexts:
         nd = nk.prelink_dict()
         new_dicts.append(nd)
@@ -1223,7 +1505,7 @@ def main():
     new_prelink["_PrelinkInfoDictionary"] = new_dicts
     prelink_bytes = prelink_xml(new_prelink)
     prelink_vmsz = align(len(prelink_bytes), PAGE_SIZE)
-    prelink_limit = NATIVE_KEXT_VA if native_kexts else lowest_kext_va
+    prelink_limit = NATIVE_KEXT_VA if (native_kexts or sys_kept_kexts) else lowest_kext_va
     assert PRELINK_INFO_VA + prelink_vmsz <= prelink_limit, (
         f"__PRELINK_INFO (0x{prelink_vmsz:x}) overlaps 0x{prelink_limit:x}"
     )
@@ -1304,18 +1586,22 @@ def main():
 
     # 2. Each kept kext's nlist_64 table + compact string table
     for k in kept_kexts:
+        src = k["src_buf"]
+        vd = k.get("va_delta", 0)
         symoff, nsyms, stroff, _ = k["symtab"]
         k_sym_fo = le_fo + len(le_buf)
         k_str = bytearray(b"\x00")
         k_str_map = {"": 0}
         nlists = bytearray()
         for i in range(nsyms):
-            strx, ntype, nsect, ndesc, nval = struct.unpack_from("<IBBHQ", kc, symoff + i * 16)
-            end = kc.index(b"\x00", stroff + strx)
-            name = kc[stroff + strx:end].decode("utf-8", "replace")
+            strx, ntype, nsect, ndesc, nval = struct.unpack_from("<IBBHQ", src, symoff + i * 16)
+            end = src.index(b"\x00", stroff + strx)
+            name = src[stroff + strx:end].decode("utf-8", "replace")
             if name not in k_str_map:
                 k_str_map[name] = len(k_str)
                 k_str.extend(name.encode("utf-8") + b"\x00")
+            if vd and (ntype & 0x0e) == 0x0e and (ntype & 0xe0) == 0:
+                nval = (nval + vd) & 0xffffffffffffffff
             nlists.extend(struct.pack("<IBBHQ", k_str_map[name], ntype, nsect, ndesc, nval))
         le_buf.extend(nlists)
         while len(le_buf) % 8:
@@ -1394,6 +1680,9 @@ def main():
             k["new_symoff"],
             k["new_stroff"],
             new_strsize=k["new_strsize"],
+            va_delta=k.get("va_delta", 0),
+            strip_chained_fixups=k.get("from_sys_kc", False),
+            clear_dysymtab_indirect=k.get("from_sys_kc", False),
         )
 
     # Write each native kext's Mach-O header into its __TEXT segment buffer
@@ -1428,7 +1717,10 @@ def main():
 
     # LC_UUID (deterministic digest from kernel + kept kexts + native kexts)
     h = hashlib.sha256(
-        our_k[:4096] + "".join(keep_sorted).encode() + "".join(nk.id for nk in native_kexts).encode()
+        our_k[:4096]
+        + "".join(keep_sorted).encode()
+        + "".join(keep_sys_sorted).encode()
+        + "".join(nk.id for nk in native_kexts).encode()
     ).digest()[:16]
     add_cmd(struct.pack("<II16s", LC_UUID, 24, h))
     if unixthread_lc:

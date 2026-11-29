@@ -31,6 +31,7 @@ DEFAULT_KEXTS = {
     "XnuDisk": [ROOT / "kexts/XnuDisk/XnuDisk.cpp"],
     "XnuEthernet": [ROOT / "kexts/XnuEthernet/XnuEthernet.cpp"],
     "XnuInput": [ROOT / "kexts/XnuInput/XnuInput.cpp"],
+    "XnuFramebuffer": [ROOT / "kexts/XnuFramebuffer/XnuFramebuffer.cpp"],
 }
 
 

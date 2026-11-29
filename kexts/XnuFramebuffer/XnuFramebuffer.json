@@ -1,0 +1,40 @@
+{
+  "name": "XnuFramebuffer",
+  "bundle": "org.xnulinux.driver.XnuFramebuffer",
+  "version": "1.0.0",
+  "objects": "build/macos26-intel/native-kexts/XnuFramebuffer/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOGraphicsFamily": "600",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "XnuDisplayNub": {
+      "CFBundleIdentifier": "org.xnulinux.driver.XnuFramebuffer",
+      "IOClass": "XnuDisplayNub",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "XnuFramebuffer"
+    },
+    "XnuFramebuffer": {
+      "CFBundleIdentifier": "org.xnulinux.driver.XnuFramebuffer",
+      "IOClass": "XnuFramebuffer",
+      "IOProviderClass": "XnuDisplayNub",
+      "IOMatchCategory": "IOFramebuffer"
+    }
+  },
+  "vtable": {
+    "class": "XnuFramebuffer",
+    "base": "IOFramebuffer",
+    "base_kext": "com.apple.iokit.IOGraphicsFamily",
+    "slots": 352,
+    "ignore_slots": [
+      16
+    ]
+  }
+}
