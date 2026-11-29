@@ -45,6 +45,18 @@ static char *trustcache;
 module_param(trustcache, charp, 0444);
 static char *console_in;
 module_param(console_in, charp, 0444);
+static char *input_in;
+module_param(input_in, charp, 0444);
+static char *keystore;
+module_param(keystore, charp, 0444);
+static int fb_width;
+module_param(fb_width, int, 0444);
+static int fb_height;
+module_param(fb_height, int, 0444);
+static char *fb_dump;
+module_param(fb_dump, charp, 0444);
+static int fb_dump_ms = 500;
+module_param(fb_dump_ms, int, 0444);
 static int trace_user;
 module_param(trace_user, int, 0444);
 
@@ -68,6 +80,14 @@ static fki_u64 dk_size;
 static void *ci_file;
 static fki_u64 ci_off;
 static int ci_lock;
+static void *in_file;
+static fki_u64 in_off;
+static int in_lock;
+static void *ks_file;
+static fki_u64 ks_size;
+static void *fb_thread;
+static u64_t fb_off;
+static u64_t fb_bytes;
 static int cons_lock;
 static int tables_lock;
 static int ncpus_active = 1;
@@ -596,20 +616,31 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_INPUT_READ) {
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
-		if (q)
-			q->result = 0;
+		if (!q)
+			return 0;
+		q->result = 0;
+		if (in_file && __atomic_exchange_n(&in_lock, 1, __ATOMIC_ACQUIRE) == 0) {
+			unsigned long want = (unsigned long)(q->len & ~7ULL);
+			long n = want ? fki_file_rw(in_file, 0, q->buf, want, in_off) : 0;
+			if (n >= 8) {
+				n &= ~7L;
+				in_off += (fki_u64)n;
+				q->result = n;
+			}
+			__atomic_store_n(&in_lock, 0, __ATOMIC_RELEASE);
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
 		if (q)
-			q->result = -6;
+			q->result = ks_file ? fki_file_rw(ks_file, (int)q->write, q->buf, (unsigned long)q->len, q->off) : -6;
 		return 0;
 	}
 	if (call == LINUX64_CALL_HOSTCALL) {
 		struct linux64_hostcall_req *q = (struct linux64_hostcall_req *)a1;
 		if (q)
-			q->result = -6;
+			q->result = fki_hostcall(q->req, (unsigned long)q->len, q->reply, (unsigned long)q->max);
 		return 0;
 	}
 	if (call == LINUX64_CALL_KPRINTF) {
@@ -982,6 +1013,26 @@ static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned lo
 	return 0;
 }
 
+static int fb_fn(void *arg)
+{
+	void *f = fki_file_open(fb_dump, 1, 0);
+	(void)arg;
+	if (!f) {
+		logs("xnu: cannot open fb_dump (create the file first)");
+		return 0;
+	}
+	fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (unsigned long)fb_bytes, 0);
+	while (!fki_thread_should_stop()) {
+		fki_msleep(fb_dump_ms);
+		if (fki_thread_should_stop())
+			break;
+		fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (unsigned long)fb_bytes, 0);
+	}
+	fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (unsigned long)fb_bytes, 0);
+	fki_file_close(f);
+	return 0;
+}
+
 static int run_m2_boot(void)
 {
 	u64_t image_off = 0;
@@ -1027,6 +1078,16 @@ static int run_m2_boot(void)
 	u64_t tc_gpa = cursor;
 	if (tc_size)
 		cursor = (cursor + (u64_t)tc_size + 8ULL + 0xfffULL) & ~0xfffULL;
+	fb_off = 0;
+	fb_bytes = 0;
+	if (fb_width > 0 && fb_height > 0) {
+		u64_t fbsz = (u64_t)(unsigned int)fb_width * (u64_t)(unsigned int)fb_height * 4ULL;
+		if (fbsz <= (64ULL << 20)) {
+			fb_off = cursor;
+			fb_bytes = fbsz;
+			cursor = (cursor + fbsz + 0xfffULL) & ~0xfffULL;
+		}
+	}
 	u64_t top_gpa = cursor;
 
 	if (top_gpa + 0x2000000ULL > img.region.size) {
@@ -1100,6 +1161,25 @@ static int run_m2_boot(void)
 	ba->kslide = 0;
 	ba->PhysicalMemorySize = img.region.size;
 	ba->FSBFrequency = fki_counter_frequency();
+	if (fb_bytes) {
+		u32_t *pix = (u32_t *)(XNU_X86_VA_LO + fb_off);
+		for (u64_t i = 0; i < fb_bytes / 4ULL; i++)
+			pix[i] = 0xff1a1d24U;
+		ba->Video.v_baseAddr = fb_off;
+		ba->Video.v_display  = 0;
+		ba->Video.v_rowBytes = (unsigned int)fb_width * 4U;
+		ba->Video.v_width    = (unsigned int)fb_width;
+		ba->Video.v_height   = (unsigned int)fb_height;
+		ba->Video.v_depth    = 32;
+		ba->VideoV1.v_baseAddr = (fb_off < 0x100000000ULL) ? (unsigned int)fb_off : 0U;
+		ba->VideoV1.v_display  = 0;
+		ba->VideoV1.v_rowBytes = (unsigned int)fb_width * 4U;
+		ba->VideoV1.v_width    = (unsigned int)fb_width;
+		ba->VideoV1.v_height   = (unsigned int)fb_height;
+		ba->VideoV1.v_depth    = 32;
+		logkv("xnu: framebuffer GPA", fb_off);
+		logkv("xnu: framebuffer bytes", fb_bytes);
+	}
 
 	/* Wire hosted XNU control globals before entering linux64_i386_init. */
 	*(volatile unsigned long *)s_hook  = (unsigned long)xnu_world_upcall;
@@ -1162,6 +1242,13 @@ static int run_m2_boot(void)
 		logkv("xnu: secondary CPU threads ready", (u64_t)(ncpus_active - 1));
 	}
 
+	if (fb_bytes && fb_dump && fb_dump_ms > 0 && img.region.va) {
+		int fcpu = (ncpus_active < fki_num_cpus()) ? ncpus_active : 0;
+		fb_thread = fki_thread_start(fb_fn, 0, fcpu, "xnu-fb");
+		if (fb_thread)
+			logkv("xnu: fb_dump thread started on cpu", (u64_t)fcpu);
+	}
+
 	logkv("xnu: entering _linux64_i386_init at", s_entry);
 	logkv("xnu:   boot_args VA", (u64_t)ba);
 	logkv("xnu:   boot_args GPA", ba_gpa);
@@ -1171,6 +1258,10 @@ static int run_m2_boot(void)
 
 	long aborted = xnu_world_call(s_entry, (unsigned long)ba_gpa);
 	trigger_stop_all();
+	if (fb_thread) {
+		fki_thread_stop(fb_thread);
+		fb_thread = 0;
+	}
 	for (int c = 1; c < XNU_MAX_CPUS; c++) {
 		if (cpu_threads[c]) {
 			fki_thread_wake(cpu_threads[c]);
@@ -1202,6 +1293,8 @@ static int run_m2_boot(void)
 			logkv("xnu:   cpu user runs", ((u64_t)(unsigned)c << 48) | (user_run_slot[s] & 0xffffffffffffULL));
 		}
 	}
+	if (in_file)
+		logkv("xnu:   input bytes", in_off);
 	return 0;
 }
 
@@ -1219,10 +1312,26 @@ static void xnu_cleanup(void)
 		dk_file = 0;
 		dk_size = 0;
 	}
+	if (fb_thread) {
+		fki_thread_stop(fb_thread);
+		fb_thread = 0;
+	}
+	fb_off = 0;
+	fb_bytes = 0;
 	if (ci_file) {
 		fki_file_close(ci_file);
 		ci_file = 0;
 		ci_off = 0;
+	}
+	if (in_file) {
+		fki_file_close(in_file);
+		in_file = 0;
+		in_off = 0;
+	}
+	if (ks_file) {
+		fki_file_close(ks_file);
+		ks_file = 0;
+		ks_size = 0;
 	}
 	xnu_W.xnu_cr3 = 0;
 	xnu_W.xnu_gsbase = 0;
@@ -1308,6 +1417,26 @@ static int __init xnu_init(void)
 			goto fail;
 		}
 		logkv("xnu: console_in opened, size", ci_sz);
+	}
+	if (input_in) {
+		fki_u64 in_sz = 0;
+		in_file = fki_file_open(input_in, 0, &in_sz);
+		in_off = in_sz;
+		if (!in_file) {
+			logs("xnu: cannot open input_in");
+			err = -2;
+			goto fail;
+		}
+		logkv("xnu: input_in opened, offset", in_off);
+	}
+	if (keystore) {
+		ks_file = fki_file_open(keystore, 1, &ks_size);
+		if (!ks_file) {
+			logs("xnu: cannot open keystore");
+			err = -2;
+			goto fail;
+		}
+		logkv("xnu: keystore opened, size", ks_size);
 	}
 	if (trustcache) {
 		err = fki_blob_get(trustcache, &tc_data, &tc_size, &tc_blob);

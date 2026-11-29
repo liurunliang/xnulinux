@@ -5,14 +5,15 @@
 Usage:
     scripts/x86-build-kexts.py [NAME ...]
 
-Without arguments, compiles XnuDisk and XnuEthernet into:
+Without arguments, compiles XnuDisk, XnuEthernet, and XnuInput into:
     build/macos26-intel/native-kexts/<NAME>/<stem>.o
     build/macos26-intel/native-kexts/<NAME>/objects.json
 
 Compiler flags are inherited from build/xnu-x86_64/obj/DEVELOPMENT_X86_64/
 iokit/DEVELOPMENT/IOPlatformExpert.cpo.json so ABI, kalloc_type, and C++ runtime
 details match the hosted x86_64 kernel exactly, with MacOSX26.1.sdk Kernel.framework
-headers appended via -idirafter for IOKit family headers (IOKit/network, IOKit/storage).
+headers appended via -idirafter for IOKit family headers (IOKit/network, IOKit/storage,
+IOKit/hid, IOKit/graphics).
 """
 import argparse
 import json
@@ -29,6 +30,7 @@ OUT_ROOT = ROOT / "build/macos26-intel/native-kexts"
 DEFAULT_KEXTS = {
     "XnuDisk": [ROOT / "kexts/XnuDisk/XnuDisk.cpp"],
     "XnuEthernet": [ROOT / "kexts/XnuEthernet/XnuEthernet.cpp"],
+    "XnuInput": [ROOT / "kexts/XnuInput/XnuInput.cpp"],
 }
 
 
@@ -58,10 +60,17 @@ def build_object(source: Path, dest: Path, record: dict, extra_includes: list[st
             cmd.append(val)
         i += 1
 
-    # Add MacOSX26.1 SDK Kernel.framework headers & usr/include AFTER XNU's own headers.
+    # Add MacOSX26.1 SDK Kernel.framework headers AFTER XNU's own headers, plus
+    # TargetConditionals.h only (never SDK/usr/include, whose userspace MacTypes.h
+    # conflicts with libkern/OSTypes.h in IOHIDDescriptorParser.h).
     sdk_kf = SDK / "System/Library/Frameworks/Kernel.framework/Headers"
-    sdk_inc = SDK / "usr/include"
-    cmd += ["-idirafter", str(sdk_kf), "-idirafter", str(sdk_inc)]
+    shim_inc = OUT_ROOT / "inc"
+    shim_inc.mkdir(parents=True, exist_ok=True)
+    tc_dst = shim_inc / "TargetConditionals.h"
+    tc_src = SDK / "usr/include/TargetConditionals.h"
+    if not tc_dst.exists():
+        tc_dst.symlink_to(tc_src)
+    cmd += ["-idirafter", str(sdk_kf), "-idirafter", str(shim_inc)]
     for inc in extra_includes:
         cmd += ["-I", inc]
     for d in extra_defines:
@@ -85,7 +94,7 @@ def build_object(source: Path, dest: Path, record: dict, extra_includes: list[st
 def main():
     ap = argparse.ArgumentParser(description="Compile native x86_64 kext objects for xnulinux.")
     ap.add_argument("names", nargs="*", default=list(DEFAULT_KEXTS.keys()),
-                    help="Kext names to build (default: XnuDisk XnuEthernet)")
+                    help="Kext names to build (default: XnuDisk XnuEthernet XnuInput)")
     ap.add_argument("-I", dest="includes", action="append", default=[])
     ap.add_argument("-D", dest="defines", action="append", default=[])
     args = ap.parse_args()

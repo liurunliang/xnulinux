@@ -131,7 +131,7 @@ INITDIR="$WORK/initramfs"
 rm -rf "$INITDIR"
 mkdir -p "$INITDIR"/{bin,sbin,dev,proc,sys,tmp,lib/modules,lib/firmware/xnu}
 cp "$BUSYBOX" "$INITDIR/bin/busybox"
-for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail printf ip ifconfig ping dd; do
+for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail printf ip ifconfig ping dd httpd nc stat hexdump wc mkdir cp; do
   ln -sf busybox "$INITDIR/bin/$cmd"
 done
 cp "$ROOT/fki-ko/fki.ko" "$INITDIR/lib/modules/fki.ko"
@@ -151,6 +151,9 @@ M4A_SNAPSHOT="${M4A_SNAPSHOT:-1}"
 M4A_BOOT_ARGS="${M4A_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050}"
 M4C_DISK="${M4C_DISK:-$ROOT/build/macos26-intel/test-data.hfs}"
 M4C_SNAPSHOT="${M4C_SNAPSHOT:-1}"
+M5_FB_W="${M5_FB_W:-640}"
+M5_FB_H="${M5_FB_H:-480}"
+M5_OUT_DIR="${M5_OUT_DIR:-}"
 
 # 2b. For TEST_MODE=m3, build the freestanding static x86_64 Mach-O /sbin/launchd if HOSTDISK not given.
 if [ "$TEST_MODE" = "m3" ] && [ -z "$HOSTDISK" ]; then
@@ -180,11 +183,22 @@ if [ "$TEST_MODE" = "m3b" ]; then
     xz -dc "$ko" > "$INITDIR/lib/modules/$(basename "${ko%.xz}")"
   done
   SHARE_DIR="${SHARE_DIR:-$ROOT/build/macos26-intel}"
-elif [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ]; then
+elif [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ]; then
   xz -dc "/lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko.xz" > "$INITDIR/lib/modules/virtio_blk.ko"
+  if [ "$TEST_MODE" = "m5a" ] && [ -n "$M5_OUT_DIR" ]; then
+    mkdir -p "$INITDIR/mnt"
+    for ko in \
+      "/lib/modules/$KVER/kernel/fs/netfs/netfs.ko.xz" \
+      "/lib/modules/$KVER/kernel/net/9p/9pnet.ko.xz" \
+      "/lib/modules/$KVER/kernel/net/9p/9pnet_virtio.ko.xz" \
+      "/lib/modules/$KVER/kernel/fs/9p/9p.ko.xz"; do
+      xz -dc "$ko" > "$INITDIR/lib/modules/$(basename "${ko%.xz}")"
+    done
+    SHARE_DIR="$M5_OUT_DIR"
+  fi
 fi
 
-if { [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ]; } && [ -n "${M4A_CONSOLE_CMD:-}" ]; then
+if { [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ]; } && [ -n "${M4A_CONSOLE_CMD:-}" ]; then
   printf '%b' "$M4A_CONSOLE_CMD" > "$INITDIR/tmp/xnu_cmd.txt"
 elif [ "$TEST_MODE" = "m3b" ] && [ -n "${M3B_CONSOLE_CMD:-}" ]; then
   printf '%b' "$M3B_CONSOLE_CMD" > "$INITDIR/tmp/xnu_cmd.txt"
@@ -210,16 +224,27 @@ if [ "\$RC" -ne 0 ]; then
   poweroff -f
 fi
 
-if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ]; then
+if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ]; then
   echo "=== [2] $TEST_MODE full multi-user macOS 26.7.3 HFS+ boot test ==="
   insmod /lib/modules/virtio_blk.ko
   ls -la /dev/vd*
   DISK_ARG=""
-  if [ "$TEST_MODE" = "m4c" ]; then
+  M5_ARGS=""
+  if [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ]; then
     ip addr add 10.77.0.1/24 dev xnu0
     ip link set xnu0 up
     ip addr show xnu0
     [ -b /dev/vdb ] && DISK_ARG="disk=/dev/vdb"
+  fi
+  if [ "$TEST_MODE" = "m5a" ]; then
+    mkdir -p /tmp/www
+    echo "XNULINUX_X86_HTTP_OK" > /tmp/www/index.html
+    httpd -p 10.77.0.1:8080 -h /tmp/www
+    : > /tmp/xnu_input
+    : > /tmp/xnu_fb.raw
+    dd if=/dev/zero of=/tmp/xnu_keystore.bin bs=1024 count=1024 2>/dev/null
+    M5_ARGS="input_in=/tmp/xnu_input keystore=/tmp/xnu_keystore.bin fb_width=$M5_FB_W fb_height=$M5_FB_H fb_dump=/tmp/xnu_fb.raw fb_dump_ms=500"
+    (sleep 10; printf '\x03\x00\x00\x00\x00\x40\x00\x00\x03\x00\x01\x00\x00\x40\x00\x00\x01\x00\x10\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' >> /tmp/xnu_input) &
   fi
   TC_ARG=""
   [ -f /lib/firmware/xnu/trustcache.tc ] && TC_ARG="trustcache=xnu/trustcache.tc"
@@ -230,13 +255,23 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ]; then
     (sleep ${M4A_CONSOLE_DELAY:-20}; cat /tmp/xnu_cmd.txt >> /tmp/xnu_cons_in) &
   fi
   insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS idle_max=${M4A_IDLE_MAX:-2000} \
-    hostdisk=/dev/vda hostdisk_rw=1 \$DISK_ARG \$TC_ARG \$CI_ARG \
+    hostdisk=/dev/vda hostdisk_rw=1 \$DISK_ARG \$M5_ARGS \$TC_ARG \$CI_ARG \
     'boot_args="$M4A_BOOT_ARGS"' \
     $XNU_EXTRA
   RC4=\$?
   echo "xnu.ko mode=4 ($TEST_MODE) rc=\$RC4"
-  if [ "$TEST_MODE" = "m4c" ] && [ -d /sys/class/net/xnu0/statistics ]; then
+  if { [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ]; } && [ -d /sys/class/net/xnu0/statistics ]; then
     echo "xnu0 host stats: rx_packets=\$(cat /sys/class/net/xnu0/statistics/rx_packets) tx_packets=\$(cat /sys/class/net/xnu0/statistics/tx_packets)"
+  fi
+  if [ "$TEST_MODE" = "m5a" ] && [ -f /tmp/xnu_fb.raw ]; then
+    echo "fb_dump stats: size=\$(stat -c %s /tmp/xnu_fb.raw) first16=\$(hexdump -n 16 -e '4/4 "%08x "' /tmp/xnu_fb.raw)"
+    if [ -n "$M5_OUT_DIR" ]; then
+      insmod /lib/modules/netfs.ko
+      insmod /lib/modules/9pnet.ko
+      insmod /lib/modules/9pnet_virtio.ko
+      insmod /lib/modules/9p.ko
+      mount -t 9p -o trans=virtio,version=9p2000.L,rw mac26 /mnt && cp /tmp/xnu_fb.raw /mnt/xnu_fb.raw && umount /mnt
+    fi
   fi
   rmmod xnu 2>/dev/null || true
   rmmod fki 2>/dev/null || true
@@ -350,11 +385,11 @@ QEMU_ARGS=(
   -no-reboot
 )
 [ -n "$SHARE_DIR" ] && QEMU_ARGS+=(-virtfs "local,path=$SHARE_DIR,mount_tag=mac26,security_model=none")
-if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ]; then
+if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ]; then
   SNAP_OPT=""
   [ "$M4A_SNAPSHOT" = "1" ] && SNAP_OPT=",snapshot=on"
   QEMU_ARGS+=(-drive "file=$M4A_DISK,if=virtio,format=raw,cache=writeback$SNAP_OPT")
-  if [ "$TEST_MODE" = "m4c" ]; then
+  if [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ]; then
     SNAP_OPT2=""
     [ "$M4C_SNAPSHOT" = "1" ] && SNAP_OPT2=",snapshot=on"
     QEMU_ARGS+=(-drive "file=$M4C_DISK,if=virtio,format=raw,cache=writeback$SNAP_OPT2")

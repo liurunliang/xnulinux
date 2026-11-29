@@ -18,6 +18,7 @@ virtual address (shift = 0):
 """
 import argparse
 import base64
+import bisect
 import hashlib
 import json
 import plistlib
@@ -68,6 +69,9 @@ DEFAULT_KEEP = [
     "com.apple.security.sandbox",
     "com.apple.iokit.IOStorageFamily",
     "com.apple.iokit.IONetworkingFamily",
+    "com.apple.iokit.IOHIDFamily",
+    "com.apple.iokit.IOSurface",
+    "com.apple.iokit.IOTimeSyncFamily",
     "com.apple.filesystems.hfs.encodings.kext",
     "com.apple.filesystems.hfs.kext",
     "com.apple.filesystems.apfs",
@@ -203,23 +207,63 @@ def decode_base_fixups(kc, kc_segs, fixup_off):
     return out
 
 
-def patch_x86_code_refs(seg_buf, seg_vm, seg_sects, in_old_k, old_k_addrs, our_k_names):
+def patch_x86_code_refs(seg_buf, seg_vm, seg_sects, in_old_k, old_k_addrs, our_k_names, fn_addrs=()):
     """Rewrite all RIP-relative x86_64 code refs targeting old_kernel to our_kernel."""
+    def disasm(blob, base_va):
+        with tempfile.NamedTemporaryFile() as tf:
+            tf.write(blob)
+            tf.flush()
+            return subprocess.check_output(
+                ["objdump", "-D", "-b", "binary", "-m", "i386:x86-64",
+                 f"--adjust-vma=0x{base_va:x}", tf.name],
+                text=True,
+            ).splitlines()
+
     patched = 0
     for sec in seg_sects:
         if not (sec["flags"] & 0x80000000) or sec["size"] == 0:
             continue
-        sec_off = sec["addr"] - seg_vm
+        sec_addr = sec["addr"]
+        sec_end = sec_addr + sec["size"]
+        sec_off = sec_addr - seg_vm
         sec_bytes = bytes(seg_buf[sec_off:sec_off + sec["size"]])
-        with tempfile.NamedTemporaryFile() as tf:
-            tf.write(sec_bytes)
-            tf.flush()
-            out = subprocess.check_output(
-                ["objdump", "-D", "-b", "binary", "-m", "i386:x86-64",
-                 f"--adjust-vma=0x{sec['addr']:x}", tf.name],
-                text=True,
-            )
-        lines = out.splitlines()
+        fn_starts = sorted({va for va in fn_addrs if sec_addr <= va < sec_end})
+        if not fn_starts or fn_starts[0] != sec_addr:
+            fn_starts.insert(0, sec_addr)
+
+        # Pass 1: detect LLVM PIC switch jump tables embedded at function tails
+        # (referenced by `lea tgt(%rip)` with signed int32 entries pointing back
+        # into [fn_start, tgt)). Mask them with NOPs in a scratch buffer before
+        # final disassembly so jump-table words are never misdecoded or patched.
+        lines = disasm(sec_bytes, sec_addr)
+        jt_by_fn = {}
+        for line in lines:
+            if "lea" not in line:
+                continue
+            m = RE_RIP.match(line)
+            if not m:
+                continue
+            pc = int(m.group(1), 16)
+            tgt = int(m.group(3), 16)
+            if not (sec_addr <= pc < tgt < sec_end) or (tgt & 3) != 0:
+                continue
+            fidx = bisect.bisect_right(fn_starts, pc) - 1
+            fn_start = fn_starts[fidx]
+            fn_end = fn_starts[fidx + 1] if fidx + 1 < len(fn_starts) else sec_end
+            if tgt >= fn_end or tgt + 4 > fn_end:
+                continue
+            d0 = struct.unpack_from("<i", sec_bytes, tgt - sec_addr)[0]
+            if fn_start <= tgt + d0 < tgt:
+                prev = jt_by_fn.get(fidx)
+                if prev is None or tgt < prev[0]:
+                    jt_by_fn[fidx] = (tgt, fn_end)
+
+        if jt_by_fn:
+            masked = bytearray(sec_bytes)
+            for jt_s, jt_e in jt_by_fn.values():
+                masked[jt_s - sec_addr:jt_e - sec_addr] = b"\x90" * (jt_e - jt_s)
+            lines = disasm(bytes(masked), sec_addr)
+
         i = 0
         while i < len(lines):
             line = lines[i]
@@ -1079,7 +1123,8 @@ def main():
 
             # Rebind x86_64 RIP-relative code refs targeting old_kernel
             total_code_rebound += patch_x86_code_refs(
-                buf, s["vmaddr"], s["sects"], in_old_k, old_k_addrs, our_k_names
+                buf, s["vmaddr"], s["sects"], in_old_k, old_k_addrs, our_k_names,
+                fn_addrs=k["names"].values(),
             )
 
             rec = {
