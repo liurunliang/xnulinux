@@ -39,6 +39,8 @@ static char *hostdisk;
 module_param(hostdisk, charp, 0444);
 static int hostdisk_rw;
 module_param(hostdisk_rw, int, 0444);
+static char *disk;
+module_param(disk, charp, 0444);
 static char *trustcache;
 module_param(trustcache, charp, 0444);
 static char *console_in;
@@ -61,6 +63,8 @@ static const void *tc_data;
 static unsigned long tc_size;
 static void *hd_file;
 static fki_u64 hd_size;
+static void *dk_file;
+static fki_u64 dk_size;
 static void *ci_file;
 static fki_u64 ci_off;
 static int ci_lock;
@@ -570,6 +574,44 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			q->result = fki_file_rw(hd_file, (int)q->write, q->buf, (unsigned long)q->len, q->off);
 		return 0;
 	}
+	if (call == LINUX64_CALL_DISK_SIZE) {
+		if (a1)
+			*(u64_t *)a1 = dk_file ? dk_size : 0;
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_RW) {
+		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+		if (q)
+			q->result = dk_file ? fki_file_rw(dk_file, (int)q->write, q->buf, (unsigned long)q->len, q->off) : -6;
+		return 0;
+	}
+	if (call == LINUX64_CALL_NET_SEND || call == LINUX64_CALL_NET_RECV) {
+		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
+		if (!q)
+			return 0;
+		q->result = call == LINUX64_CALL_NET_SEND
+		    ? fki_net_send(q->buf, (unsigned long)q->len)
+		    : fki_net_recv(q->buf, (unsigned long)q->len);
+		return 0;
+	}
+	if (call == LINUX64_CALL_INPUT_READ) {
+		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
+		if (q)
+			q->result = 0;
+		return 0;
+	}
+	if (call == LINUX64_CALL_KEYSTORE_RW) {
+		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+		if (q)
+			q->result = -6;
+		return 0;
+	}
+	if (call == LINUX64_CALL_HOSTCALL) {
+		struct linux64_hostcall_req *q = (struct linux64_hostcall_req *)a1;
+		if (q)
+			q->result = -6;
+		return 0;
+	}
 	if (call == LINUX64_CALL_KPRINTF) {
 		char m[280];
 		const char *f = (const char *)a1;
@@ -870,16 +912,24 @@ static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned lo
 	fki_random(seed, sizeof(seed));
 	adt_init(&a, buf, cap);
 
-	/* Root node: 3 props, 3 children (chosen, product, efi) */
-	adt_node(&a, 3, 3);
+	/* Root node: 4 props, 4 children (chosen, product, options, efi) */
+	adt_node(&a, 4, 4);
 	adt_prop_str(&a, "name", "device-tree");
 	adt_prop_str(&a, "model", "iMac20,1");
 	adt_prop(&a, "compatible", compat, sizeof(compat));
+	adt_prop_str(&a, "serial-number", "XNULINUX0001");
 
-	/* /chosen: 2 props, 3 children (memory-map, manifest-properties, asmb) */
-	adt_node(&a, 2, 3);
+	/* /chosen: 6 props, 3 children (memory-map, manifest-properties, asmb) */
+	adt_node(&a, 6, 3);
 	adt_prop_str(&a, "name", "chosen");
 	adt_prop(&a, "random-seed", seed, sizeof(seed));
+	{
+		static unsigned char nvram[0x10000];
+		adt_prop_u32(&a, "nvram-bank-size", sizeof(nvram));
+		adt_prop_u32(&a, "nvram-bank-count", 1);
+		adt_prop_u32(&a, "nvram-current-bank", 0);
+		adt_prop(&a, "nvram-proxy-data", nvram, sizeof(nvram));
+	}
 
 	/* /chosen/memory-map */
 	adt_node(&a, 1 + (tc_size ? 1 : 0), 0);
@@ -904,16 +954,27 @@ static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned lo
 	adt_prop_str(&a, "name", "product");
 	adt_prop_str(&a, "product-name", "iMac20,1");
 
+	/* /options: 1 prop, 0 children (IODTNVRAM node required by kernelmanagerd and AppleImage4) */
+	adt_node(&a, 1, 0);
+	adt_prop_str(&a, "name", "options");
+
 	/* /efi: 1 prop, 1 child (platform) */
 	adt_node(&a, 1, 1);
 	adt_prop_str(&a, "name", "efi");
 
-	/* /efi/platform: 4 props, 0 children */
-	adt_node(&a, 4, 0);
+	/* /efi/platform: 5 props, 0 children */
+	adt_node(&a, 5, 0);
 	adt_prop_str(&a, "name", "platform");
 	adt_prop_u64(&a, "FSBFrequency", tsc_hz);
 	adt_prop_u64(&a, "ARTFrequency", art_hz);
 	adt_prop_u64(&a, "InitialTSC", init_tsc);
+	{
+		static const unsigned char sysid[16] = {
+			0x58, 0x4e, 0x55, 0x4c, 0x49, 0x4e, 0x55, 0x58,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+		};
+		adt_prop(&a, "system-id", sysid, sizeof(sysid));
+	}
 
 	if (a.err)
 		return -28;
@@ -1153,6 +1214,11 @@ static void xnu_cleanup(void)
 		hd_file = 0;
 		hd_size = 0;
 	}
+	if (dk_file) {
+		fki_file_close(dk_file);
+		dk_file = 0;
+		dk_size = 0;
+	}
 	if (ci_file) {
 		fki_file_close(ci_file);
 		ci_file = 0;
@@ -1222,6 +1288,15 @@ static int __init xnu_init(void)
 			goto fail;
 		}
 		logkv("xnu: hostdisk opened, size", hd_size);
+	}
+	if (disk) {
+		dk_file = fki_file_open(disk, 1, &dk_size);
+		if (!dk_file) {
+			logs("xnu: cannot open disk");
+			err = -2;
+			goto fail;
+		}
+		logkv("xnu: disk opened, size", dk_size);
 	}
 	if (console_in) {
 		fki_u64 ci_sz = 0;

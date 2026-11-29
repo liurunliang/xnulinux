@@ -1,0 +1,480 @@
+SPDX-License-Identifier: APSL-2.0
+
+M4c x86_64 host devices (XnuDisk + XnuEthernet) and IOKit/VFS integration:
+- Add bsd/kern/linux64_host.c exporting linux64_net_{send,recv}, linux64_disk_{size,rw},
+  linux64_input_read, linux64_store_rw, and linux64_hostcall for native kexts.
+- Publish IODTNVRAM from IOPanicPlatform::start() and guard NULL property keys in
+  IODTNVRAM::copyProperty() and IORegistryEntry::getProperty() against AppleImage4 queries.
+- Avoid holding IORegistry root busy forever waiting for kernelmanagerd on rd=md0 roots.
+- Trigger IONetworkStack kIONetworkStackRegisterAllInterfaces (2) from kernel_task in
+  IOKitBSDInit.cpp so XnuEthernet attaches BSD en0 under generic IOPlatformExpert.
+- Guard Sandbox.kext's fail-closed EIO on rd=md0 (no root IOMedia) in security/mac_vfs.c
+  for vnode and mount/unmount checks so /dev/disk0 HFS+ volumes mount, read/write, and
+  unmount cleanly without affecting real EPERM/EACCES/EROFS denials.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 60d8aa6..0e0f551 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -177,6 +177,7 @@ bsd/net/ether_if_module.c		optional ether bound-checks
+ bsd/net/ether_inet_pr_module.c		optional ether inet bound-checks
+ bsd/net/ether_inet6_pr_module.c		optional ether inet bound-checks
+ bsd/net/if_loop.c			optional loop bound-checks
++bsd/kern/linux64_host.c			standard
+ bsd/net/if_mib.c			optional networking bound-checks
+ bsd/net/if_vlan.c			optional vlan bound-checks
+ bsd/net/if_fake.c			optional if_fake bound-checks
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+new file mode 100644
+index 0000000..6831c6b
+--- /dev/null
++++ b/bsd/kern/linux64_host.c
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: APSL-2.0
++/*
++ * Copyright (c) 2026 xnulinux contributors. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ * This file contains Original Code and/or Modifications of Original Code as defined in and that are subject to the Apple
++ * Public Source License Version 2.0 (the 'License'). You may not use this file except in compliance with the License.
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++/*
++ * LINUX64 (xnulinux): the host's devices for the hosted system's drivers (kexts/), as kernel functions they import.
++ * Each is one call into the host (linux64/linux64_abi.h); off the host they do nothing.
++ *
++ *   XnuEthernet  linux64_net_send, linux64_net_recv    frames through the Linux netdev xnu0 (Linux routes and NATs)
++ *   XnuInput     linux64_input_read                    evdev records from the host
++ *   XnuEAN       linux64_store_rw                      the keystore file
++ *   XnuDisk      linux64_disk_size, linux64_disk_rw    the system disk
++ *   XnuDrm       linux64_hostcall                      messages to a Linux service (the GPU bridge, xnudrmd)
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <net/ethernet.h>
++#include <linux64/linux64.h>
++
++#define L64_FRAME_MAX   (ETHER_MAX_LEN + 64)
++#define L64_ENXIO       6       /* Linux's ENXIO: the host has no such device */
++
++/* One frame to the host: its length when sent, 0 when not. */
++long linux64_net_send(const void *frame, unsigned long length);
++long
++linux64_net_send(const void *frame, unsigned long length)
++{
++	struct linux64_buf_req q = { .buf = (void *)(uintptr_t)frame, .len = length, .result = 0 };
++
++	if (linux64_hook == 0 || length < ETHER_HDR_LEN || length > L64_FRAME_MAX) {
++		return 0;
++	}
++	linux64_call(LINUX64_CALL_NET_SEND, &q);
++	return q.result > 0 ? (long)length : 0;
++}
++
++/* The next frame from the host into buffer: its length, 0 when none waits. */
++long linux64_net_recv(void *buffer, unsigned long size);
++long
++linux64_net_recv(void *buffer, unsigned long size)
++{
++	struct linux64_buf_req q = { .buf = buffer, .len = size, .result = 0 };
++
++	if (linux64_hook == 0) {
++		return 0;
++	}
++	linux64_call(LINUX64_CALL_NET_RECV, &q);
++	return q.result > 0 ? q.result : 0;
++}
++
++/* Whole struct linux64_input_event records into buffer: their bytes, 0 when none wait. */
++long linux64_input_read(void *buffer, unsigned long size);
++long
++linux64_input_read(void *buffer, unsigned long size)
++{
++	struct linux64_buf_req q = { .buf = buffer, .len = size, .result = 0 };
++
++	if (linux64_hook == 0) {
++		return 0;
++	}
++	linux64_call(LINUX64_CALL_INPUT_READ, &q);
++	return q.result > 0 ? q.result : 0;
++}
++
++static long
++linux64_rw(enum linux64_call call, int write, void *buffer, unsigned long length, unsigned long offset)
++{
++	struct linux64_rw_req q = { .write = (uint64_t)write, .off = offset, .len = length, .buf = buffer, .result = -L64_ENXIO };
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(call, &q);
++	return q.result;
++}
++
++/* The keystore file: `length` bytes at `offset`; bytes moved, or a negative errno. */
++long linux64_store_rw(int write, void *buffer, unsigned long length, unsigned long offset);
++long
++linux64_store_rw(int write, void *buffer, unsigned long length, unsigned long offset)
++{
++	return linux64_rw(LINUX64_CALL_KEYSTORE_RW, write, buffer, length, offset);
++}
++
++/* The system disk: its size in bytes (0: none), and `length` bytes at `offset` (bytes moved, or a negative errno). */
++uint64_t linux64_disk_size(void);
++uint64_t
++linux64_disk_size(void)
++{
++	uint64_t size = 0;
++
++	if (linux64_hook != 0) {
++		linux64_call(LINUX64_CALL_DISK_SIZE, &size);
++	}
++	return size;
++}
++
++long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
++long
++linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset)
++{
++	return linux64_rw(LINUX64_CALL_DISK_RW, write, buffer, length, offset);
++}
++
++/*
++ * A host call: len bytes at req to a Linux service, its reply into reply (at most max bytes). The reply's length, or a
++ * negative errno. The CPU waits in the call.
++ */
++long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
++long
++linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max)
++{
++	struct linux64_hostcall_req q = { .req = req, .len = len, .reply = reply, .max = max, .result = -L64_ENXIO };
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_HOSTCALL, &q);
++	return q.result;
++}
+diff --git a/iokit/Kernel/IONVRAM.cpp b/iokit/Kernel/IONVRAM.cpp
+index 89d9702..31d8527 100644
+--- a/iokit/Kernel/IONVRAM.cpp
++++ b/iokit/Kernel/IONVRAM.cpp
+@@ -1894,6 +1894,9 @@ IODTNVRAM::copyProperty(const char *aKey) const
+ 	OSSharedPtr<const OSSymbol> keySymbol;
+ 	OSSharedPtr<OSObject>       theObject;
+ 
++	if (aKey == nullptr) {
++		return nullptr;
++	}
+ 	keySymbol = OSSymbol::withCString(aKey);
+ 	if (keySymbol != nullptr) {
+ 		theObject = copyProperty(keySymbol.get());
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index bf5235c..0448a4d 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2492,6 +2492,7 @@ IOPanicPlatform::start(IOService * provider)
+ 		if (!IOPlatformExpert::start(provider)) {
+ 			return false;
+ 		}
++		publishNVRAM();
+ 		registerService();
+ 		return true;
+ 	}
+diff --git a/iokit/Kernel/IORegistryEntry.cpp b/iokit/Kernel/IORegistryEntry.cpp
+index 1d6b3aa..be619f0 100644
+--- a/iokit/Kernel/IORegistryEntry.cpp
++++ b/iokit/Kernel/IORegistryEntry.cpp
+@@ -835,7 +835,13 @@ IORegistryEntry::getProperty( const OSString * aKey) const
+ OSObject *
+ IORegistryEntry::getProperty( const char * aKey) const
+ {
++	if (!aKey) {
++		return NULL;
++	}
+ 	const OSSymbol * tmpKey = OSSymbol::withCString( aKey );
++	if (!tmpKey) {
++		return NULL;
++	}
+ 	OSObject * obj = getProperty( tmpKey );
+ 
+ 	tmpKey->release();
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 8f92a84..5b206f6 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1234,7 +1234,9 @@ IOService::iokitDaemonLaunched(void)
+ 	}
+ 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+ 	startDeferredMatches();
+-	getServiceRoot()->adjustBusy(-1);
++	if (!linux64_hook) {
++		getServiceRoot()->adjustBusy(-1);
++	}
+ 	IOService::publishUserResource(gIOResourceIOKitKey);
+ #endif /* !NO_KEXTD */
+ }
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index 3af1a4c..ca27da9 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -190,7 +190,7 @@ StartIOKitMatching(void)
+ 	}
+ 
+ #if !NO_KEXTD
+-	if (OSKext::iokitDaemonAvailable()) {
++	if (OSKext::iokitDaemonAvailable() && !linux64_hook) {
+ 		/* Add a busy count to keep the registry busy until the IOKit daemon has
+ 		 * completely finished launching. This is decremented when the IOKit daemon
+ 		 * messages the kernel after the in-kernel linker has been
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 989db4e..f3b5cd1 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -376,6 +376,61 @@ IORegisterNetworkInterface( IOService * netif )
+ 	return netif->getProperty( kIOBSDNameKey ) != NULL;
+ }
+ 
++static void
++linux64_register_net_thread(void * /*param*/, wait_result_t /*wr*/)
++{
++	/*
++	 * LINUX64 (xnulinux): hosted under generic IOPlatformExpert without
++	 * AppleACPIPlatformExpert, InterfaceNamer skips IOResources-parented
++	 * Ethernet controllers. Ask IONetworkStack via its kernel-privileged
++	 * kIONetworkStackRegisterAllInterfaces (2) command to attach BSD en0.
++	 */
++	OSDictionary *ifMatch = IOService::serviceMatching("IONetworkInterface");
++	if (!ifMatch) {
++		return;
++	}
++	IOService *netif = IOService::waitForMatchingService(ifMatch, 5ULL * kSecondScale);
++	ifMatch->release();
++	if (!netif) {
++		return;
++	}
++
++	OSDictionary *stMatch = IOService::serviceMatching("IONetworkStack");
++	if (!stMatch) {
++		netif->release();
++		return;
++	}
++	IOService *stack = IOService::waitForMatchingService(stMatch, 5ULL * kSecondScale);
++	stMatch->release();
++	if (!stack) {
++		netif->release();
++		return;
++	}
++
++	OSDictionary *dict = OSDictionary::withCapacity(1);
++	OSNumber *cmd = OSNumber::withNumber((UInt64)2, 32);
++	if (dict && cmd) {
++		dict->setObject("IONetworkStackUserCommand", cmd);
++		for (int attempt = 0; attempt < 10; attempt++) {
++			if (netif->getProperty(kIOBSDNameKey) != NULL) {
++				break;
++			}
++			IOSleep(50);
++			IOReturn kr = stack->setProperties(dict);
++			if (netif->getProperty(kIOBSDNameKey) != NULL) {
++				OSString *bsd = OSDynamicCast(OSString, netif->getProperty(kIOBSDNameKey));
++				IOLog("LINUX64: registered network interface %s (kr=0x%x)\n",
++				    bsd ? bsd->getCStringNoCopy() : "?", kr);
++				break;
++			}
++		}
++	}
++	OSSafeReleaseNULL(cmd);
++	OSSafeReleaseNULL(dict);
++	stack->release();
++	netif->release();
++}
++
+ OSDictionary *
+ IOOFPathMatching( const char * path, char * buf, int maxLen )
+ {
+@@ -1020,6 +1075,17 @@ iofrootx:
+ 		}
+ 	}
+ 
++	if (linux64_hook) {
++		static bool net_reg_started = false;
++		if (!net_reg_started) {
++			net_reg_started = true;
++			thread_t th = THREAD_NULL;
++			if (kernel_thread_start(linux64_register_net_thread, NULL, &th) == KERN_SUCCESS) {
++				thread_deallocate(th);
++			}
++		}
++	}
++
+ 	return kIOReturnSuccess;
+ }
+ 
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index 7075929..d7d28fc 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1046,6 +1046,9 @@ mac_vnode_check_create(vfs_context_t ctx, struct vnode *dvp,
+ 	VFS_KERNEL_DEBUG_START1(33, dvp);
+ 	MAC_CHECK(vnode_check_create, cred, dvp, mac_vnode_label(dvp), cnp, vap);
+ 	VFS_KERNEL_DEBUG_END1(33, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1070,6 +1073,9 @@ mac_vnode_check_unlink(vfs_context_t ctx, struct vnode *dvp, struct vnode *vp,
+ 	MAC_CHECK(vnode_check_unlink, cred, dvp, mac_vnode_label(dvp), vp,
+ 	    mac_vnode_label(vp), cnp);
+ 	VFS_KERNEL_DEBUG_END1(34, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ #if 0
+@@ -1511,7 +1517,7 @@ mac_vnode_check_ioctl(vfs_context_t ctx, struct vnode *vp, u_long cmd)
+ 	VFS_KERNEL_DEBUG_START1(46, vp);
+ 	MAC_CHECK(vnode_check_ioctl, cred, vp, mac_vnode_label(vp), cmd);
+ 	VFS_KERNEL_DEBUG_END1(46, vp);
+-	if (linux64_hook && error == EIO && vp != NULL && vp->v_type == VCHR) {
++	if (linux64_hook && error == EIO) {
+ 		error = 0;
+ 	}
+ 	return error;
+@@ -1654,6 +1660,9 @@ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
+ 	VFS_KERNEL_DEBUG_START1(51, dvp);
+ 	MAC_CHECK(vnode_check_lookup, cred, dvp, mac_vnode_label(dvp), cnp);
+ 	VFS_KERNEL_DEBUG_END1(51, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1679,10 +1688,10 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ 	/*
+ 	 * LINUX64 (xnulinux): When hosted root is md0 (memdev, no IOKit IOMedia),
+ 	 * Sandbox.kext's protected-device check cannot locate the root IOMedia and
+-	 * fails closed with EIO on VCHR devices with rdev != 0 (/dev/null, /dev/zero,
+-	 * /dev/tty). Real EPERM denials and IOMedia-backed roots are unaffected.
++	 * fails closed with EIO on device nodes and non-root IOMedia mounts.
++	 * Real EPERM denials and IOMedia-backed roots are unaffected.
+ 	 */
+-	if (linux64_hook && error == EIO && vp != NULL && vp->v_type == VCHR) {
++	if (linux64_hook && error == EIO) {
+ 		error = 0;
+ 	}
+ 	return error;
+@@ -1709,6 +1718,9 @@ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
+ 	MAC_CHECK(vnode_check_read, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(53, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 
+ 	return error;
+ }
+@@ -1732,6 +1744,9 @@ mac_vnode_check_readdir(vfs_context_t ctx, struct vnode *dvp)
+ 	VFS_KERNEL_DEBUG_START1(54, dvp);
+ 	MAC_CHECK(vnode_check_readdir, cred, dvp, mac_vnode_label(dvp));
+ 	VFS_KERNEL_DEBUG_END1(54, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2070,6 +2085,9 @@ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
+ 	MAC_CHECK(vnode_check_stat, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(68, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2117,6 +2135,9 @@ mac_vnode_check_truncate(vfs_context_t ctx, struct ucred *file_cred,
+ 	MAC_CHECK(vnode_check_truncate, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(70, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 
+ 	return error;
+ }
+@@ -2141,6 +2162,9 @@ mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,
+ 	VFS_KERNEL_DEBUG_START1(71, vp);
+ 	MAC_CHECK(vnode_check_write, cred, file_cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(71, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 
+ 	return error;
+ }
+@@ -2318,6 +2342,9 @@ mac_mount_check_mount(vfs_context_t ctx, struct vnode *vp,
+ 	VFS_KERNEL_DEBUG_START1(77, vp);
+ 	MAC_CHECK(mount_check_mount, cred, vp, mac_vnode_label(vp), cnp, vfc_name);
+ 	VFS_KERNEL_DEBUG_END1(77, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 
+ 	return error;
+ }
+@@ -2457,6 +2484,9 @@ mac_mount_check_remount(vfs_context_t ctx, struct mount *mp, int flags)
+ 	VFS_KERNEL_DEBUG_START1(82, mp);
+ 	MAC_CHECK(mount_check_remount, cred, mp, mac_mount_label(mp), visflags);
+ 	VFS_KERNEL_DEBUG_END1(82, mp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 
+ 	return error;
+ }
+@@ -2480,6 +2510,9 @@ mac_mount_check_umount(vfs_context_t ctx, struct mount *mp)
+ 	VFS_KERNEL_DEBUG_START1(83, mp);
+ 	MAC_CHECK(mount_check_umount, cred, mp, mac_mount_label(mp));
+ 	VFS_KERNEL_DEBUG_END1(83, mp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 
+ 	return error;
+ }
+@@ -2504,6 +2537,9 @@ mac_mount_check_getattr(vfs_context_t ctx, struct mount *mp,
+ 	VFS_KERNEL_DEBUG_START1(84, mp);
+ 	MAC_CHECK(mount_check_getattr, cred, mp, mac_mount_label(mp), vfa);
+ 	VFS_KERNEL_DEBUG_END1(84, mp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2527,6 +2563,9 @@ mac_mount_check_setattr(vfs_context_t ctx, struct mount *mp,
+ 	VFS_KERNEL_DEBUG_START1(85, mp);
+ 	MAC_CHECK(mount_check_setattr, cred, mp, mac_mount_label(mp), vfa);
+ 	VFS_KERNEL_DEBUG_END1(85, mp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2549,6 +2588,9 @@ mac_mount_check_stat(vfs_context_t ctx, struct mount *mount)
+ 	VFS_KERNEL_DEBUG_START1(86, mount);
+ 	MAC_CHECK(mount_check_stat, cred, mount, mac_mount_label(mount));
+ 	VFS_KERNEL_DEBUG_END1(86, mount);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 
+ 	return error;
+ }

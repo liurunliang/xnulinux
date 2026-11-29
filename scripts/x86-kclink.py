@@ -4,7 +4,7 @@
 with kept Apple Intel kexts extracted from BootKernelExtensions.kc.
 
 Usage:
-    x86-kclink.py BASE_KC OUR_KERNEL OUTPUT [--keep BUNDLE_ID...]
+    x86-kclink.py BASE_KC OUR_KERNEL OUTPUT [--keep BUNDLE_ID...] [--native SPEC.json ...] [--native-dir DIR]
 
 Because our x86_64 XNU non-LINKEDIT segments fit below Apple's lowest kept kext
 (0xffffff8001323000 < 0xffffff800195d000) and [0xffffff80001f0000, 0xffffff8000200000)
@@ -19,19 +19,24 @@ virtual address (shift = 0):
 import argparse
 import base64
 import hashlib
+import json
 import plistlib
 import re
 import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 MH_MAGIC_64 = 0xfeedfacf
 CPU_TYPE_X86_64 = 0x01000007
 CPU_SUBTYPE_X86_64_ALL = 3
+MH_OBJECT = 1
+MH_KEXT_BUNDLE = 11
 MH_FILESET = 12
 MH_DYLIB_IN_CACHE = 0x80000000
+MH_KEXT_FLAGS = 0x80000085  # MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_DYLIB_IN_CACHE
 
 LC_SEGMENT_64 = 0x19
 LC_SYMTAB = 0x2
@@ -52,6 +57,7 @@ KC_BASE_VA = 0xffffff8000100000       # lowest_vmaddr (__HIB), matches PE_set_kc
 KC_HDR_VA = 0xffffff8001330000        # outer MH_FILESET header (__TEXT, 64 KiB, safely above kernel eHIB..stext free range)
 KC_HDR_SIZE = 0x10000
 PRELINK_INFO_VA = 0xffffff8001340000  # inside free gap [0xffffff8001323000, 0xffffff800195d000)
+NATIVE_KEXT_VA = 0xffffff8001400000   # native x86_64 kexts placed in free gap below lowest Apple kext
 LINKEDIT_VA = 0xffffff8003404000      # above all kept kexts
 
 DEFAULT_KEEP = [
@@ -61,6 +67,7 @@ DEFAULT_KEEP = [
     "com.apple.driver.AppleMobileFileIntegrity",
     "com.apple.security.sandbox",
     "com.apple.iokit.IOStorageFamily",
+    "com.apple.iokit.IONetworkingFamily",
     "com.apple.filesystems.hfs.encodings.kext",
     "com.apple.filesystems.hfs.kext",
     "com.apple.filesystems.apfs",
@@ -368,12 +375,562 @@ def rewrite_sub_macho_header(seg_buf, seg_vm, new_fileoffs_by_name, unified_le_v
         off += cmdsize
 
 
+NATIVE_PLACEMENT = {
+    ("__TEXT", "__text"): ("__TEXT", "__text"),
+    ("__TEXT", "__cstring"): ("__TEXT", "__cstring"),
+    ("__TEXT", "__const"): ("__TEXT", "__const"),
+    ("__TEXT", "__literal4"): ("__TEXT", "__literal4"),
+    ("__TEXT", "__literal8"): ("__TEXT", "__literal8"),
+    ("__TEXT", "__literal16"): ("__TEXT", "__literal16"),
+    ("__TEXT", "__os_log"): ("__TEXT", "__os_log"),
+    ("__TEXT", "__ustring"): ("__TEXT", "__ustring"),
+    ("__DATA", "__data"): ("__DATA", "__data"),
+    ("__DATA", "__const"): ("__DATA", "__const"),
+    ("__DATA_CONST", "__const"): ("__DATA", "__const"),
+    ("__DATA", "__mod_init_func"): ("__DATA", "__mod_init_func"),
+    ("__DATA", "__mod_term_func"): ("__DATA", "__mod_term_func"),
+    ("__DATA", "__common"): ("__DATA", "__common"),
+    ("__DATA", "__bss"): ("__DATA", "__bss"),
+    ("__DATA", "__kalloc_type"): ("__DATA_CONST", "__kalloc_type"),
+    ("__DATA_CONST", "__kalloc_type"): ("__DATA_CONST", "__kalloc_type"),
+    ("__DATA", "__kalloc_var"): ("__DATA_CONST", "__kalloc_var"),
+    ("__DATA_CONST", "__kalloc_var"): ("__DATA_CONST", "__kalloc_var"),
+    ("__DATA_CONST", "__assert"): ("__DATA_CONST", "__assert"),
+}
+NATIVE_DROPPED = {
+    ("__LD", "__compact_unwind"),
+    ("__TEXT", "__eh_frame"),
+    ("__LLVM", "__bitcode"),
+    ("__LLVM", "__cmdline"),
+}
+NATIVE_SEGS = ["__TEXT", "__DATA", "__DATA_CONST"]
+NATIVE_PROT = {"__TEXT": 5, "__DATA": 3, "__DATA_CONST": 3}
+NATIVE_SECT_FLAGS = {
+    "__text": 0x80000400,
+    "__cstring": 0x2,
+    "__literal4": 0x3,
+    "__literal8": 0x4,
+    "__literal16": 0xe,
+    "__mod_init_func": 0x9,
+    "__mod_term_func": 0xa,
+    "__got": 0x0,
+    "__bss": 0x1,
+    "__common": 0x1,
+    "__kalloc_type": 0x08000000,
+    "__kalloc_var": 0x08000000,
+}
+NATIVE_ZEROFILL = {"__bss", "__common"}
+NATIVE_HDR_RESERVE = 0x1000
+KMOD_INFO_SIZE = 196
+KMOD_START_OFF = 180
+KMOD_STOP_OFF = 188
+
+# x86_64 Mach-O relocation types (<mach-o/x86_64/reloc.h>)
+X86_64_RELOC_UNSIGNED = 0
+X86_64_RELOC_SIGNED = 1
+X86_64_RELOC_BRANCH = 2
+X86_64_RELOC_GOT_LOAD = 3
+X86_64_RELOC_GOT = 4
+X86_64_RELOC_SUBTRACTOR = 5
+X86_64_RELOC_SIGNED_1 = 6
+X86_64_RELOC_SIGNED_2 = 7
+X86_64_RELOC_SIGNED_4 = 8
+
+
+def signed64(v):
+    return v - (1 << 64) if v >= (1 << 63) else v
+
+
+class _OutSec:
+    def __init__(self, seg, name):
+        self.seg = seg
+        self.name = name
+        self.size = 0
+        self.align = 0
+        self.segoff = 0
+        self.addr = 0
+        self.data = None
+
+
+class _ObjX86:
+    def __init__(self, path):
+        self.path = str(path)
+        self.buf = Path(path).read_bytes()
+        magic, ct, _, ft, ncmds, _, _, _ = struct.unpack_from("<8I", self.buf, 0)
+        if magic != MH_MAGIC_64 or ct != CPU_TYPE_X86_64 or ft != MH_OBJECT:
+            sys.exit(f"x86-kclink: {path}: not an x86_64 MH_OBJECT")
+        self.sects = []
+        self.syms = []
+        self.where = {}
+        off = 32
+        for _ in range(ncmds):
+            cmd, cs = struct.unpack_from("<II", self.buf, off)
+            if cmd == LC_SEGMENT_64:
+                ns = struct.unpack_from("<I", self.buf, off + 64)[0]
+                for s in range(ns):
+                    so = off + 72 + s * 80
+                    secn, segn, addr, ssz, sfo, al, rel, nrel, fl, _, _, _ = struct.unpack_from(
+                        "<16s16sQQIIIIIIII", self.buf, so
+                    )
+                    self.sects.append({
+                        "sectname": secn.rstrip(b"\x00").decode(),
+                        "segname": segn.rstrip(b"\x00").decode(),
+                        "addr": addr, "size": ssz, "offset": sfo, "align": al,
+                        "reloff": rel, "nreloc": nrel, "flags": fl,
+                    })
+            elif cmd == LC_SYMTAB:
+                symoff, nsyms, stroff, _ = struct.unpack_from("<4I", self.buf, off + 8)
+                for i in range(nsyms):
+                    strx, nt, ns, nd, nv = struct.unpack_from("<IBBHQ", self.buf, symoff + i * 16)
+                    end = self.buf.index(b"\x00", stroff + strx)
+                    name = self.buf[stroff + strx:end].decode("utf-8", "replace")
+                    self.syms.append((name, nt, ns, nd, nv))
+            off += cs
+
+
+class NativeKextX86:
+    """Minimal x86_64 MH_OBJECT -> MH_FILESET kext linker for xnulinux native drivers."""
+
+    def __init__(self, spec, obj_paths):
+        self.spec = spec
+        self.id = spec["bundle"]
+        self.objs = [_ObjX86(p) for p in obj_paths]
+        self.out = {}       # (seg, sect) -> _OutSec
+        self.globals = {}   # name -> (_OutSec, off)
+        self.got = {}       # name -> got_idx
+        self.segs = {}      # seg -> dict
+        self.symbols = {}   # name -> (va, nsect_1based)
+
+    def section(self, seg, name):
+        key = (seg, name)
+        if key not in self.out:
+            self.out[key] = _OutSec(seg, name)
+        return self.out[key]
+
+    def place_of(self, o, sect_1based, value):
+        s = o.sects[sect_1based - 1]
+        if sect_1based - 1 not in o.where:
+            sys.exit(f"x86-kclink: {o.path}: symbol in dropped section {s['segname']},{s['sectname']}")
+        out, off = o.where[sect_1based - 1]
+        return out, off + value - s["addr"]
+
+    def layout_and_place(self, va_cursor):
+        # kmod_info sits first at offset 0 of __DATA,__data (pointed to by _PrelinkKmodInfo)
+        kmod = self.section("__DATA", "__data")
+        kmod.size, kmod.align = KMOD_INFO_SIZE, 3
+
+        for o in self.objs:
+            for si, s in enumerate(o.sects):
+                key = (s["segname"], s["sectname"])
+                if key in NATIVE_DROPPED or s["sectname"].startswith("__debug") or s["segname"] == "__DWARF":
+                    continue
+                if key not in NATIVE_PLACEMENT:
+                    sys.exit(f"x86-kclink: {o.path}: unsupported section {key[0]},{key[1]}")
+                out = self.section(*NATIVE_PLACEMENT[key])
+                off = align(out.size, 1 << s["align"])
+                out.size = off + s["size"]
+                out.align = max(out.align, s["align"])
+                o.where[si] = (out, off)
+
+        # Tentative common symbols (N_UNDF | N_EXT with n_value != 0)
+        defined = {
+            n for o in self.objs for n, nt, ns, nd, nv in o.syms
+            if (nt & 0xe0) == 0 and (nt & 0x11) and (nt & 0x0e) == 0x0e
+        }
+        common = {}
+        for o in self.objs:
+            for n, nt, ns, nd, nv in o.syms:
+                if (nt & 0xe0) == 0 and (nt & 0x0e) == 0 and (nt & 0x01) and nv and n not in defined:
+                    sz, al = common.get(n, (0, 0))
+                    common[n] = (max(sz, nv), max(al, (nd >> 8) & 0xf))
+        if common:
+            out = self.section("__DATA", "__common")
+            for n, (sz, al) in common.items():
+                off = align(out.size, 1 << al)
+                out.size = off + sz
+                out.align = max(out.align, al)
+                self.globals[n] = (out, off)
+
+        # Defined external/private-extern symbols
+        weak = set()
+        for o in self.objs:
+            for n, nt, ns, nd, nv in o.syms:
+                if (nt & 0xe0) != 0 or not (nt & 0x11) or (nt & 0x0e) != 0x0e:
+                    continue
+                where = self.place_of(o, ns, nv)
+                if n in self.globals and self.globals[n] != where:
+                    if nd & 0x80:
+                        continue
+                    if n not in weak:
+                        sys.exit(f"x86-kclink: {self.id}: duplicate symbol {n}")
+                    weak.discard(n)
+                elif not (nd & 0x80):
+                    weak.discard(n)
+                elif n not in self.globals:
+                    weak.add(n)
+                self.globals[n] = where
+
+        # Collect GOT entries for X86_64_RELOC_GOT_LOAD / X86_64_RELOC_GOT
+        for o in self.objs:
+            for s in o.sects:
+                for i in range(s["nreloc"]):
+                    _, info = struct.unpack_from("<iI", o.buf, s["reloff"] + i * 8)
+                    r_type = (info >> 28) & 0xf
+                    r_ext = (info >> 27) & 1
+                    r_sym = info & 0xffffff
+                    if r_type in (X86_64_RELOC_GOT_LOAD, X86_64_RELOC_GOT):
+                        assert r_ext == 1, f"{o.path}: non-external GOT reloc"
+                        name = o.syms[r_sym][0]
+                        self.got.setdefault(name, len(self.got))
+        if self.got:
+            g = self.section("__DATA", "__got")
+            g.size, g.align = 8 * len(self.got), 3
+
+        # Lay out segments & assign 4 KiB-aligned VAs
+        va_cursor = align(va_cursor, PAGE_SIZE)
+        for seg in NATIVE_SEGS:
+            sects = [s for s in self.out.values() if s.seg == seg]
+            if not sects and seg != "__TEXT":
+                continue
+            # Keep __data (kmod_info) first in __DATA, and zerofill sections last
+            if seg == "__DATA":
+                sects.sort(key=lambda s: (1 if s.name in NATIVE_ZEROFILL else 0, 0 if s.name == "__data" else 1))
+            size = NATIVE_HDR_RESERVE if seg == "__TEXT" else 0
+            for s in sects:
+                s.segoff = align(size, 1 << s.align)
+                size = s.segoff + s.size
+            vmsize = align(size, PAGE_SIZE)
+            vmaddr = va_cursor
+            va_cursor += vmsize
+            for s in sects:
+                s.addr = vmaddr + s.segoff
+            self.segs[seg] = {
+                "name": seg,
+                "vmaddr": vmaddr,
+                "vmsize": vmsize,
+                "maxprot": NATIVE_PROT[seg],
+                "initprot": NATIVE_PROT[seg],
+                "sects": sects,
+            }
+        return va_cursor
+
+    def got_addr(self, name):
+        return self.out[("__DATA", "__got")].addr + 8 * self.got[name]
+
+    def link(self, resolve, inherit_vtable=None):
+        unresolved = set()
+        pending_vt = []  # (seg_name, rel_off, place, sym_name, addend)
+        # seg_name -> {rel_off_in_seg: target_va}
+        seg_fixups = {seg: {} for seg in self.segs}
+
+        def sym_addr(o, idx):
+            n, nt, ns, nd, nv = o.syms[idx]
+            typ = nt & 0x0e
+            if typ == 0x0e and not ((nt & 0x11) and n in self.globals):
+                out, off = self.place_of(o, ns, nv)
+                return out.addr + off
+            if typ == 0x02:  # N_ABS
+                return nv
+            if n in self.globals:
+                out, off = self.globals[n]
+                return out.addr + off
+            return resolve(n)
+
+        def ext_addr(name):
+            if name in self.globals:
+                out, off = self.globals[name]
+                return out.addr + off
+            a = resolve(name)
+            if a is None:
+                unresolved.add(name)
+                return 0
+            return a
+
+        for s in self.out.values():
+            s.data = bytearray(0 if s.name in NATIVE_ZEROFILL else s.size)
+
+        for o in self.objs:
+            for si, s in enumerate(o.sects):
+                if si not in o.where:
+                    continue
+                out, off = o.where[si]
+                if (s["flags"] & 0xff) != 0x1 and s["size"] > 0:
+                    out.data[off:off + s["size"]] = o.buf[s["offset"]:s["offset"] + s["size"]]
+                seg_vm = self.segs[out.seg]["vmaddr"]
+
+                ri = 0
+                while ri < s["nreloc"]:
+                    raddr, info = struct.unpack_from("<iI", o.buf, s["reloff"] + ri * 8)
+                    r_sym = info & 0xffffff
+                    r_pcrel = (info >> 24) & 1
+                    r_len = (info >> 25) & 3
+                    r_ext = (info >> 27) & 1
+                    r_type = (info >> 28) & 0xf
+                    pos = off + raddr
+                    place = out.addr + pos
+                    rel_in_seg = place - seg_vm
+
+                    if r_type == X86_64_RELOC_SUBTRACTOR:
+                        # Paired with the immediately following X86_64_RELOC_UNSIGNED
+                        ri += 1
+                        raddr2, info2 = struct.unpack_from("<iI", o.buf, s["reloff"] + ri * 8)
+                        assert raddr2 == raddr and ((info2 >> 28) & 0xf) == X86_64_RELOC_UNSIGNED
+                        assert r_ext == 1 and ((info2 >> 27) & 1) == 1
+                        sub_va = sym_addr(o, r_sym)
+                        add_va = sym_addr(o, info2 & 0xffffff)
+                        if sub_va is None:
+                            unresolved.add(o.syms[r_sym][0])
+                        elif add_va is None:
+                            unresolved.add(o.syms[info2 & 0xffffff][0])
+                        else:
+                            if r_len == 3:
+                                cur = struct.unpack_from("<q", out.data, pos)[0]
+                                struct.pack_into("<q", out.data, pos, add_va - sub_va + cur)
+                            else:
+                                cur = struct.unpack_from("<i", out.data, pos)[0]
+                                struct.pack_into("<i", out.data, pos, add_va - sub_va + cur)
+                        ri += 1
+                        continue
+
+                    if r_type == X86_64_RELOC_UNSIGNED:
+                        assert r_len == 3, f"{o.path}: non-64-bit UNSIGNED reloc len={r_len}"
+                        assert (place & 3) == 0, f"{o.path}: unaligned pointer at 0x{place:x}"
+                        raw = struct.unpack_from("<q", out.data, pos)[0]
+                        if r_ext:
+                            name = o.syms[r_sym][0]
+                            tgt = sym_addr(o, r_sym)
+                            if tgt is None:
+                                pending_vt.append((out.seg, rel_in_seg, place, name, raw))
+                                struct.pack_into("<Q", out.data, pos, 0)
+                                ri += 1
+                                continue
+                            final = (tgt + raw) & 0xffffffffffffffff
+                        else:
+                            ts = o.sects[r_sym - 1]
+                            tout, toff = o.where[r_sym - 1]
+                            u_raw = struct.unpack_from("<Q", out.data, pos)[0]
+                            final = (tout.addr + toff + (u_raw - ts["addr"])) & 0xffffffffffffffff
+                        struct.pack_into("<Q", out.data, pos, 0)
+                        seg_fixups[out.seg][rel_in_seg] = final
+
+                    elif r_type in (X86_64_RELOC_SIGNED, X86_64_RELOC_BRANCH,
+                                    X86_64_RELOC_SIGNED_1, X86_64_RELOC_SIGNED_2, X86_64_RELOC_SIGNED_4):
+                        assert r_pcrel == 1 and r_len == 2
+                        extra = {X86_64_RELOC_SIGNED_1: 1, X86_64_RELOC_SIGNED_2: 2, X86_64_RELOC_SIGNED_4: 4}.get(r_type, 0)
+                        raw = struct.unpack_from("<i", out.data, pos)[0]
+                        if r_ext:
+                            name = o.syms[r_sym][0]
+                            tgt = sym_addr(o, r_sym)
+                            if tgt is None:
+                                unresolved.add(name)
+                                ri += 1
+                                continue
+                            # For SIGNED_{1,2,4}, clang stores raw = addend - extra so disp = tgt + raw - (place + 4)
+                            final_tgt = tgt + raw
+                        else:
+                            ts = o.sects[r_sym - 1]
+                            tout, toff = o.where[r_sym - 1]
+                            obj_tgt = s["addr"] + raddr + 4 + extra + raw
+                            final_tgt = tout.addr + toff + (obj_tgt - ts["addr"]) - extra
+                        disp = final_tgt - (place + 4)
+                        assert -(1 << 31) <= disp < (1 << 31), f"{o.path}: disp32 overflow ({disp})"
+                        struct.pack_into("<i", out.data, pos, disp)
+
+                    elif r_type in (X86_64_RELOC_GOT_LOAD, X86_64_RELOC_GOT):
+                        assert r_pcrel == 1 and r_len == 2 and r_ext == 1
+                        name = o.syms[r_sym][0]
+                        raw = struct.unpack_from("<i", out.data, pos)[0]
+                        gva = self.got_addr(name)
+                        disp = (gva + raw) - (place + 4)
+                        assert -(1 << 31) <= disp < (1 << 31), f"{o.path}: GOT disp32 overflow"
+                        struct.pack_into("<i", out.data, pos, disp)
+
+                    else:
+                        sys.exit(f"x86-kclink: {o.path}: unsupported x86_64 reloc type {r_type}")
+                    ri += 1
+
+        # Inherit unresolved vtable slots from Apple superclass vtable (e.g. private SPI slots)
+        if pending_vt:
+            vt_spec = self.spec.get("vtable")
+            vt_va = None
+            if vt_spec:
+                vt_name = f"__ZTV{len(vt_spec['class'])}{vt_spec['class']}"
+                if vt_name in self.globals:
+                    vo, voff = self.globals[vt_name]
+                    vt_va = vo.addr + voff
+            for seg_name, rel_in_seg, place, name, addend in pending_vt:
+                t = None
+                if vt_va is not None and inherit_vtable is not None and place >= vt_va and (place - vt_va) % 8 == 0:
+                    slot_idx = (place - vt_va) // 8
+                    t = inherit_vtable(slot_idx)
+                if t is None:
+                    unresolved.add(name)
+                else:
+                    seg_fixups[seg_name][rel_in_seg] = (t + addend) & 0xffffffffffffffff
+
+        # Populate GOT fixups
+        if self.got:
+            g = self.out[("__DATA", "__got")]
+            g_rel = g.addr - self.segs["__DATA"]["vmaddr"]
+            for name, idx in self.got.items():
+                seg_fixups["__DATA"][g_rel + 8 * idx] = ext_addr(name)
+
+        # Populate kmod_info at offset 0 of __DATA,__data
+        text_seg = self.segs["__TEXT"]
+        data_sec = self.out[("__DATA", "__data")]
+        data_seg = self.segs["__DATA"]
+        assert data_sec.addr == data_seg["vmaddr"], "kmod_info must sit at __DATA offset 0"
+        struct.pack_into(
+            "<QIi64s64siQQQQQQ", data_sec.data, 0,
+            0, 1, -1,
+            self.spec["bundle"].encode(), self.spec["version"].encode(),
+            -1, 0,
+            text_seg["vmaddr"], text_seg["vmsize"], 0, 0, 0,
+        )
+        seg_fixups["__DATA"][KMOD_START_OFF] = ext_addr(self.spec["start"])
+        seg_fixups["__DATA"][KMOD_STOP_OFF] = ext_addr(self.spec["stop"])
+
+        if unresolved:
+            sys.exit(f"x86-kclink: {self.id}: unresolved symbols: {' '.join(sorted(unresolved))}")
+
+        # Build segment buffers and encode DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE chains directly
+        out_segs = []
+        sect_num_map = {}
+        sect_idx_1 = 0
+        for seg_name in NATIVE_SEGS:
+            if seg_name not in self.segs:
+                continue
+            sv = self.segs[seg_name]
+            for s in sv["sects"]:
+                sect_idx_1 += 1
+                sect_num_map[(seg_name, s.name)] = sect_idx_1
+            buf = bytearray(sv["vmsize"])
+            for s in sv["sects"]:
+                if s.name not in NATIVE_ZEROFILL and s.size > 0:
+                    buf[s.segoff:s.segoff + s.size] = s.data
+            # Encode chained fixups per 4 KiB page
+            fmap = seg_fixups[seg_name]
+            by_page = {}
+            for rel in sorted(fmap):
+                by_page.setdefault(rel // PAGE_SIZE, []).append(rel % PAGE_SIZE)
+            for p, plist in by_page.items():
+                for idx_p, off_p in enumerate(plist):
+                    rel = p * PAGE_SIZE + off_p
+                    tgt = fmap[rel]
+                    nxt = (plist[idx_p + 1] - off_p) if (idx_p + 1) < len(plist) else 0
+                    assert 0 <= nxt < 4096, f"{self.id}: invalid chain delta {nxt}"
+                    tgt_off = tgt - KC_BASE_VA
+                    assert 0 <= tgt_off < (1 << 30), f"{self.id}: fixup target 0x{tgt:x} out of 30-bit range"
+                    struct.pack_into("<Q", buf, rel, tgt_off | (nxt << 51))
+            out_segs.append({
+                "native_kext": self,
+                "seg_name": seg_name,
+                "vmaddr": sv["vmaddr"],
+                "vmsize": sv["vmsize"],
+                "maxprot": sv["maxprot"],
+                "initprot": sv["initprot"],
+                "data": buf,
+                "fixups": sorted(fmap.keys()),
+            })
+
+        # Collect symbols for unified __LINKEDIT
+        for o in self.objs:
+            for n, nt, ns, nd, nv in o.syms:
+                if n and (nt & 0xe0) == 0 and (nt & 0x0e) == 0x0e and (ns - 1) in o.where:
+                    out, off = self.place_of(o, ns, nv)
+                    self.symbols.setdefault(n, (out.addr + off, sect_num_map[(out.seg, out.name)], nt))
+        for n, (out, off) in self.globals.items():
+            self.symbols[n] = (out.addr + off, sect_num_map[(out.seg, out.name)], 0x0f)
+
+        return out_segs
+
+    def uuid_bytes(self):
+        return uuid.uuid5(uuid.NAMESPACE_URL, self.id).bytes
+
+    def build_macho_header(self, seg_fileoffs, le_vm, le_sz, le_fo, symoff, nsyms, stroff, strsize):
+        cmds = bytearray()
+        ncmds = 0
+        for seg_name in NATIVE_SEGS:
+            if seg_name not in self.segs:
+                continue
+            sv = self.segs[seg_name]
+            sfo = seg_fileoffs[seg_name]
+            sc = len(sv["sects"])
+            cmdsize = 72 + sc * 80
+            cmds.extend(struct.pack(
+                "<II16sQQQQIIII",
+                LC_SEGMENT_64, cmdsize,
+                seg_name.encode().ljust(16, b"\x00"),
+                sv["vmaddr"], sv["vmsize"], sfo, sv["vmsize"],
+                sv["maxprot"], sv["initprot"], sc, 0,
+            ))
+            for s in sv["sects"]:
+                sec_fo = 0 if s.name in NATIVE_ZEROFILL else sfo + s.segoff
+                cmds.extend(struct.pack(
+                    "<16s16sQQIIIIIIII",
+                    s.name.encode().ljust(16, b"\x00"),
+                    seg_name.encode().ljust(16, b"\x00"),
+                    s.addr, s.size, sec_fo, s.align, 0, 0,
+                    NATIVE_SECT_FLAGS.get(s.name, 0), 0, 0, 0,
+                ))
+            ncmds += 1
+        # Unified __LINKEDIT
+        cmds.extend(struct.pack(
+            "<II16sQQQQIIII",
+            LC_SEGMENT_64, 72,
+            b"__LINKEDIT".ljust(16, b"\x00"),
+            le_vm, le_sz, le_fo, le_sz, 1, 1, 0, 0,
+        ))
+        ncmds += 1
+        cmds.extend(struct.pack("<IIIIII", LC_SYMTAB, 24, symoff, nsyms, stroff, strsize))
+        ncmds += 1
+        cmds.extend(struct.pack("<II16s", LC_UUID, 24, self.uuid_bytes()))
+        ncmds += 1
+        hdr = struct.pack(
+            "<IIIIIIII",
+            MH_MAGIC_64, CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL,
+            MH_KEXT_BUNDLE, ncmds, len(cmds), MH_KEXT_FLAGS, 0,
+        )
+        assert len(hdr) + len(cmds) <= NATIVE_HDR_RESERVE, f"{self.id}: Mach-O header overflow"
+        return hdr + bytes(cmds)
+
+    def prelink_dict(self):
+        sp = self.spec
+        text = self.segs["__TEXT"]
+        data = self.segs["__DATA"]
+        d = {
+            "CFBundleExecutable": sp["name"],
+            "CFBundleIdentifier": sp["bundle"],
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleName": sp["name"],
+            "CFBundlePackageType": "KEXT",
+            "CFBundleShortVersionString": sp["version"],
+            "CFBundleVersion": sp["version"],
+            "OSBundleCompatibleVersion": sp.get("compatible_version", "1.0.0"),
+            "OSBundleLibraries": sp.get("libraries", {}),
+            "IOKitPersonalities": sp.get("personalities", {}),
+            "OSBundleRequired": "Root",
+            "OSBundleUUID": self.uuid_bytes(),
+            "_PrelinkBundlePath": f"/System/Library/Extensions/{sp['name']}.kext",
+            "_PrelinkExecutableRelativePath": f"Contents/MacOS/{sp['name']}",
+            "_PrelinkExecutableLoadAddr": signed64(text["vmaddr"]),
+            "_PrelinkExecutableSourceAddr": signed64(text["vmaddr"]),
+            "_PrelinkExecutableSize": text["vmsize"],
+            "_PrelinkKmodInfo": signed64(data["vmaddr"]),
+        }
+        d.update(sp.get("plist", {}))
+        return d
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build x86_64 MH_FILESET KernelCollection for xnulinux.")
     ap.add_argument("base_kc", help="Apple BootKernelExtensions.kc (x86_64 MH_FILESET)")
     ap.add_argument("our_kernel", help="Locally built xnu-12377 x86_64 kernel")
     ap.add_argument("output", help="Output MH_FILESET kernel collection path")
     ap.add_argument("--keep", nargs="*", default=DEFAULT_KEEP, help="Apple kext bundle IDs to keep")
+    ap.add_argument("--native", nargs="*", default=[], help="Native kext JSON specs (e.g. kexts/XnuDisk/XnuDisk.json)")
+    ap.add_argument("--native-dir", default="build/macos26-intel/native-kexts",
+                    help="Directory containing <Name>/objects.json for native x86_64 kexts")
     args = ap.parse_args()
 
     kc = Path(args.base_kc).read_bytes()
@@ -403,9 +960,23 @@ def main():
     prelink_info = plistlib.loads(kc[prelink_seg["fileoff"]:prelink_seg["fileoff"] + prelink_seg["filesize"]].rstrip(b"\x00"))
     by_id = {d["CFBundleIdentifier"]: d for d in prelink_info["_PrelinkInfoDictionary"]}
 
+    # Load native kext specs upfront so their non-KPI Apple kext dependencies enter `keep`
+    native_specs = []
+    for sp_path in args.native:
+        sp = json.loads(Path(sp_path).read_text())
+        objs_json = Path(args.native_dir) / sp["name"] / "objects.json"
+        if not objs_json.exists():
+            sys.exit(f"x86-kclink: missing {objs_json} (run scripts/x86-build-kexts.py {sp['name']} first)")
+        obj_paths = json.loads(objs_json.read_text())
+        native_specs.append((sp, obj_paths))
+
     # Transitive dependency closure of kept kexts
     keep = set()
     stack = list(args.keep)
+    for sp, _ in native_specs:
+        for dep in sp.get("libraries", {}):
+            if not dep.startswith("com.apple.kpi.") and dep in by_id:
+                stack.append(dep)
     while stack:
         bid = stack.pop()
         if bid in keep or bid.startswith("com.apple.kpi."):
@@ -445,14 +1016,19 @@ def main():
 
     # Collect kept kexts' segments & verify zero overlap with our kernel
     kept_kexts = []
+    kept_kext_by_id = {}
+    kept_kext_syms = {}
     kept_va_ranges = []
     for bid in keep_sorted:
         if bid not in entries:
             continue
         vm, fo = entries[bid]
         ksegs = [s for s in parse_segments(kc, fo) if s["name"] not in ("__LINKEDIT", "__LINKINFO") and s["vmsize"] > 0]
-        _, _, ksym = parse_symtab(kc, fo)
-        kept_kexts.append({"id": bid, "vm": vm, "fo": fo, "segs": ksegs, "symtab": ksym})
+        knames, _, ksym = parse_symtab(kc, fo)
+        krec = {"id": bid, "vm": vm, "fo": fo, "segs": ksegs, "symtab": ksym, "names": knames}
+        kept_kexts.append(krec)
+        kept_kext_by_id[bid] = krec
+        kept_kext_syms.update(knames)
         for s in ksegs:
             kept_va_ranges.append((s["vmaddr"], s["vmaddr"] + s["vmsize"]))
 
@@ -462,22 +1038,6 @@ def main():
 
     def in_kept_kext(va):
         return any(a <= va < b for a, b in kept_va_ranges)
-
-    # Build filtered __PRELINK_INFO plist (keep all KPI/kernel resources + kept kexts)
-    new_dicts = []
-    for d in prelink_info["_PrelinkInfoDictionary"]:
-        bid = d.get("CFBundleIdentifier", "")
-        if d.get("OSKernelResource") or bid.startswith("com.apple.kpi.") or bid in keep:
-            new_dicts.append(d)
-    new_prelink = dict(prelink_info)
-    new_prelink["_PrelinkInfoDictionary"] = new_dicts
-    prelink_bytes = prelink_xml(new_prelink)
-    prelink_vmsz = align(len(prelink_bytes), PAGE_SIZE)
-    assert PRELINK_INFO_VA + prelink_vmsz <= lowest_kext_va, (
-        f"__PRELINK_INFO (0x{prelink_vmsz:x}) overlaps lowest kext 0x{lowest_kext_va:x}"
-    )
-    prelink_padded = prelink_bytes.ljust(prelink_vmsz, b"\x00")
-    print(f"x86-kclink: __PRELINK_INFO has {len(new_dicts)} dicts ({len(prelink_bytes)} bytes -> 0x{prelink_vmsz:x})")
 
     # Process each kept kext: copy segment data, rebind chained fixups & RIP-relative code refs
     total_fixups_rebound = 0
@@ -536,6 +1096,94 @@ def main():
             kext_seg_records.append(rec)
 
     print(f"x86-kclink: rebound {total_fixups_rebound} chained fixups + {total_code_rebound} x86_64 code refs (100% exact)")
+
+    # Link native x86_64 kexts into free gap [NATIVE_KEXT_VA, lowest_kext_va)
+    native_kexts = []
+    native_syms = {}
+    native_va_cursor = NATIVE_KEXT_VA
+
+    def read_rebound_vtable_slot(base_bid, base_class, slot_idx):
+        bk = kept_kext_by_id.get(base_bid)
+        if not bk:
+            return None
+        vt_sym = f"__ZTV{len(base_class)}{base_class}"
+        if vt_sym not in bk["names"]:
+            return None
+        slot_va = bk["names"][vt_sym] + slot_idx * 8
+        for rec in bk["out_segs"]:
+            if rec["vmaddr"] <= slot_va < rec["vmaddr"] + rec["vmsize"]:
+                raw = struct.unpack_from("<Q", rec["data"], slot_va - rec["vmaddr"])[0]
+                return KC_BASE_VA + (raw & 0x3fffffff)
+        return None
+
+    for sp, obj_paths in native_specs:
+        nk = NativeKextX86(sp, obj_paths)
+        native_va_cursor = nk.layout_and_place(native_va_cursor)
+        assert native_va_cursor <= lowest_kext_va, (
+            f"x86-kclink: native kext {nk.id} overflowed lowest Apple kext 0x{lowest_kext_va:x}"
+        )
+
+        def resolve_sym(name):
+            if name in our_k_names:
+                return our_k_names[name]
+            if name in kept_kext_syms:
+                return kept_kext_syms[name]
+            if name in native_syms:
+                return native_syms[name]
+            return None
+
+        vt_spec = sp.get("vtable")
+        inherit_fn = None
+        if vt_spec:
+            inherit_fn = lambda slot_idx, b=vt_spec["base_kext"], c=vt_spec["base"]: read_rebound_vtable_slot(b, c, slot_idx)
+
+        nk_segs = nk.link(resolve_sym, inherit_vtable=inherit_fn)
+        nk.out_segs = nk_segs
+        for rec in nk_segs:
+            kext_seg_records.append(rec)
+        for sname, (sva, _, _) in nk.symbols.items():
+            native_syms[sname] = sva
+        native_kexts.append(nk)
+        print(
+            f"x86-kclink: linked native kext {nk.id} at 0x{nk.segs['__TEXT']['vmaddr']:x}..0x{native_va_cursor:x} "
+            f"({sum(len(r['fixups']) for r in nk_segs)} fixups)"
+        )
+
+    # Build filtered __PRELINK_INFO plist (keep all KPI/kernel resources + kept kexts + native kexts)
+    new_dicts = []
+    dict_by_id = {}
+    for d in prelink_info["_PrelinkInfoDictionary"]:
+        bid = d.get("CFBundleIdentifier", "")
+        if d.get("OSKernelResource") or bid.startswith("com.apple.kpi.") or bid in keep:
+            d_copy = dict(d)
+            new_dicts.append(d_copy)
+            dict_by_id[bid] = d_copy
+    for nk in native_kexts:
+        nd = nk.prelink_dict()
+        new_dicts.append(nd)
+        dict_by_id[nk.id] = nd
+        for target_bid, patches in nk.spec.get("patch_personalities", {}).items():
+            td = dict_by_id.get(target_bid)
+            if not td or "IOKitPersonalities" not in td:
+                continue
+            pers = dict(td["IOKitPersonalities"])
+            for pname, pvals in patches.items():
+                if pname in pers:
+                    pdict = dict(pers[pname])
+                    pdict.update(pvals)
+                    pers[pname] = pdict
+            td["IOKitPersonalities"] = pers
+
+    new_prelink = dict(prelink_info)
+    new_prelink["_PrelinkInfoDictionary"] = new_dicts
+    prelink_bytes = prelink_xml(new_prelink)
+    prelink_vmsz = align(len(prelink_bytes), PAGE_SIZE)
+    prelink_limit = NATIVE_KEXT_VA if native_kexts else lowest_kext_va
+    assert PRELINK_INFO_VA + prelink_vmsz <= prelink_limit, (
+        f"__PRELINK_INFO (0x{prelink_vmsz:x}) overlaps 0x{prelink_limit:x}"
+    )
+    prelink_padded = prelink_bytes.ljust(prelink_vmsz, b"\x00")
+    print(f"x86-kclink: __PRELINK_INFO has {len(new_dicts)} dicts ({len(prelink_bytes)} bytes -> 0x{prelink_vmsz:x})")
 
     # Lay out file offsets sequentially after outer __TEXT (0..KC_HDR_SIZE)
     outer_segs = []
@@ -635,6 +1283,28 @@ def main():
         k["new_stroff"] = k_str_fo
         k["new_strsize"] = len(k_str)
 
+    # 2b. Each native kext's nlist_64 table + compact string table
+    for nk in native_kexts:
+        nk_sym_fo = le_fo + len(le_buf)
+        nk_str = bytearray(b"\x00")
+        nlists = bytearray()
+        for sname in sorted(nk.symbols):
+            sva, snsect, sntype = nk.symbols[sname]
+            strx = len(nk_str)
+            nk_str.extend(sname.encode("utf-8") + b"\x00")
+            nlists.extend(struct.pack("<IBBHQ", strx, sntype, snsect, 0, sva))
+        le_buf.extend(nlists)
+        while len(le_buf) % 8:
+            le_buf.append(0)
+        nk_str_fo = le_fo + len(le_buf)
+        le_buf.extend(nk_str)
+        while len(le_buf) % 8:
+            le_buf.append(0)
+        nk.new_symoff = nk_sym_fo
+        nk.new_nsyms = len(nk.symbols)
+        nk.new_stroff = nk_str_fo
+        nk.new_strsize = len(nk_str)
+
     # Reserve outer __LINKEDIT placeholder so outer_segs has exact seg_cnt before encoding chained fixups
     outer_segs.append({
         "name": "__LINKEDIT", "vmaddr": LINKEDIT_VA, "vmsize": 0,
@@ -681,6 +1351,18 @@ def main():
             new_strsize=k["new_strsize"],
         )
 
+    # Write each native kext's Mach-O header into its __TEXT segment buffer
+    for nk in native_kexts:
+        fo_map = {rec["seg_name"]: rec["out_fileoff"] for rec in nk.out_segs}
+        text_rec = next(rec for rec in nk.out_segs if rec["seg_name"] == "__TEXT")
+        nk.out_text_fo = text_rec["out_fileoff"]
+        hdr_bytes = nk.build_macho_header(
+            fo_map,
+            LINKEDIT_VA, le_vmsz, le_fo,
+            nk.new_symoff, nk.new_nsyms, nk.new_stroff, nk.new_strsize,
+        )
+        text_rec["data"][0:len(hdr_bytes)] = hdr_bytes
+
     # Extract LC_UNIXTHREAD from our_kernel to copy into outer MH_FILESET
     unixthread_lc = None
     off = 32
@@ -699,8 +1381,10 @@ def main():
         cmds.extend(blob)
         ncmds_out += 1
 
-    # LC_UUID (deterministic digest from kernel + kept kexts)
-    h = hashlib.sha256(our_k[:4096] + "".join(keep_sorted).encode()).digest()[:16]
+    # LC_UUID (deterministic digest from kernel + kept kexts + native kexts)
+    h = hashlib.sha256(
+        our_k[:4096] + "".join(keep_sorted).encode() + "".join(nk.id for nk in native_kexts).encode()
+    ).digest()[:16]
     add_cmd(struct.pack("<II16s", LC_UUID, 24, h))
     if unixthread_lc:
         add_cmd(unixthread_lc)
@@ -733,6 +1417,8 @@ def main():
         add_cmd(b)
 
     add_fileset_entry("com.apple.kernel", our_text["vmaddr"], our_seg_fileoffs["__TEXT"])
+    for nk in native_kexts:
+        add_fileset_entry(nk.id, nk.segs["__TEXT"]["vmaddr"], nk.out_text_fo)
     for k in kept_kexts:
         add_fileset_entry(k["id"], k["vm"], k["out_text_fo"])
 
@@ -757,7 +1443,7 @@ def main():
     out_path.write_bytes(out_buf)
     print(
         f"x86-kclink: wrote {out_path} ({total_file_size // (1024 * 1024)} MiB, "
-        f"{len(outer_segs)} segments, {len(kept_kexts) + 1} fileset entries, "
+        f"{len(outer_segs)} segments, {len(kept_kexts) + len(native_kexts) + 1} fileset entries, "
         f"VM 0x{KC_BASE_VA:x}..0x{LINKEDIT_VA + le_vmsz:x})"
     )
 

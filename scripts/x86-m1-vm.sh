@@ -131,7 +131,7 @@ INITDIR="$WORK/initramfs"
 rm -rf "$INITDIR"
 mkdir -p "$INITDIR"/{bin,sbin,dev,proc,sys,tmp,lib/modules,lib/firmware/xnu}
 cp "$BUSYBOX" "$INITDIR/bin/busybox"
-for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail printf; do
+for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail printf ip ifconfig ping dd; do
   ln -sf busybox "$INITDIR/bin/$cmd"
 done
 cp "$ROOT/fki-ko/fki.ko" "$INITDIR/lib/modules/fki.ko"
@@ -149,6 +149,8 @@ M3B_BOOT_ARGS="${M3B_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pci
 M4A_DISK="${M4A_DISK:-$ROOT/build/macos26-intel/macos26-root.hfs}"
 M4A_SNAPSHOT="${M4A_SNAPSHOT:-1}"
 M4A_BOOT_ARGS="${M4A_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050}"
+M4C_DISK="${M4C_DISK:-$ROOT/build/macos26-intel/test-data.hfs}"
+M4C_SNAPSHOT="${M4C_SNAPSHOT:-1}"
 
 # 2b. For TEST_MODE=m3, build the freestanding static x86_64 Mach-O /sbin/launchd if HOSTDISK not given.
 if [ "$TEST_MODE" = "m3" ] && [ -z "$HOSTDISK" ]; then
@@ -178,11 +180,11 @@ if [ "$TEST_MODE" = "m3b" ]; then
     xz -dc "$ko" > "$INITDIR/lib/modules/$(basename "${ko%.xz}")"
   done
   SHARE_DIR="${SHARE_DIR:-$ROOT/build/macos26-intel}"
-elif [ "$TEST_MODE" = "m4a" ]; then
+elif [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ]; then
   xz -dc "/lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko.xz" > "$INITDIR/lib/modules/virtio_blk.ko"
 fi
 
-if [ "$TEST_MODE" = "m4a" ] && [ -n "${M4A_CONSOLE_CMD:-}" ]; then
+if { [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ]; } && [ -n "${M4A_CONSOLE_CMD:-}" ]; then
   printf '%b' "$M4A_CONSOLE_CMD" > "$INITDIR/tmp/xnu_cmd.txt"
 elif [ "$TEST_MODE" = "m3b" ] && [ -n "${M3B_CONSOLE_CMD:-}" ]; then
   printf '%b' "$M3B_CONSOLE_CMD" > "$INITDIR/tmp/xnu_cmd.txt"
@@ -208,10 +210,17 @@ if [ "\$RC" -ne 0 ]; then
   poweroff -f
 fi
 
-if [ "$TEST_MODE" = "m4a" ]; then
-  echo "=== [2] M4a full multi-user macOS 26.7.3 HFS+ boot test ==="
+if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ]; then
+  echo "=== [2] $TEST_MODE full multi-user macOS 26.7.3 HFS+ boot test ==="
   insmod /lib/modules/virtio_blk.ko
-  ls -la /dev/vda
+  ls -la /dev/vd*
+  DISK_ARG=""
+  if [ "$TEST_MODE" = "m4c" ]; then
+    ip addr add 10.77.0.1/24 dev xnu0
+    ip link set xnu0 up
+    ip addr show xnu0
+    [ -b /dev/vdb ] && DISK_ARG="disk=/dev/vdb"
+  fi
   TC_ARG=""
   [ -f /lib/firmware/xnu/trustcache.tc ] && TC_ARG="trustcache=xnu/trustcache.tc"
   CI_ARG=""
@@ -221,11 +230,14 @@ if [ "$TEST_MODE" = "m4a" ]; then
     (sleep ${M4A_CONSOLE_DELAY:-20}; cat /tmp/xnu_cmd.txt >> /tmp/xnu_cons_in) &
   fi
   insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS idle_max=${M4A_IDLE_MAX:-2000} \
-    hostdisk=/dev/vda hostdisk_rw=1 \$TC_ARG \$CI_ARG \
+    hostdisk=/dev/vda hostdisk_rw=1 \$DISK_ARG \$TC_ARG \$CI_ARG \
     'boot_args="$M4A_BOOT_ARGS"' \
     $XNU_EXTRA
   RC4=\$?
-  echo "xnu.ko mode=4 (m4a) rc=\$RC4"
+  echo "xnu.ko mode=4 ($TEST_MODE) rc=\$RC4"
+  if [ "$TEST_MODE" = "m4c" ] && [ -d /sys/class/net/xnu0/statistics ]; then
+    echo "xnu0 host stats: rx_packets=\$(cat /sys/class/net/xnu0/statistics/rx_packets) tx_packets=\$(cat /sys/class/net/xnu0/statistics/tx_packets)"
+  fi
   rmmod xnu 2>/dev/null || true
   rmmod fki 2>/dev/null || true
   echo "=== dmesg (fki / xnu / xnu-cons) ==="
@@ -338,10 +350,15 @@ QEMU_ARGS=(
   -no-reboot
 )
 [ -n "$SHARE_DIR" ] && QEMU_ARGS+=(-virtfs "local,path=$SHARE_DIR,mount_tag=mac26,security_model=none")
-if [ "$TEST_MODE" = "m4a" ]; then
+if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ]; then
   SNAP_OPT=""
   [ "$M4A_SNAPSHOT" = "1" ] && SNAP_OPT=",snapshot=on"
   QEMU_ARGS+=(-drive "file=$M4A_DISK,if=virtio,format=raw,cache=writeback$SNAP_OPT")
+  if [ "$TEST_MODE" = "m4c" ]; then
+    SNAP_OPT2=""
+    [ "$M4C_SNAPSHOT" = "1" ] && SNAP_OPT2=",snapshot=on"
+    QEMU_ARGS+=(-drive "file=$M4C_DISK,if=virtio,format=raw,cache=writeback$SNAP_OPT2")
+  fi
 fi
 [ "${GDB:-0}" = "1" ] && QEMU_ARGS+=(-s)
 [ "${WAIT_GDB:-0}" = "1" ] && QEMU_ARGS+=(-S)
