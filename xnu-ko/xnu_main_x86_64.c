@@ -39,6 +39,12 @@ static char *hostdisk;
 module_param(hostdisk, charp, 0444);
 static int hostdisk_rw;
 module_param(hostdisk_rw, int, 0444);
+static char *trustcache;
+module_param(trustcache, charp, 0444);
+static char *console_in;
+module_param(console_in, charp, 0444);
+static int trace_user;
+module_param(trace_user, int, 0444);
 
 #define XNU_MAX_CPUS LINUX64_MAX_CPUS
 struct xnu_world_x86 xnu_W;
@@ -50,8 +56,13 @@ static struct fki_region pdpage;
 static unsigned long long *window_slot, *window_pdpt;
 static unsigned char window_owned[512];
 static void *blob;
+static void *tc_blob;
+static const void *tc_data;
+static unsigned long tc_size;
 static void *hd_file;
 static fki_u64 hd_size;
+static void *ci_file;
+static fki_u64 ci_off;
 static unsigned long upcall_count;
 static unsigned long kcount;
 static unsigned long idle_count;
@@ -375,10 +386,36 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		q->err_code  = stop.err_code;
 		q->cr2       = stop.cr2;
 		q->result    = err;
+		if (trace_user > 0 && user_run_count >= (unsigned long)trace_user &&
+		    user_run_count < (unsigned long)trace_user + 60) {
+			logkv("xnu: ustop #", user_run_count);
+			logkv("xnu:   kind|vec", ((u64_t)(unsigned int)stop.kind << 32) | (unsigned int)stop.vector);
+			logkv("xnu:   rax", q->rax);
+			logkv("xnu:   rdi", q->rdi);
+			logkv("xnu:   rip", q->rip);
+			if (stop.kind == LINUX64_STOP_PAGEFAULT || stop.kind == LINUX64_STOP_EXCEPTION) {
+				logkv("xnu:   cr2", stop.cr2);
+				logkv("xnu:   err", stop.err_code);
+			}
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_USER_ENTER) {
 		logkv("xnu: first entry into x86_64 Ring 3 user space at rip", a1);
+		return 0;
+	}
+	if (call == LINUX64_CALL_CONSOLE_READ) {
+		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
+		if (!q)
+			return 0;
+		q->result = 0;
+		if (ci_file) {
+			long n = fki_file_rw(ci_file, 0, q->buf, (unsigned long)q->len, ci_off);
+			if (n > 0) {
+				ci_off += (fki_u64)n;
+				q->result = n;
+			}
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_RAMDISK_SIZE) {
@@ -663,7 +700,7 @@ static int run_m2b_window_test(void)
 
 /* ---- M2: Full x86_64 hosted XNU boot (linux64_i386_init -> i386_init -> kernel_bootstrap) ---- */
 
-static int build_x86_adt(void *buf, unsigned long cap, unsigned long *out_len)
+static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned long *out_len)
 {
 	struct adt a;
 	unsigned char seed[64];
@@ -675,16 +712,39 @@ static int build_x86_adt(void *buf, unsigned long cap, unsigned long *out_len)
 	fki_random(seed, sizeof(seed));
 	adt_init(&a, buf, cap);
 
-	/* Root node: 3 props, 2 children (chosen, efi) */
-	adt_node(&a, 3, 2);
+	/* Root node: 3 props, 3 children (chosen, product, efi) */
+	adt_node(&a, 3, 3);
 	adt_prop_str(&a, "name", "device-tree");
 	adt_prop_str(&a, "model", "iMac20,1");
 	adt_prop(&a, "compatible", compat, sizeof(compat));
 
-	/* /chosen: 2 props, 0 children */
-	adt_node(&a, 2, 0);
+	/* /chosen: 2 props, 3 children (memory-map, manifest-properties, asmb) */
+	adt_node(&a, 2, 3);
 	adt_prop_str(&a, "name", "chosen");
 	adt_prop(&a, "random-seed", seed, sizeof(seed));
+
+	/* /chosen/memory-map */
+	adt_node(&a, 1 + (tc_size ? 1 : 0), 0);
+	adt_prop_str(&a, "name", "memory-map");
+	if (tc_size) {
+		u64_t tc[2] = { tc_gpa, (u64_t)tc_size + 8ULL };
+		adt_prop(&a, "TrustCache", tc, sizeof(tc));
+	}
+
+	/* /chosen/manifest-properties */
+	adt_node(&a, 1, 0);
+	adt_prop_str(&a, "name", "manifest-properties");
+
+	/* /chosen/asmb (SIP configuration for csr_bootstrap) */
+	adt_node(&a, 3, 0);
+	adt_prop_str(&a, "name", "asmb");
+	adt_prop_u64(&a, "lp-sip0", 0x2ULL);
+	adt_prop_u32(&a, "lp-sip1", 1U);
+
+	/* /product: 2 props, 0 children */
+	adt_node(&a, 2, 0);
+	adt_prop_str(&a, "name", "product");
+	adt_prop_str(&a, "product-name", "iMac20,1");
 
 	/* /efi: 1 prop, 1 child (platform) */
 	adt_node(&a, 1, 1);
@@ -743,8 +803,11 @@ static int run_m2_boot(void)
 	u64_t mmap_gpa = cursor;
 	cursor += 0x1000ULL;
 	u64_t dt_gpa = cursor;
-	u64_t dt_cap = 0x4000ULL;
+	u64_t dt_cap = 0x20000ULL;
 	cursor += dt_cap;
+	u64_t tc_gpa = cursor;
+	if (tc_size)
+		cursor = (cursor + (u64_t)tc_size + 8ULL + 0xfffULL) & ~0xfffULL;
 	u64_t top_gpa = cursor;
 
 	if (top_gpa + 0x2000000ULL > img.region.size) {
@@ -760,8 +823,15 @@ static int run_m2_boot(void)
 	x_zero(ba, sizeof(*ba));
 	x_zero(mm, 0x1000);
 	x_zero(dt, dt_cap);
+	if (tc_size) {
+		u32_t *tc_hdr = (u32_t *)(XNU_X86_VA_LO + tc_gpa);
+		tc_hdr[0] = 1;
+		tc_hdr[1] = 8;
+		x_memcpy((unsigned char *)tc_hdr + 8, tc_data, tc_size);
+		logkv("xnu: static trustcache placed at GPA", tc_gpa);
+	}
 
-	err = build_x86_adt(dt, dt_cap, &dt_len);
+	err = build_x86_adt(dt, dt_cap, tc_gpa, &dt_len);
 	if (err) {
 		logs("xnu: build_x86_adt failed");
 		return err;
@@ -784,11 +854,15 @@ static int run_m2_boot(void)
 	mm[1].NumberOfPages = (img.region.size - 0x100000ULL) >> 12;
 	mm[1].Attribute = 0xfULL;
 
-	ba->Revision = 0;
+	ba->Revision = (img.filetype == MH_FILESET && img.kc_hdr_va) ? 1 : 0;
 	ba->Version = 2;
 	ba->efiMode = 64;
 	ba->debugMode = 0;
 	ba->flags = 0;
+	if (img.filetype == MH_FILESET && img.kc_hdr_va) {
+		ba->KC_hdrs_vaddr = img.kc_hdr_va - XNU_X86_VA_LO;
+		logkv("xnu: MH_FILESET KC header GPA", ba->KC_hdrs_vaddr);
+	}
 	if (boot_args) {
 		unsigned long bl = x_strlen(boot_args);
 		if (bl >= sizeof(ba->CommandLine))
@@ -858,6 +932,11 @@ static void xnu_cleanup(void)
 		hd_file = 0;
 		hd_size = 0;
 	}
+	if (ci_file) {
+		fki_file_close(ci_file);
+		ci_file = 0;
+		ci_off = 0;
+	}
 	xnu_W.xnu_cr3 = 0;
 	xnu_W.xnu_gsbase = 0;
 	xnu_W.xnu_fsbase = 0;
@@ -892,6 +971,12 @@ static void xnu_cleanup(void)
 		fki_blob_put(blob);
 		blob = 0;
 	}
+	if (tc_blob) {
+		fki_blob_put(tc_blob);
+		tc_blob = 0;
+		tc_data = 0;
+		tc_size = 0;
+	}
 }
 
 static int __init xnu_init(void)
@@ -916,6 +1001,25 @@ static int __init xnu_init(void)
 			goto fail;
 		}
 		logkv("xnu: hostdisk opened, size", hd_size);
+	}
+	if (console_in) {
+		fki_u64 ci_sz = 0;
+		ci_file = fki_file_open(console_in, 0, &ci_sz);
+		ci_off = 0;
+		if (!ci_file) {
+			logs("xnu: cannot open console_in");
+			err = -2;
+			goto fail;
+		}
+		logkv("xnu: console_in opened, size", ci_sz);
+	}
+	if (trustcache) {
+		err = fki_blob_get(trustcache, &tc_data, &tc_size, &tc_blob);
+		if (err) {
+			logkv("xnu: cannot read trustcache, err", (u64_t)err);
+			goto fail;
+		}
+		logkv("xnu: trustcache loaded, size", tc_size);
 	}
 	err = fki_blob_get(image, &data, &size, &blob);
 	if (err) {

@@ -129,9 +129,9 @@ make -C "$KDIR" M="$ROOT/xnu-ko" KBUILD_EXTRA_SYMBOLS="$ROOT/fki-ko/Module.symve
 # 3. Assemble minimal initramfs.
 INITDIR="$WORK/initramfs"
 rm -rf "$INITDIR"
-mkdir -p "$INITDIR"/{bin,sbin,dev,proc,sys,lib/modules,lib/firmware/xnu}
+mkdir -p "$INITDIR"/{bin,sbin,dev,proc,sys,tmp,lib/modules,lib/firmware/xnu}
 cp "$BUSYBOX" "$INITDIR/bin/busybox"
-for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail; do
+for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail printf; do
   ln -sf busybox "$INITDIR/bin/$cmd"
 done
 cp "$ROOT/fki-ko/fki.ko" "$INITDIR/lib/modules/fki.ko"
@@ -141,6 +141,10 @@ cp "$MACHO" "$INITDIR/lib/firmware/xnu/kernel.macho"
 TEST_MODE="${TEST_MODE:-m1}"
 XNU_EXTRA="${XNU_EXTRA:-}"
 HOSTDISK="${HOSTDISK:-}"
+TRUSTCACHE="${TRUSTCACHE:-}"
+SHARE_DIR="${SHARE_DIR:-}"
+M3B_DISK="${M3B_DISK:-x86_64SURamDisk.dmg}"
+M3B_BOOT_ARGS="${M3B_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=1 rd=md0}"
 
 # 2b. For TEST_MODE=m3, build the freestanding static x86_64 Mach-O /sbin/launchd if HOSTDISK not given.
 if [ "$TEST_MODE" = "m3" ] && [ -z "$HOSTDISK" ]; then
@@ -156,6 +160,20 @@ fi
 
 if [ -n "$HOSTDISK" ]; then
   cp "$HOSTDISK" "$INITDIR/lib/firmware/xnu/hostdisk.img"
+fi
+if [ -n "$TRUSTCACHE" ]; then
+  cp "$TRUSTCACHE" "$INITDIR/lib/firmware/xnu/trustcache.tc"
+fi
+if [ "$TEST_MODE" = "m3b" ]; then
+  mkdir -p "$INITDIR/mnt"
+  for ko in \
+    "/lib/modules/$KVER/kernel/fs/netfs/netfs.ko.xz" \
+    "/lib/modules/$KVER/kernel/net/9p/9pnet.ko.xz" \
+    "/lib/modules/$KVER/kernel/net/9p/9pnet_virtio.ko.xz" \
+    "/lib/modules/$KVER/kernel/fs/9p/9p.ko.xz"; do
+    xz -dc "$ko" > "$INITDIR/lib/modules/$(basename "${ko%.xz}")"
+  done
+  SHARE_DIR="${SHARE_DIR:-$ROOT/build/macos26-intel}"
 fi
 
 cat > "$INITDIR/init" <<EOF
@@ -178,7 +196,34 @@ if [ "\$RC" -ne 0 ]; then
   poweroff -f
 fi
 
-if [ "$TEST_MODE" = "m3" ]; then
+if [ "$TEST_MODE" = "m3b" ]; then
+  echo "=== [2] M3b Apple macOS 26 KC + APFS boot test ==="
+  insmod /lib/modules/netfs.ko
+  insmod /lib/modules/9pnet.ko
+  insmod /lib/modules/9pnet_virtio.ko
+  insmod /lib/modules/9p.ko
+  mount -t 9p -o trans=virtio,version=9p2000.L,ro mac26 /mnt
+  ls -lh /mnt
+  TC_ARG=""
+  [ -f /lib/firmware/xnu/trustcache.tc ] && TC_ARG="trustcache=xnu/trustcache.tc"
+  CI_ARG=""
+  if [ -n "${M3B_CONSOLE_CMD:-}" ]; then
+    : > /tmp/xnu_cons_in
+    CI_ARG="console_in=/tmp/xnu_cons_in"
+    (sleep ${M3B_CONSOLE_DELAY:-8}; printf '%b' "${M3B_CONSOLE_CMD:-}" >> /tmp/xnu_cons_in) &
+  fi
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB idle_max=500 \
+    hostdisk=/mnt/$M3B_DISK \$TC_ARG \$CI_ARG \
+    'boot_args="$M3B_BOOT_ARGS"' \
+    $XNU_EXTRA
+  RC4=\$?
+  echo "xnu.ko mode=4 (m3b) rc=\$RC4"
+  rmmod xnu 2>/dev/null || true
+  rmmod fki 2>/dev/null || true
+  echo "=== dmesg (fki / xnu / xnu-cons) ==="
+  dmesg | grep -E "fki:|xnu:|xnu\]|xnu-cons\]|BUG|Oops|RIP:|Call Trace|general protection|page fault" | tail -n 350
+  echo "=== DONE (mode4=\$RC4) ==="
+elif [ "$TEST_MODE" = "m3" ]; then
   echo "=== [2] M3a Ring 3 userspace boot test (mode=4 ram_mb=$CARVE_MB hostdisk=/lib/firmware/xnu/hostdisk.img $XNU_EXTRA) ==="
   insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB idle_max=500 \
     hostdisk=/lib/firmware/xnu/hostdisk.img \
@@ -252,6 +297,7 @@ QEMU_ARGS=(
   -nographic
   -no-reboot
 )
+[ -n "$SHARE_DIR" ] && QEMU_ARGS+=(-virtfs "local,path=$SHARE_DIR,mount_tag=mac26,security_model=none")
 [ "${GDB:-0}" = "1" ] && QEMU_ARGS+=(-s)
 [ "${WAIT_GDB:-0}" = "1" ] && QEMU_ARGS+=(-S)
 

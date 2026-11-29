@@ -44,6 +44,7 @@ struct xnu_image {
 	u32_t cputype;			/* CPU_TYPE_ARM64 or CPU_TYPE_X86_64 */
 	u32_t filetype;			/* MH_EXECUTE kernel or MH_FILESET kernel collection */
 	u64_t kernel_mh;		/* MH_FILESET: the com.apple.kernel entry's header (unslid vmaddr) */
+	u64_t kc_hdr_va;		/* MH_FILESET: the outer fileset header's __TEXT vmaddr (unslid) */
 };
 struct fileset_entry_lc { u32_t cmd, cmdsize; u64_t vmaddr, fileoff; u32_t entry_id, reserved; };
 

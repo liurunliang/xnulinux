@@ -44,16 +44,18 @@ def prepare_tree():
     WORK.mkdir(parents=True, exist_ok=True)
     LOGS.mkdir(parents=True, exist_ok=True)
     src = X12377 / "xnu-m"
-    if not TREE.exists():
+    fresh = not TREE.exists()
+    if fresh:
         run(["git", "-C", src, "worktree", "add", "--detach", TREE, "HEAD"])
     # Apply the 5 generic Linux host-build patches + xnulinux xnu-patches-x86_64/*.patch.
-    for patch_dir in (DVM / "compat/xnu-linux/linux/patches", ROOT / "xnu-patches-x86_64"):
-        if not patch_dir.exists():
-            continue
-        for p in sorted(patch_dir.glob("*.patch")):
-            rev = subprocess.run(["git", "-C", str(TREE), "apply", "--reverse", "--check", str(p)], capture_output=True)
-            if rev.returncode != 0:
-                run(["git", "-C", TREE, "apply", p])
+    if fresh or os.environ.get("XNU_APPLY_PATCHES") == "1":
+        for patch_dir in (DVM / "compat/xnu-linux/linux/patches", ROOT / "xnu-patches-x86_64"):
+            if not patch_dir.exists():
+                continue
+            for p in sorted(patch_dir.glob("*.patch")):
+                rev = subprocess.run(["git", "-C", str(TREE), "apply", "--reverse", "--check", str(p)], capture_output=True)
+                if rev.returncode != 0:
+                    run(["git", "-C", TREE, "apply", p])
     # Copy shared LINUX64 headers into EXTERNAL_HEADERS/linux64 so every XNU component can #include <linux64/linux64.h>.
     l64_dst = TREE / "EXTERNAL_HEADERS/linux64"
     l64_dst.mkdir(parents=True, exist_ok=True)

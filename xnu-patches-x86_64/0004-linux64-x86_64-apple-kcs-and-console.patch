@@ -1,0 +1,711 @@
+// SPDX-License-Identifier: APSL-2.0
+x86_64 LINUX64 Apple KC, platform stand-ins, UMIP sidt emulation, and console input:
+- IOPlatformExpert: AKSKernelServices stand-in, sep-endpoint,scrd, 2s callPlatformFunction timeout,
+  hosted getModelName/getTargetName/getProductName/getMachineName, and x86_64 hw.osenvironment unblock
+- IONVRAMCHRPHandler: null-guard blank NVRAM image
+- osfmk/console/serial_general.c: LINUX64_CALL_CONSOLE_READ console input polling
+- osfmk/i386/trap.c: Ring 3 UMIP sidt/sgdt emulation for _os_cpu_number() (0x1000 + cpu_number)
+- osfmk/i386/pmCPU.c, lapic.h, pal_native.h: avoid hardware int $0xdd software timer interrupt
+- osfmk/i386/pmap_x86_common.c: avoid sleeping PMAP_LOCK when preemption is disabled
+- bsd/kern/kern_csr.c, kern_descrip.c, kern_exec.c, kern_mman.c, kern_exit.c, pthread_workqueue.c,
+  bsd/dev/i386/systemcalls.c: lp-sip0, linux64_amfi_off, 1-CPU workqueue parallelism, nosys/exception logs
+
+diff --git a/bsd/dev/i386/systemcalls.c b/bsd/dev/i386/systemcalls.c
+index a352414..b73481f 100644
+--- a/bsd/dev/i386/systemcalls.c
++++ b/bsd/dev/i386/systemcalls.c
+@@ -57,6 +57,7 @@
+ 
+ #include <machine/pal_routines.h>
+ 
++#include <linux64/linux64.h>
+ #if CONFIG_MACF
+ #include <security/mac_framework.h>
+ #endif
+@@ -383,6 +384,10 @@ unix_syscall64(x86_saved_state_t *state)
+ #endif /* CONFIG_MACF */
+ 
+ 	AUDIT_SYSCALL_ENTER(code, p, uthread);
++	if (__improbable(linux64_hook && callp->sy_call == (sy_call_t *)nosys)) {
++		kprintf("linux64: nosys %d from pid %d %s rip 0x%llx\n", code, pid, p->p_comm,
++		    (unsigned long long)regs->isf.rip);
++	}
+ 	error = (*(callp->sy_call))((void *) p, vt, &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, p, uthread, error);
+ 
+diff --git a/bsd/kern/kern_csr.c b/bsd/kern/kern_csr.c
+index 604f16a..932fec8 100644
+--- a/bsd/kern/kern_csr.c
++++ b/bsd/kern/kern_csr.c
+@@ -281,10 +281,16 @@ static void
+ csr_bootstrap(void)
+ {
+ 	boot_args *args = (boot_args *)PE_state.bootArgs;
++	uint32_t hosted_sip;
+ 	if (args->flags & kBootArgsFlagCSRBoot) {
+ 		/* special booter; allow everything */
+ 		csr_allow_all = 1;
+ 	}
++	/* LINUX64 (xnulinux): allow lp-sip0 boot-arg to configure SIP on hosted x86_64 */
++	if (PE_parse_boot_argn("lp-sip0", &hosted_sip, sizeof(hosted_sip))) {
++		args->flags |= kBootArgsFlagCSRActiveConfig;
++		args->csrActiveConfig |= hosted_sip & ~CSR_ALLOW_APPLE_INTERNAL;
++	}
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_FIRST, csr_bootstrap);
+ 
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+index fac307f..e9e06d8 100644
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -113,11 +113,25 @@
+ #include <kern/waitq.h>
+ #include <kern/ipc_kobject.h>
+ #include <kern/ipc_misc.h>
++#include <linux64/linux64.h>
++#include <pexpert/pexpert.h>
+ #include <kern/ast.h>
+ 
+ #include <vm/vm_protos.h>
+ #include <mach/mach_port.h>
+ 
++/* LINUX64: hosted with amfi_get_out_of_my_way, allow locally built / ad-hoc code */
++int
++linux64_amfi_off(void)
++{
++	static int off = -1;
++	if (off < 0) {
++		int v = 0;
++		off = PE_parse_boot_argn("amfi_get_out_of_my_way", &v, sizeof(v)) && v != 0;
++	}
++	return off;
++}
++
+ #include <security/audit/audit.h>
+ #if CONFIG_MACF
+ #include <security/mac_framework.h>
+@@ -4412,8 +4426,10 @@ dropboth:
+ 		}
+ 
+ #if CONFIG_MACF
+-		error = mac_file_check_library_validation(p, fg, lv.lv_file_start,
+-		    (user_long_t)lv.lv_error_message, lv.lv_error_message_size);
++		if (!linux64_amfi_off()) {
++			error = mac_file_check_library_validation(p, fg, lv.lv_file_start,
++			    (user_long_t)lv.lv_error_message, lv.lv_error_message_size);
++		}
+ #endif
+ 
+ 		break;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 4683604..dac6738 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -82,6 +82,7 @@
+ #include <machine/cpu_capabilities.h>
+ 
+ #include <sys/cdefs.h>
++#include <linux64/linux64.h>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/filedesc.h>
+@@ -8615,12 +8616,23 @@ process_signature(proc_t p, struct image_params *imgp)
+ 	 * which is unexpected but security framework does not
+ 	 * approve of exec, kill and return immediately.
+ 	 */
++	if (imgp->ip_mac_return != 0 && linux64_amfi_off()) {
++		kprintf("linux64: exec \"%s\": MAC policy verdict %d ignored (amfi_get_out_of_my_way)\n",
++		    imgp->ip_vp ? imgp->ip_vp->v_name : "?", imgp->ip_mac_return);
++		imgp->ip_mac_return = 0;
++		if (imgp->ip_cs_error != OS_REASON_NULL) {
++			os_reason_free(imgp->ip_cs_error);
++			imgp->ip_cs_error = OS_REASON_NULL;
++		}
++	}
+ 	if (imgp->ip_mac_return != 0) {
+ 		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
+ 		    proc_getpid(p), OS_REASON_EXEC, EXEC_EXIT_REASON_SECURITY_POLICY, 0, 0);
+ 		signature_failure_reason = os_reason_create(OS_REASON_EXEC, EXEC_EXIT_REASON_SECURITY_POLICY);
+ 		error = imgp->ip_mac_return;
+ 		unexpected_failure = TRUE;
++		kprintf("linux64: exec refused \"%s\": MAC policy (ip_mac_return %d)\n",
++		    imgp->ip_vp ? imgp->ip_vp->v_name : "?", error);
+ 		goto done;
+ 	}
+ 
+@@ -8628,6 +8640,9 @@ process_signature(proc_t p, struct image_params *imgp)
+ 		signature_failure_reason = imgp->ip_cs_error;
+ 		imgp->ip_cs_error = OS_REASON_NULL;
+ 		error = EACCES;
++		kprintf("linux64: exec refused \"%s\": code signature error (ns %u code 0x%llx)\n",
++		    imgp->ip_vp ? imgp->ip_vp->v_name : "?",
++		    signature_failure_reason->osr_namespace, (unsigned long long)signature_failure_reason->osr_code);
+ 		goto done;
+ 	}
+ 
+@@ -8635,6 +8650,8 @@ process_signature(proc_t p, struct image_params *imgp)
+ 	os_reason_t launch_constraint_reason;
+ 	if ((error = mac_proc_check_launch_constraints(p, imgp, &launch_constraint_reason)) != 0) {
+ 		signature_failure_reason = launch_constraint_reason;
++		kprintf("linux64: exec refused \"%s\": launch constraints (error %d)\n",
++		    imgp->ip_vp ? imgp->ip_vp->v_name : "?", error);
+ 		goto done;
+ 	}
+ 
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b5633e4..0d8b898 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -3768,6 +3768,9 @@ exit_with_mach_exception(
+ 
+ 	printf("[%s: killed] exiting with signal %d, force exiting the process\n",
+ 	    proc_best_name(p), SIGKILL);
++	kprintf("linux64: [%s] fatal mach exception type %d code 0x%llx subcode 0x%llx reason ns %u code 0x%llx\n",
++	    proc_best_name(p), (int)exception.exception_type, (unsigned long long)exception.mx_code,
++	    (unsigned long long)exception.mx_subcode, reason->osr_namespace, (unsigned long long)reason->osr_code);
+ 
+ 	/* consumes reason */
+ 	return exit_with_reason(p, W_EXITCODE(0, SIGKILL), NULL,
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index d3d9993..b20f594 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -78,6 +78,7 @@
+  */
+ 
+ #include <sys/param.h>
++#include <linux64/linux64.h>
+ #include <sys/systm.h>
+ #include <sys/filedesc.h>
+ #include <sys/proc_internal.h>
+@@ -487,7 +488,7 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 		/*
+ 		 * Entitlement check.
+ 		 */
+-		error = mac_proc_check_map_anon(p, current_cached_proc_cred(p),
++		error = ((flags & MAP_JIT) && linux64_amfi_off()) ? 0 : mac_proc_check_map_anon(p, current_cached_proc_cred(p),
+ 		    user_addr, user_size, prot, flags, &maxprot);
+ 		if (error) {
+ 			return EINVAL;
+@@ -669,7 +670,7 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 
+ 			handle = (void *)vp;
+ #if CONFIG_MACF
+-			error = mac_file_check_mmap(vfs_context_ucred(ctx),
++			error = linux64_amfi_off() ? 0 : mac_file_check_mmap(vfs_context_ucred(ctx),
+ 			    fp->fp_glob, prot, flags, file_pos, &maxprot);
+ 			if (error) {
+ 				(void)vnode_put(vp);
+diff --git a/bsd/pthread/pthread_workqueue.c b/bsd/pthread/pthread_workqueue.c
+index cb27db6..594528d 100644
+--- a/bsd/pthread/pthread_workqueue.c
++++ b/bsd/pthread/pthread_workqueue.c
+@@ -28,6 +28,7 @@
+ /* Copyright (c) 1995-2018 Apple, Inc. All Rights Reserved */
+ 
+ #include <sys/cdefs.h>
++#include <linux64/linux64.h>
+ 
+ #include <kern/assert.h>
+ #include <kern/ast.h>
+@@ -2117,6 +2118,17 @@ workq_open(struct proc *p, __unused struct workq_open_args *uap,
+ 		}
+ 
+ 		wq_max_cooperative_threads = num_cpus;
++		if (linux64_hook) {
++			/*
++			 * LINUX64 (xnulinux): hosted 1-CPU XNU still needs constrained
++			 * workqueue workers admitted when a main thread waits on work it queued.
++			 */
++			for (int b = 0; b < WORKQ_NUM_QOS_BUCKETS; b++) {
++				if (wq_max_parallelism[b] < 4) {
++					wq_max_parallelism[b] = 4;
++				}
++			}
++		}
+ 
+ 		wq_init_constrained_limit = 0;
+ 	}
+diff --git a/iokit/Kernel/IONVRAMCHRPHandler.cpp b/iokit/Kernel/IONVRAMCHRPHandler.cpp
+index 0cc7f6e..8df4a1b 100644
+--- a/iokit/Kernel/IONVRAMCHRPHandler.cpp
++++ b/iokit/Kernel/IONVRAMCHRPHandler.cpp
+@@ -511,6 +511,10 @@ IONVRAMCHRPHandler::unserializeVariables(void)
+ 		if (currentRegion->size == 0) {
+ 			continue;
+ 		}
++		/* LINUX64 (xnulinux): no NVRAM image from a bootloader (blank store) */
++		if (_nvramImage == nullptr || currentRegion->offset == 0xFFFFFFFF) {
++			continue;
++		}
+ 
+ 		DEBUG_INFO("region = %d\n", currentRegion->type);
+ 		cnt = 0;
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 09509d2..bf5235c 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -180,6 +180,18 @@ IOPlatformExpert::start( IOService * provider )
+ 
+ #if !defined(__x86_64__)
+ 	publishPlatformUUIDAndSerial();
++#else /* defined(__x86_64__) */
++	if (linux64_hook) {
++		/*
++		 * LINUX64 (xnulinux): hosted without an EFI NVRAM controller,
++		 * registerNVRAMController() is never called; unblock
++		 * hw.osenvironment and publish platform UUID/serial here.
++		 */
++#if (DEVELOPMENT || DEBUG)
++		sysctl_unblock_osenvironment();
++#endif
++		publishPlatformUUIDAndSerial();
++	}
+ #endif /* !defined(__x86_64__) */
+ 
+ #if defined (__x86_64__)
+@@ -298,26 +310,52 @@ IOPlatformExpert::setMachineType(long peMachineType)
+ }
+ 
+ bool
+-IOPlatformExpert::getMachineName( char * /*name*/, int /*maxLength*/)
++IOPlatformExpert::getMachineName( char * name, int maxLength)
+ {
++	if (linux64_hook && getProvider() && maxLength > 1) {
++		OSData *prop = OSDynamicCast(OSData, getProvider()->getProperty(gIODTModelKey));
++		if (prop) {
++			strlcpy(name, (const char *)prop->getBytesNoCopy(), maxLength - 1);
++			return true;
++		}
++	}
+ 	return false;
+ }
+ 
+ bool
+-IOPlatformExpert::getModelName( char * /*name*/, int /*maxLength*/)
++IOPlatformExpert::getModelName( char * name, int maxLength)
+ {
++	if (linux64_hook && getProvider() && maxLength > 1) {
++		OSData *prop = OSDynamicCast(OSData, getProvider()->getProperty(gIODTModelKey));
++		if (prop) {
++			strlcpy(name, (const char *)prop->getBytesNoCopy(), maxLength - 1);
++			return true;
++		}
++	}
+ 	return false;
+ }
+ 
+ bool
+-IOPlatformExpert::getTargetName( char * /*name*/, int /*maxLength*/)
++IOPlatformExpert::getTargetName( char * name, int maxLength)
+ {
++	if (linux64_hook && getProvider() && maxLength > 1) {
++		OSData *prop = OSDynamicCast(OSData, getProvider()->getProperty(gIODTBridgeModelKey));
++		if (prop) {
++			strlcpy(name, (const char *)prop->getBytesNoCopy(), maxLength - 1);
++		} else {
++			strlcpy(name, "", maxLength - 1);
++		}
++		return true;
++	}
+ 	return false;
+ }
+ 
+ bool
+-IOPlatformExpert::getProductName( char * /*name*/, int /*maxLength*/)
++IOPlatformExpert::getProductName( char * name, int maxLength)
+ {
++	if (linux64_hook) {
++		return getModelName(name, maxLength);
++	}
+ 	return false;
+ }
+ 
+@@ -1548,6 +1586,53 @@ IOPlatformExpert::registerNVRAMController(IONVRAMController * caller)
+ 	publishResource("IONVRAM");
+ }
+ 
++/*
++ * LINUX64 (xnulinux): stand-in for AppleKeyStore's "AKSKernelServices" table
++ * required by AMFI (AKS_services() has no path without it). AMFI calls 0x120
++ * (register state notification), 0x128 (read state), 0x130 (unregister).
++ */
++static int
++linux64_aks_unsupported(void)
++{
++	return kIOReturnUnsupported;
++}
++
++static int
++linux64_aks_ok(void)
++{
++	return 0;
++}
++
++static uintptr_t linux64_aks_table[0x40];
++
++static void *
++linux64_aks_services(void)
++{
++	if (!linux64_aks_table[0]) {
++		for (unsigned i = 1; i < 0x40; i++) {
++			linux64_aks_table[i] = (uintptr_t)&linux64_aks_unsupported;
++		}
++		linux64_aks_table[0x130 / sizeof(uintptr_t)] = (uintptr_t)&linux64_aks_ok;
++		linux64_aks_table[0] = (uintptr_t)&linux64_aks_unsupported;
++	}
++	return linux64_aks_table;
++}
++
++static void
++linux64_register_stand_in(IOService *parent, IOService *s, const char *name)
++{
++	if (s && s->init()) {
++		s->setName(name);
++		if (s->attach(parent)) {
++			s->registerService();
++			IOLog("LINUX64: stand-in %s registered\n", name);
++		}
++	}
++	if (s) {
++		s->release();
++	}
++}
++
+ IOReturn
+ IOPlatformExpert::callPlatformFunction(const OSSymbol *functionName,
+     bool waitForFunction,
+@@ -1572,7 +1657,36 @@ IOPlatformExpert::callPlatformFunction(const OSSymbol *functionName,
+ 	}
+ 
+ 	if (waitForFunction) {
+-		_resources = waitForService(resourceMatching(functionName));
++		if (linux64_hook && functionName->isEqualTo("AKSKernelServices")) {
++			static bool scrd_done;
++			if (param1) {
++				*(void **)param1 = linux64_aks_services();
++			}
++			if (!scrd_done) {
++				/*
++				 * No SEP: AMFI's device-state thread waits forever for the SEP's "scrd"
++				 * endpoint by name, blocking launchd's first AMFI sysctl.
++				 */
++				scrd_done = true;
++				linux64_register_stand_in(this, OSTypeAlloc(IOService), "sep-endpoint,scrd");
++			}
++			IOLog("LINUX64: AKSKernelServices from the hosted stand-in\n");
++			return kIOReturnSuccess;
++		}
++		if (linux64_hook) {
++			/*
++			 * LINUX64 (xnulinux): hosted XNU has no providers for some platform
++			 * functions; wait briefly then report unsupported instead of hanging forever.
++			 */
++			mach_timespec_t t = { 2, 0 };
++			_resources = waitForService(resourceMatching(functionName), &t);
++			if (_resources == NULL) {
++				IOLog("LINUX64: platform function %s has no provider; unsupported\n",
++				    functionName->getCStringNoCopy());
++			}
++		} else {
++			_resources = waitForService(resourceMatching(functionName));
++		}
+ 	} else {
+ 		_resources = getResourceService();
+ 	}
+diff --git a/osfmk/console/serial_general.c b/osfmk/console/serial_general.c
+index b1ca47a..e5691cc 100644
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -33,6 +33,7 @@
+  */
+ 
+ #include <kern/spl.h>
++#include <linux64/linux64.h>
+ #include <mach/std_types.h>
+ #include <types.h>
+ #include <kern/thread.h>
+@@ -43,6 +44,26 @@ extern void cons_cinput(char ch);               /* The BSD routine that gets cha
+ 
+ SECURITY_READ_ONLY_LATE(unsigned int) serialmode;                               /* Serial mode keyboard and console control */
+ 
++/*
++ * LINUX64 (xnulinux): a hosted XNU's console input comes from the host
++ * (LINUX64_CALL_CONSOLE_READ), polled by the serial keyboard thread like a UART.
++ */
++static int
++linux64_cons_getc(void)
++{
++	static char buf[64];
++	static int n, i;
++
++	if (i < n) {
++		return (unsigned char)buf[i++];
++	}
++	struct linux64_buf_req q = { .buf = buf, .len = sizeof(buf), .result = 0 };
++	linux64_call(LINUX64_CALL_CONSOLE_READ, &q);
++	n = q.result > 0 ? (int)q.result : 0;
++	i = 0;
++	return n ? (unsigned char)buf[i++] : -1;
++}
++
+ /*
+  *  This routine will start a thread that polls the serial port, listening for
+  *  characters that have been typed.
+@@ -54,7 +75,7 @@ serial_keyboard_init(void)
+ 	kern_return_t   result;
+ 	thread_t                thread;
+ 
+-	if (!(serialmode & SERIALMODE_INPUT)) { /* Leave if we do not want a serial console */
++	if (!(serialmode & SERIALMODE_INPUT) && !linux64_hook) { /* Leave if we do not want a serial console */
+ 		return;
+ 	}
+ 
+@@ -82,7 +103,7 @@ serial_keyboard_poll(void)
+ 	uint64_t next;
+ 
+ 	while (1) {
+-		chr = _serial_getc(false); /* Get a character if there is one */
++		chr = linux64_hook ? linux64_cons_getc() : _serial_getc(false); /* Get a character if there is one */
+ 		if (chr < 0) { /* The serial buffer is empty */
+ 			break;
+ 		}
+diff --git a/osfmk/i386/lapic.h b/osfmk/i386/lapic.h
+index 1c5f037..ddd81fa 100644
+--- a/osfmk/i386/lapic.h
++++ b/osfmk/i386/lapic.h
+@@ -313,6 +313,15 @@ lapic_set_timer_func(i386_intr_func_t func)
+ static inline void
+ lapic_timer_swi(void)
+ {
++	extern unsigned long linux64_hook;
++	if (linux64_hook) {
++		extern boolean_t ml_set_interrupts_enabled(boolean_t);
++		extern void timer_intr(boolean_t inuser, uint64_t iaddr);
++		boolean_t prev = ml_set_interrupts_enabled(FALSE);
++		timer_intr(FALSE, 0);
++		ml_set_interrupts_enabled(prev);
++		return;
++	}
+ 	__asm__ __volatile__ ("int %0" :: "i"(LAPIC_DEFAULT_INTERRUPT_BASE + LAPIC_TIMER_INTERRUPT):"memory");
+ }
+ 
+diff --git a/osfmk/i386/pal_native.h b/osfmk/i386/pal_native.h
+index 2a273d4..97ec40f 100644
+--- a/osfmk/i386/pal_native.h
++++ b/osfmk/i386/pal_native.h
+@@ -66,7 +66,7 @@ pal_stop_cpu(boolean_t cli)
+ 
+ #define PAL_AICPM_PROPERTY_VALUE 0
+ 
+-#define pal_pmc_swi() __asm__ __volatile__("int %0"::"i"(LAPIC_PMC_SWI_VECTOR):"memory")
++#define pal_pmc_swi() do { if (!linux64_hook) { __asm__ __volatile__("int %0"::"i"(LAPIC_PMC_SWI_VECTOR):"memory"); } } while (0)
+ 
+ /* Macro used by non-native xnus for access to low globals when it may
+  * have moved.
+diff --git a/osfmk/i386/pmCPU.c b/osfmk/i386/pmCPU.c
+index 3ff7365..72621c2 100644
+--- a/osfmk/i386/pmCPU.c
++++ b/osfmk/i386/pmCPU.c
+@@ -120,6 +120,13 @@ machine_idle(void)
+ 	    ((ehdeadline - ctime) < idle_entry_timer_processing_hdeadline_threshold)) {
+ 		idle_pending_timers_processed++;
+ 		do_process_pending_timers = TRUE;
++		if (linux64_hook) {
++			extern void timer_intr(boolean_t inuser, uint64_t iaddr);
++			linux64_count(LINUX64_CTR_RTCLOCK);
++			timer_intr(FALSE, 0);
++			ml_set_interrupts_enabled(TRUE);
++			return;
++		}
+ 		goto machine_idle_exit;
+ 	} else {
+ 		TCOAL_DEBUG(0xCCCC0000, ctime, my_cpu->rtclock_timer.queue.earliest_soft_deadline, my_cpu->rtclock_timer.deadline, idle_pending_timers_processed, 0);
+diff --git a/osfmk/i386/pmap_x86_common.c b/osfmk/i386/pmap_x86_common.c
+index eca9080..4a22ea4 100644
+--- a/osfmk/i386/pmap_x86_common.c
++++ b/osfmk/i386/pmap_x86_common.c
+@@ -360,7 +360,8 @@ pmap_find_pa(pmap_t pmap, addr64_t va)
+ 
+ 	is_ept = is_ept_pmap(pmap);
+ 
+-	if ((pmap != kernel_pmap) && not_in_kdp) {
++	if ((pmap != kernel_pmap) && not_in_kdp &&
++	    get_preemption_level() == 0 && ml_get_interrupts_enabled()) {
+ 		PMAP_LOCK_EXCLUSIVE(pmap);
+ 		locked = TRUE;
+ 	} else {
+@@ -442,7 +443,8 @@ pmap_get_prot(pmap_t pmap, addr64_t va, vm_prot_t *protp)
+ 
+ 	is_ept = is_ept_pmap(pmap);
+ 
+-	if ((pmap != kernel_pmap) && not_in_kdp) {
++	if ((pmap != kernel_pmap) && not_in_kdp &&
++	    get_preemption_level() == 0 && ml_get_interrupts_enabled()) {
+ 		PMAP_LOCK_EXCLUSIVE(pmap);
+ 		locked = TRUE;
+ 	} else {
+@@ -509,7 +511,8 @@ pmap_find_pa_prot(pmap_t pmap, addr64_t va, vm_prot_t *protp)
+ 
+ 	is_ept = is_ept_pmap(pmap);
+ 
+-	if ((pmap != kernel_pmap) && not_in_kdp) {
++	if ((pmap != kernel_pmap) && not_in_kdp &&
++	    get_preemption_level() == 0 && ml_get_interrupts_enabled()) {
+ 		PMAP_LOCK_EXCLUSIVE(pmap);
+ 		locked = TRUE;
+ 	} else {
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+index 0b0f49a..e739df8 100644
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -1279,6 +1279,130 @@ user_trap(
+ 		break;
+ 
+ 	case T_GENERAL_PROTECTION:
++		/*
++		 * LINUX64 (xnulinux): Linux enables CR4.UMIP on modern Intel CPUs,
++		 * trapping Ring 3 sidt/sgdt with #GP(0). macOS userland (libsystem_platform
++		 * _os_cpu_number) executes sidt to read cpu_number from IDTR.limit & 0xfff
++		 * (mp_desc.c encodes 0x1000 + cpu_number). Emulate sidt/sgdt cleanly here.
++		 */
++		if (linux64_hook && err == 0 && is_saved_state64(saved_state)) {
++			x86_saved_state64_t *r64 = saved_state64(saved_state);
++			uint8_t b[15];
++			int pos = 0;
++			uint8_t rex = 0;
++
++			if (copyin(r64->isf.rip, b, sizeof(b)) == 0) {
++				while (pos < 4 && (b[pos] == 0x66 || (b[pos] >= 0x40 && b[pos] <= 0x4f))) {
++					if (b[pos] >= 0x40 && b[pos] <= 0x4f) {
++						rex = b[pos];
++					}
++					pos++;
++				}
++				if (pos + 3 <= (int)sizeof(b) && b[pos] == 0x0f && b[pos + 1] == 0x01) {
++					uint8_t modrm = b[pos + 2];
++					uint8_t mod = (modrm >> 6) & 3;
++					uint8_t reg = (modrm >> 3) & 7;
++					uint8_t rm  = modrm & 7;
++					uint8_t rex_b = rex & 1;
++					uint8_t rex_x = (rex >> 1) & 1;
++
++					if (mod != 3 && (reg == 0 || reg == 1)) {
++						uint64_t gpr[16] = {
++							r64->rax, r64->rcx, r64->rdx, r64->rbx,
++							r64->isf.rsp, r64->rbp, r64->rsi, r64->rdi,
++							r64->r8, r64->r9, r64->r10, r64->r11,
++							r64->r12, r64->r13, r64->r14, r64->r15
++						};
++						uint64_t ea = 0;
++						boolean_t ok = TRUE;
++
++						pos += 3;
++						if (rm == 4) {
++							if (pos >= (int)sizeof(b)) {
++								ok = FALSE;
++							} else {
++								uint8_t sib = b[pos++];
++								uint8_t scale = (sib >> 6) & 3;
++								uint8_t idx = ((sib >> 3) & 7) | (rex_x ? 8 : 0);
++								uint8_t base = (sib & 7) | (rex_b ? 8 : 0);
++
++								if (mod == 0 && (base & 7) == 5) {
++									if (pos + 4 <= (int)sizeof(b)) {
++										int32_t d32;
++										bcopy(&b[pos], &d32, 4);
++										ea += (uint64_t)(int64_t)d32;
++										pos += 4;
++									} else {
++										ok = FALSE;
++									}
++								} else {
++									ea += gpr[base];
++								}
++								if (idx != 4) {
++									ea += gpr[idx] << scale;
++								}
++								if (ok && mod == 1) {
++									if (pos < (int)sizeof(b)) {
++										ea += (uint64_t)(int64_t)(int8_t)b[pos++];
++									} else {
++										ok = FALSE;
++									}
++								} else if (ok && mod == 2) {
++									if (pos + 4 <= (int)sizeof(b)) {
++										int32_t d32;
++										bcopy(&b[pos], &d32, 4);
++										ea += (uint64_t)(int64_t)d32;
++										pos += 4;
++									} else {
++										ok = FALSE;
++									}
++								}
++							}
++						} else if (mod == 0 && rm == 5) {
++							if (pos + 4 <= (int)sizeof(b)) {
++								int32_t d32;
++								bcopy(&b[pos], &d32, 4);
++								pos += 4;
++								ea = r64->isf.rip + (uint64_t)pos + (uint64_t)(int64_t)d32;
++							} else {
++								ok = FALSE;
++							}
++						} else {
++							ea = gpr[rm | (rex_b ? 8 : 0)];
++							if (mod == 1) {
++								if (pos < (int)sizeof(b)) {
++									ea += (uint64_t)(int64_t)(int8_t)b[pos++];
++								} else {
++									ok = FALSE;
++								}
++							} else if (mod == 2) {
++								if (pos + 4 <= (int)sizeof(b)) {
++									int32_t d32;
++									bcopy(&b[pos], &d32, 4);
++									ea += (uint64_t)(int64_t)d32;
++									pos += 4;
++								} else {
++									ok = FALSE;
++								}
++							}
++						}
++
++						if (ok) {
++							struct __attribute__((packed)) {
++								uint16_t limit;
++								uint64_t base;
++							} desc;
++							desc.limit = (reg == 1) ? (uint16_t)(0x1000 + cpu_number()) : (uint16_t)0x7f;
++							desc.base  = 0xffffff8000000000ULL;
++							if (copyout(&desc, (user_addr_t)ea, sizeof(desc)) == 0) {
++								r64->isf.rip += (uint64_t)pos;
++								break;
++							}
++						}
++					}
++				}
++			}
++		}
+ 		/*
+ 		 * There's a wide range of circumstances which generate this
+ 		 * class of exception. From user-space, many involve bad
+@@ -1439,6 +1563,18 @@ user_trap(
+ 		 * Note: Codepaths that directly return from user_trap() have pending
+ 		 * ASTs processed in locore
+ 		 */
++		if (linux64_hook) {
++			kprintf("linux64: user_trap exc=%d type=0x%x err=0x%x cr2=0x%llx rip=0x%llx\n",
++			    exc, type, err, (unsigned long long)vaddr, (unsigned long long)rip);
++#if LINUX64_DEBUG
++			uint8_t insn[16];
++			bzero(insn, sizeof(insn));
++			(void)copyin(rip, insn, sizeof(insn));
++			kprintf("linux64:   insn: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    insn[0], insn[1], insn[2], insn[3], insn[4], insn[5], insn[6], insn[7],
++			    insn[8], insn[9], insn[10], insn[11], insn[12], insn[13], insn[14], insn[15]);
++#endif
++		}
+ 		i386_exception(exc, code, subcode);
+ 		/* NOTREACHED */
+ 	} else {

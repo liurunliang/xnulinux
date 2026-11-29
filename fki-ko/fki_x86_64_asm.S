@@ -516,3 +516,69 @@ SYM_CODE_START(fki_x86_kern_gp_entry)
 	addq	$8, %rsp			/* drop hardware error code */
 	iretq
 SYM_CODE_END(fki_x86_kern_gp_entry)
+
+/*
+ * Catch-all XNU Ring 0 trap handler for all vectors other than 13 (#GP) and 14 (#PF).
+ * Prevents any unexpected Ring 0 exception/IRQ from falling into Linux's IDT while
+ * XNU's GSBASE/CR3 are live; packs (vector << 32) | err_code into arg0 of kern_gp_cb.
+ */
+SYM_CODE_START_LOCAL(fki_x86_kern_other_common)
+	UNWIND_HINT_ENTRY
+	ANNOTATE_NOENDBR
+	cld
+	pushq	%rax
+	pushq	%rcx
+	pushq	%rdx
+	pushq	%rsi
+	pushq	%rdi
+	pushq	%r8
+	pushq	%r9
+	pushq	%r10
+	pushq	%r11
+	pushq	%rbp
+	movq	%rsp, %rbp
+	andq	$-16, %rsp
+
+	/* Stack at %rbp: 0=%rbp, 8..72=regs, 80=vec, 88=err_code, 96=rip */
+	movq	80(%rbp), %rdi
+	shlq	$32, %rdi
+	movl	88(%rbp), %eax
+	orq	%rax, %rdi			/* (vec << 32) | err_code */
+	leaq	96(%rbp), %rsi			/* &rip */
+	movq	fki_x86_kern_gp_cb(%rip), %rax
+	ANNOTATE_RETPOLINE_SAFE
+	call	*%rax
+
+	movq	%rbp, %rsp
+	popq	%rbp
+	popq	%r11
+	popq	%r10
+	popq	%r9
+	popq	%r8
+	popq	%rdi
+	popq	%rsi
+	popq	%rdx
+	popq	%rcx
+	popq	%rax
+	addq	$16, %rsp			/* drop vec + err_code */
+	iretq
+SYM_CODE_END(fki_x86_kern_other_common)
+
+	.balign 16
+SYM_CODE_START(fki_x86_kern_other_stubs)
+	ANNOTATE_NOENDBR
+	.set kvec, 0
+	.rept 256
+	.balign 16
+	UNWIND_HINT_ENTRY
+	.if kvec == 8 || kvec == 10 || kvec == 11 || kvec == 12 || kvec == 13 || kvec == 14 || kvec == 17 || kvec == 21 || kvec == 29 || kvec == 30
+		pushq	$kvec
+		jmp	fki_x86_kern_other_common
+	.else
+		pushq	$0
+		pushq	$kvec
+		jmp	fki_x86_kern_other_common
+	.endif
+	.set kvec, kvec + 1
+	.endr
+SYM_CODE_END(fki_x86_kern_other_stubs)

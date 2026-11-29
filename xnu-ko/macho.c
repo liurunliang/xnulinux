@@ -57,7 +57,7 @@ int macho_load(struct xnu_image *img, const void *file, unsigned long size, unsi
 	img->file = file; img->file_size = size;
 	img->symtab = 0; img->dysymtab = 0; img->chained_fixups = 0;
 	img->thread_starts = 0; img->thread_starts_size = 0;
-	img->entry = 0; img->kernel_mh = 0;
+	img->entry = 0; img->kernel_mh = 0; img->kc_hdr_va = 0;
 	if (!file || size < sizeof(*mh) || mh->magic != MH_MAGIC_64)
 		return -ENOEXEC;
 	if (!lc_bounds_ok(img->file, size, mh->ncmds, mh->sizeofcmds))
@@ -79,6 +79,8 @@ int macho_load(struct xnu_image *img, const void *file, unsigned long size, unsi
 				return -ENOEXEC;
 			if (s->vmaddr < img->vmlow) img->vmlow = s->vmaddr;
 			if (s->vmaddr + s->vmsize > img->vmhigh) img->vmhigh = s->vmaddr + s->vmsize;
+			if (mh->filetype == MH_FILESET && !x_strncmp(s->segname, "__TEXT", 16) && s->fileoff == 0)
+				img->kc_hdr_va = s->vmaddr;
 			const struct sect64 *sc = (const void *)(s + 1);
 			for (u32_t i = 0; i < s->nsects; i++)
 				if (!x_strncmp(sc[i].sectname, "__thread_starts", 16)) {

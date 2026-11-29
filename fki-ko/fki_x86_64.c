@@ -651,7 +651,7 @@ struct fki_x86_user_ctx {
 extern int fki_x86_user_enter(struct fki_x86_user_ctx *ctx);
 extern u8 fki_x86_idt_stubs[];
 
-static gate_desc fki_x86_user_idt[256] __page_aligned_bss;
+static gate_desc fki_x86_user_idt[257] __page_aligned_bss;
 static struct desc_ptr fki_x86_user_idtr;
 static struct fki_x86_user_ctx *fki_user_ctx[NR_CPUS];
 
@@ -677,7 +677,11 @@ static void fki_x86_init_user_idt(void)
 		};
 		fki_x86_user_idt[vec] = g;
 	}
-	fki_x86_user_idtr.size = sizeof(fki_x86_user_idt) - 1;
+	/*
+	 * Encode XNU CPU 0 in IDTR.limit & 0xfff (= 0x1000 + cpu_number) so
+	 * macOS userland _os_cpu_number() (sidt) reads CPU 0 on non-UMIP CPUs too.
+	 */
+	fki_x86_user_idtr.size = 0x1000;
 	fki_x86_user_idtr.address = (unsigned long)fki_x86_user_idt;
 }
 
@@ -773,6 +777,7 @@ EXPORT_SYMBOL(fki_x86_run_user);
 
 extern void fki_x86_kern_pf_entry(void);
 extern void fki_x86_kern_gp_entry(void);
+extern char fki_x86_kern_other_stubs[];
 
 static gate_desc fki_x86_kern_idt[256] __page_aligned_bss;
 struct desc_ptr fki_x86_kern_idtr;
@@ -814,10 +819,18 @@ void fki_x86_kern_trap_set(unsigned long pf_fn, unsigned long gp_fn)
 	store_idt(&fki_x86_linux_idtr);
 	memcpy(fki_x86_kern_idt, (const void *)fki_x86_linux_idtr.address,
 	       min_t(size_t, sizeof(fki_x86_kern_idt), fki_x86_linux_idtr.size + 1));
+	if (gp_fn) {
+		int vec;
+
+		for (vec = 0; vec < 256; vec++) {
+			unsigned long stub = (unsigned long)fki_x86_kern_other_stubs + (unsigned long)vec * 16UL;
+
+			fki_x86_set_gate(fki_x86_kern_idt, vec, stub);
+		}
+		fki_x86_set_gate(fki_x86_kern_idt, 13, (unsigned long)fki_x86_kern_gp_entry);
+	}
 	if (pf_fn)
 		fki_x86_set_gate(fki_x86_kern_idt, 14, (unsigned long)fki_x86_kern_pf_entry);
-	if (gp_fn)
-		fki_x86_set_gate(fki_x86_kern_idt, 13, (unsigned long)fki_x86_kern_gp_entry);
 	fki_x86_kern_idtr.size = sizeof(fki_x86_kern_idt) - 1;
 	fki_x86_kern_idtr.address = (unsigned long)fki_x86_kern_idt;
 	WRITE_ONCE(fki_x86_kern_pf_cb, pf_fn);
