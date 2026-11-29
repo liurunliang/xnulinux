@@ -38,10 +38,22 @@ extern unsigned long linux64_hook;
 extern unsigned long linux64_slide;
 extern unsigned int linux64_el0;
 extern unsigned int linux64_el0_caps;
+#if defined(__x86_64__)
+extern unsigned long linux64_phys_base;
+extern unsigned long linux64_mem_size;
+extern unsigned long linux64_tsc_hz;
+extern unsigned int linux64_ncpus;
+#endif
 /* This CPU's slot in the per-CPU arrays: valid before XNU knows its cpu number */
 static inline unsigned
 linux64_cpu_slot(void)
 {
+#if defined(__x86_64__)
+	unsigned int aux;
+
+	__asm__ volatile ("rdtscp" : "=c"(aux) :: "rax", "rdx");
+	return aux & (LINUX64_CPU_SLOTS - 1);
+#else
 	if (linux64_el0) {
 		unsigned long id;
 
@@ -52,6 +64,7 @@ linux64_cpu_slot(void)
 
 	__asm__ volatile ("mrs %0, MPIDR_EL1" : "=r"(mpidr));
 	return LINUX64_CPU_SLOT(mpidr);
+#endif
 }
 
 /* Each CPU's interrupt-enable state: hardware interrupts stay masked while XNU runs; this flag is the virtual one */
@@ -74,6 +87,17 @@ extern unsigned long linux64_dbg[LINUX64_NCOUNTERS];
 __attribute__((noinline, unused)) static unsigned long
 linux64_call2(enum linux64_call call, unsigned long a1, unsigned long a2)
 {
+#if defined(__x86_64__)
+	unsigned long ret = 0;
+
+	linux64_dbg[LINUX64_CTR_LAST_CALL] = (unsigned long)call;
+	if (linux64_hook) {
+		unsigned long (*fn)(unsigned long, unsigned long, unsigned long) =
+		    (unsigned long (*)(unsigned long, unsigned long, unsigned long))linux64_hook;
+		ret = fn((unsigned long)call, a1, a2);
+	}
+	return ret;
+#else
 	register unsigned long x0 __asm__("x0") = (unsigned long)call;
 	register unsigned long x1 __asm__("x1") = a1;
 	register unsigned long x2 __asm__("x2") = a2;
@@ -90,6 +114,7 @@ linux64_call2(enum linux64_call call, unsigned long a1, unsigned long a2)
 		    "v31");
 	}
 	return x0;
+#endif
 }
 
 static inline unsigned long

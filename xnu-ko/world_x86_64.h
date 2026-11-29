@@ -7,13 +7,14 @@ struct xnu_world_x86 {
 	unsigned long long linux_regs[8];	/*   0: rbx, rbp, r12, r13, r14, r15, rsp, irq_cookie */
 	unsigned long long xnu_regs[7];		/*  64: rbx, rbp, r12, r13, r14, r15, rsp */
 	unsigned long long linux_cr3;		/* 120 */
-	unsigned long long xnu_cr3;		/* 128: nonzero -> switch CR3 on world entry */
+	unsigned long long xnu_cr3;		/* 128: active XNU CR3 (0 = share Linux CR3 initially) */
 	unsigned long long linux_gsbase;	/* 136 */
-	unsigned long long xnu_gsbase;		/* 144: nonzero -> switch GSBASE on world entry */
+	unsigned long long xnu_gsbase;		/* 144: active XNU GSBASE (0 = none yet) */
 	unsigned long long linux_fsbase;	/* 152 */
 	unsigned long long xnu_fsbase;		/* 160 */
 	unsigned long long xnu_stack_top;	/* 168 */
 	unsigned long long call_ret;		/* 176: raw %rax returned by fn(arg) */
+	unsigned long long xnu_rflags;		/* 184: saved XNU RFLAGS across upcall */
 };
 
 _Static_assert(__builtin_offsetof(struct xnu_world_x86, xnu_regs) == 64, "xnu_world_x86 layout");
@@ -24,6 +25,7 @@ _Static_assert(__builtin_offsetof(struct xnu_world_x86, xnu_gsbase) == 144, "xnu
 _Static_assert(__builtin_offsetof(struct xnu_world_x86, linux_fsbase) == 152, "xnu_world_x86 layout");
 _Static_assert(__builtin_offsetof(struct xnu_world_x86, xnu_fsbase) == 160, "xnu_world_x86 layout");
 _Static_assert(__builtin_offsetof(struct xnu_world_x86, call_ret) == 176, "xnu_world_x86 layout");
+_Static_assert(__builtin_offsetof(struct xnu_world_x86, xnu_rflags) == 184, "xnu_world_x86 layout");
 
 extern struct xnu_world_x86 xnu_W;
 extern struct xnu_world_x86 *xnu_worlds[];

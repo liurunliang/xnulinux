@@ -1,0 +1,1682 @@
+SPDX-License-Identifier: APSL-2.0
+LINUX64 x86_64 hosted machine layer for xnu-12377.121.6 (macOS 26 Tahoe).
+
+Boots x86_64 XNU natively inside x86_64 Linux Ring 0 via xnu.ko + fki.ko with
+no hypervisor: guest-relative GPA <-> HPA PTE translation, zero-collision 4-level
+PML4 layout (PHYSMAP at PML4[480], DBLMAP at PML4[493], kernel capped at 444 GiB),
+virtual interrupt masking (LINUX64_VINT), software host timer, no-op LAPIC/MTRR/PAT,
+hosted FPU/segment/LDT handling, host kprintf/console/random/wallclock/idle upcalls,
+standalone kalloc_type/corecrypto/trustcache/pthread/IOPlatformExpert fallbacks.
+
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index 4b1e8a9..c27962c 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include <os/atomic_private.h>
++#include <linux64/linux64.h>
+ #include <os/overflow.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+@@ -124,6 +125,11 @@ get_trust_cache_info(void)
+ void
+ trust_cache_runtime_init(void)
+ {
++	if (linux64_hook && (img4if == NULL || amfi == NULL)) {
++		printf("linux64: no image4/AMFI interface, trust cache runtime skipped\n");
++		return;
++	}
++
+ 	/* Image4 interface needs to be available */
+ 	if (img4if == NULL) {
+ 		panic("image4 interface not available");
+@@ -402,6 +408,11 @@ trust_cache_runtime_init(void)
+ 		allow_engineering_caches = true;
+ 	}
+ 
++	if (linux64_hook && (img4if == NULL || amfi == NULL)) {
++		printf("linux64: no image4/AMFI interface, trust cache runtime skipped\n");
++		return;
++	}
++
+ 	/* Image4 interface needs to be available */
+ 	if (img4if == NULL) {
+ 		panic("image4 interface not available");
+@@ -579,6 +590,11 @@ trust_cache_runtime_init(void)
+ 	allow_legacy_caches = true;
+ #endif
+ 
++	if (linux64_hook && (img4if == NULL || amfi == NULL)) {
++		printf("linux64: no image4/AMFI interface, trust cache runtime skipped\n");
++		return;
++	}
++
+ 	/* Image4 interface needs to be available */
+ 	if (img4if == NULL) {
+ 		panic("image4 interface not available");
+diff --git a/bsd/pthread/pthread_shims.c b/bsd/pthread/pthread_shims.c
+index e5e58b5..5f01e52 100644
+--- a/bsd/pthread/pthread_shims.c
++++ b/bsd/pthread/pthread_shims.c
+@@ -29,6 +29,7 @@
+ #define PTHREAD_INTERNAL 1
+ 
+ #include <stdatomic.h>
++#include <linux64/linux64.h>
+ #include <kern/debug.h>
+ #include <kern/mach_param.h>
+ #include <kern/sched_prim.h>
+@@ -316,6 +317,10 @@ void
+ pthread_init(void)
+ {
+ 	if (!pthread_functions) {
++		if (linux64_hook) {
++			printf("linux64: pthread kext not loaded, pthread support skipped\n");
++			return;
++		}
+ 		panic("pthread kernel extension not loaded (function table is NULL).");
+ 	}
+ 	pthread_functions->pthread_init();
+@@ -324,12 +329,18 @@ pthread_init(void)
+ void
+ pth_proc_hashinit(proc_t p)
+ {
++	if (!pthread_functions) {
++		return;
++	}
+ 	pthread_functions->pth_proc_hashinit(p);
+ }
+ 
+ void
+ pth_proc_hashdelete(proc_t p)
+ {
++	if (!pthread_functions) {
++		return;
++	}
+ 	pthread_functions->pth_proc_hashdelete(p);
+ }
+ 
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 76555f6..09509d2 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include <IOKit/IOCPU.h>
++#include <linux64/linux64.h>
+ #include <IOKit/IOPlatformActions.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOKitDebug.h>
+@@ -1408,9 +1409,16 @@ PEGetUTCTimeOfDay(clock_sec_t * secs, clock_usec_t * usecs)
+ {
+ 	clock_nsec_t    nsecs = 0;
+ 
+-	*secs = 0;
+-	if (gIOPlatform) {
+-		gIOPlatform->getUTCTimeOfDay(secs, &nsecs);
++	if (linux64_hook) {
++		uint64_t host[2] = { 0, 0 };
++		linux64_call(LINUX64_CALL_WALLCLOCK, host);
++		*secs = (clock_sec_t)host[0];
++		nsecs = (clock_nsec_t)host[1];
++	} else {
++		*secs = 0;
++		if (gIOPlatform) {
++			gIOPlatform->getUTCTimeOfDay(secs, &nsecs);
++		}
+ 	}
+ 
+ 	assert(nsecs < NSEC_PER_SEC);
+@@ -2361,6 +2369,19 @@ IOPanicPlatform::start(IOService * provider)
+ 		platform_name = provider->getName();
+ 	}
+ 
++	/*
++	 * LINUX64 (xnulinux): hosted without platform kexts, fall back to the
++	 * generic IOPlatformExpert so IOKit matching and bsd_init proceed.
++	 */
++	if (linux64_hook != 0) {
++		IOLog("linux64: no platform driver for \"%s\", using the generic IOPlatformExpert\n", platform_name);
++		if (!IOPlatformExpert::start(provider)) {
++			return false;
++		}
++		registerService();
++		return true;
++	}
++
+ 	panic("Unable to find driver for this platform: \"%s\".",
+ 	    platform_name);
+ 
+diff --git a/libkern/crypto/corecrypto_rand.c b/libkern/crypto/corecrypto_rand.c
+index d46815b..7b7e289 100644
+--- a/libkern/crypto/corecrypto_rand.c
++++ b/libkern/crypto/corecrypto_rand.c
+@@ -27,9 +27,18 @@
+  */
+ 
+ #include <libkern/crypto/crypto_internal.h>
++#include <linux64/linux64.h>
+ #include <corecrypto/ccrng.h>
++#include <string.h>
+ #include <libkern/crypto/rand.h>
+ 
++/*
++ * LINUX64 (xnulinux): until the corecrypto kext registers g_crypto_funcs,
++ * random bytes come from the host generator (LINUX64_CALL_RANDOM).
++ */
++#define linux64_rng_fallback()  (g_crypto_funcs == NULL && linux64_hook != 0)
++#define linux64_rng_ctx_size    (2 * sizeof(uint64_t))
++
+ int
+ cc_rand_generate(void *out, size_t outlen)
+ {
+@@ -41,6 +50,9 @@ cc_rand_generate(void *out, size_t outlen)
+ 		if (rng_state != NULL) {
+ 			error = ccrng_generate(rng_state, outlen, out);
+ 		}
++	} else if (linux64_rng_fallback()) {
++		linux64_random(out, outlen);
++		error = 0;
+ 	}
+ 
+ 	return error;
+@@ -58,6 +70,10 @@ crypto_random_generate(
+ 	void *random,
+ 	size_t random_size)
+ {
++	if (linux64_rng_fallback()) {
++		linux64_random(random, random_size);
++		return;
++	}
+ 	g_crypto_funcs->random_generate_fn(ctx, random, random_size);
+ }
+ 
+@@ -67,12 +83,19 @@ crypto_random_uniform(
+ 	uint64_t bound,
+ 	uint64_t *random)
+ {
++	if (linux64_rng_fallback()) {
++		*random = linux64_random_uniform(bound);
++		return;
++	}
+ 	g_crypto_funcs->random_uniform_fn(ctx, bound, random);
+ }
+ 
+ size_t
+ crypto_random_kmem_ctx_size(void)
+ {
++	if (linux64_rng_fallback()) {
++		return linux64_rng_ctx_size;
++	}
+ 	return g_crypto_funcs->random_kmem_ctx_size_fn();
+ }
+ 
+@@ -80,5 +103,9 @@ void
+ crypto_random_kmem_init(
+ 	crypto_random_ctx_t ctx)
+ {
++	if (linux64_rng_fallback()) {
++		memset(ctx, 0, linux64_rng_ctx_size);
++		return;
++	}
+ 	g_crypto_funcs->random_kmem_init_fn(ctx);
+ }
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 7784e72..d487d46 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -43,6 +43,7 @@
+ #include <console/serial_protos.h>
+ #include <kern/startup.h>
+ #include <kern/thread.h>
++#include <linux64/linux64.h>
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
+ #include <libkern/section_keywords.h>
+@@ -523,6 +524,10 @@ console_resume()
+ void
+ console_write(char *str, int size)
+ {
++	if (linux64_hook && str && size > 0) {
++		linux64_call2(LINUX64_CALL_CONSOLE_WRITE, (unsigned long)str, (unsigned long)size);
++		return;
++	}
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+diff --git a/osfmk/i386/AT386/model_dep.c b/osfmk/i386/AT386/model_dep.c
+index ab30d3e..2e0991f 100644
+--- a/osfmk/i386/AT386/model_dep.c
++++ b/osfmk/i386/AT386/model_dep.c
+@@ -418,6 +418,11 @@ efi_init(void)
+ {
+ 	boot_args *args = (boot_args *)PE_state.bootArgs;
+ 
++	if (linux64_hook) {
++		kprintf("LINUX64: skipping EFI runtime services init\n");
++		return;
++	}
++
+ 	kprintf("Initializing EFI runtime services\n");
+ 
+ 	do {
+@@ -646,6 +651,9 @@ __attribute__((noreturn))
+ void
+ halt_all_cpus(boolean_t reboot)
+ {
++	if (linux64_hook) {
++		linux64_call2(LINUX64_CALL_HALT, reboot ? 1 : 0, 0);
++	}
+ 	if (reboot) {
+ 		printf("MACH Reboot\n");
+ 		PEHaltRestart( kPERestartCPU );
+diff --git a/osfmk/i386/acpi.c b/osfmk/i386/acpi.c
+index 8197579..91e3f17 100644
+--- a/osfmk/i386/acpi.c
++++ b/osfmk/i386/acpi.c
+@@ -716,6 +716,10 @@ acpi_count_enabled_logical_processors(void)
+ 	uint32_t enabled_cpu_count = 0;
+ 	uint64_t rsdp_physaddr;
+ 
++	if (linux64_hook) {
++		return linux64_ncpus ? linux64_ncpus : 1;
++	}
++
+ 	rsdp_physaddr = efi_get_rsdp_physaddr();
+ 	if (__improbable(rsdp_physaddr == 0)) {
+ 		DBG("acpi_count_enabled_logical_processors: Could not get RSDP physaddr from EFI.\n");
+diff --git a/osfmk/i386/cpuid.c b/osfmk/i386/cpuid.c
+index 7460cfa..6f45b8f 100644
+--- a/osfmk/i386/cpuid.c
++++ b/osfmk/i386/cpuid.c
+@@ -33,6 +33,7 @@
+ 
+ #include <i386/cpu_threads.h>
+ #include <i386/cpuid.h>
++#include <linux64/linux64.h>
+ #include <i386/machine_routines.h>
+ 
+ int force_tecs_at_idle;
+@@ -269,6 +270,9 @@ do_cwas(i386_cpu_info_t *cpuinfo, boolean_t on_slave)
+ 	 * Note that if disabling TSX is supported, disablement is prefered over forcing
+ 	 * TSX transactions to abort.
+ 	 */
++	if (linux64_hook) {
++		return;
++	}
+ 	if (cpuid_wa_required(CPU_INTEL_TSXDA) == CWA_ON) {
+ 		/* This must be executed on all logical processors */
+ 		wrmsr64(MSR_IA32_TSX_CTRL, MSR_IA32_TSXCTRL_TSX_CPU_CLEAR | MSR_IA32_TSXCTRL_RTM_DISABLE);
+@@ -656,10 +660,14 @@ cpuid_set_generic_info(i386_cpu_info_t *info_p)
+ 	 * and bracket this with the approved procedure for reading the
+ 	 * the microcode version number a.k.a. signature a.k.a. BIOS ID
+ 	 */
+-	wrmsr64(MSR_IA32_BIOS_SIGN_ID, 0);
++	if (!linux64_hook) {
++		wrmsr64(MSR_IA32_BIOS_SIGN_ID, 0);
++	}
+ 	cpuid_fn(1, reg);
+-	info_p->cpuid_microcode_version =
+-	    (uint32_t) (rdmsr64(MSR_IA32_BIOS_SIGN_ID) >> 32);
++	if (!linux64_hook) {
++		info_p->cpuid_microcode_version =
++		    (uint32_t) (rdmsr64(MSR_IA32_BIOS_SIGN_ID) >> 32);
++	}
+ 	info_p->cpuid_signature = reg[eax];
+ 	info_p->cpuid_stepping  = bitfield32(reg[eax], 3, 0);
+ 	info_p->cpuid_model     = bitfield32(reg[eax], 7, 4);
+@@ -671,7 +679,9 @@ cpuid_set_generic_info(i386_cpu_info_t *info_p)
+ 	info_p->cpuid_features  = quad(reg[ecx], reg[edx]);
+ 
+ 	/* Get "processor flag"; necessary for microcode update matching */
+-	info_p->cpuid_processor_flag = (rdmsr64(MSR_IA32_PLATFORM_ID) >> 50) & 0x7;
++	if (!linux64_hook) {
++		info_p->cpuid_processor_flag = (rdmsr64(MSR_IA32_PLATFORM_ID) >> 50) & 0x7;
++	}
+ 
+ 	/* Fold extensions into family/model */
+ 	if (info_p->cpuid_family == 0x0f || info_p->cpuid_family == 0x06) {
+@@ -957,7 +967,12 @@ cpuid_set_info(void)
+ 	cpuid_set_generic_info(info_p);
+ 
+ 	/* verify we are running on a supported CPU */
+-	if ((strncmp(CPUID_VID_INTEL, info_p->cpuid_vendor,
++	if (linux64_hook) {
++		if (cpuid_set_cpufamily(info_p) == CPUFAMILY_UNKNOWN) {
++			/* Map newer Intel (e.g. Rocket Lake 0xA7) / non-Apple x86_64 CPUs to Comet Lake. */
++			info_p->cpuid_cpufamily = CPUFAMILY_INTEL_COMETLAKE;
++		}
++	} else if ((strncmp(CPUID_VID_INTEL, info_p->cpuid_vendor,
+ 	    min(strlen(CPUID_STRING_UNKNOWN) + 1,
+ 	    sizeof(info_p->cpuid_vendor)))) ||
+ 	    (cpuid_set_cpufamily(info_p) == CPUFAMILY_UNKNOWN)) {
+@@ -992,7 +1007,11 @@ cpuid_set_info(void)
+ 	/*
+ 	 * Not all VMMs emulate MSR_CORE_THREAD_COUNT (0x35).
+ 	 */
+-	if (0 != (info_p->cpuid_features & CPUID_FEATURE_VMM) &&
++	if (linux64_hook) {
++		info_p->core_count = linux64_ncpus ? linux64_ncpus : 1;
++		info_p->thread_count = info_p->core_count;
++		cpuid_set_cache_info(info_p);
++	} else if (0 != (info_p->cpuid_features & CPUID_FEATURE_VMM) &&
+ 	    PE_parse_boot_argn("-nomsr35h", NULL, 0)) {
+ 		info_p->core_count = 1;
+ 		info_p->thread_count = 1;
+@@ -1042,10 +1061,12 @@ cpuid_set_info(void)
+ 
+ 	info_p->cpuid_model_string = ""; /* deprecated */
+ 
+-	/* Init CPU LBRs */
+-	i386_lbr_init(info_p, true);
++	if (!linux64_hook) {
++		/* Init CPU LBRs */
++		i386_lbr_init(info_p, true);
+ 
+-	do_cwas(info_p, FALSE);
++		do_cwas(info_p, FALSE);
++	}
+ }
+ 
+ static struct table {
+@@ -1637,6 +1658,9 @@ cpuid_wa_required(cpu_wa_e wa)
+ static void
+ cpuid_do_precpuid_was(void)
+ {
++	if (linux64_hook) {
++		return;
++	}
+ 	/*
+ 	 * Note that care must be taken not to use any data from the cached cpuid data since it is
+ 	 * likely uninitialized at this point.  That includes calling functions that make use of
+diff --git a/osfmk/i386/fpu.c b/osfmk/i386/fpu.c
+index b4f4778..074c6bc 100644
+--- a/osfmk/i386/fpu.c
++++ b/osfmk/i386/fpu.c
+@@ -75,6 +75,10 @@
+ #include <i386/misc_protos.h>
+ #include <i386/thread.h>
+ #include <i386/trap_internal.h>
++#include <linux64/linux64.h>
++
++#undef set_ts
++#define set_ts() do { if (!linux64_hook) { set_cr0(get_cr0() | CR0_TS); } } while (0)
+ 
+ xstate_t        fpu_capability = UNDEFINED;     /* extended state capability */
+ xstate_t        fpu_default = UNDEFINED;        /* default extended state */
+@@ -462,6 +466,19 @@ init_fpu(void)
+ 	unsigned short  status;
+ 	unsigned short  control;
+ #endif
++	if (linux64_hook) {
++		/*
++		 * LINUX64: Linux owns CR0/CR4/XCR0 and keeps FPU usable inside fki_enter().
++		 * Never set CR0.TS (which would cause #NM traps in Ring 0).
++		 */
++		fpu_capability = fpu_default = FP;
++		current_cpu_datap()->cpu_xstate = fpu_default;
++		if (cpu_number() == boot_cpu_id) {
++			kprintf("LINUX64 fpu_state: %s, state_size: %d\n",
++			    xstate_name[fpu_capability], fp_state_size(fpu_capability));
++		}
++		return;
++	}
+ 	/*
+ 	 * Check for FPU by initializing it,
+ 	 * then trying to read the correct bit patterns from
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+index d66e3f8..ca858d3 100644
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -124,6 +124,27 @@ extern void xcpm_bootstrap(void);
+ 
+ #include <libkern/kernel_mach_header.h>
+ #include <mach/dyld_kernel_fixups.h>
++#include <linux64/linux64.h>
++
++/* LINUX64 (xnulinux): host-provided state (all zero on bare metal). */
++unsigned long linux64_hook;
++unsigned long linux64_slide;
++unsigned int linux64_el0;
++unsigned int linux64_el0_caps;
++unsigned long linux64_phys_base;
++unsigned long linux64_mem_size;
++unsigned long linux64_tsc_hz;
++unsigned int linux64_ncpus = 1;
++unsigned int linux64_vint[LINUX64_CPU_SLOTS];
++unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
++unsigned long linux64_dbg[LINUX64_NCOUNTERS];
++
++void
++linux64_assert_report(const char *file, int line, const char *expr)
++{
++	struct linux64_assert_info a = { file, line, expr };
++	linux64_call(LINUX64_CALL_ASSERT, &a);
++}
+ 
+ 
+ int                     debug_task;
+@@ -187,10 +208,10 @@ static void *
+ ALLOCPAGES(int npages)
+ {
+ 	uintptr_t tmp = (uintptr_t)physfree;
+-	bzero(physfree, npages * PAGE_SIZE);
++	uintptr_t kv = tmp + (VM_MIN_KERNEL_ADDRESS & ~LOW_4GB_MASK);
++	bzero((void *)kv, npages * PAGE_SIZE);
+ 	physfree += npages * PAGE_SIZE;
+-	tmp += VM_MIN_KERNEL_ADDRESS & ~LOW_4GB_MASK;
+-	return (void *)tmp;
++	return (void *)kv;
+ }
+ 
+ static void
+@@ -198,7 +219,7 @@ fillkpt(pt_entry_t *base, int prot, uintptr_t src, int index, int count)
+ {
+ 	int i;
+ 	for (i = 0; i < count; i++) {
+-		base[index] = src | prot | INTEL_PTE_VALID;
++		base[index] = (src + linux64_phys_base) | prot | INTEL_PTE_VALID;
+ 		src += PAGE_SIZE;
+ 		index++;
+ 	}
+@@ -244,7 +265,7 @@ physmap_init_L2(uint64_t *physStart, pt_entry_t **l2ptep)
+ 	}
+ 
+ 	for (i = 0; i < NPDPG; i++) {
+-		physmapL2[i] = *physStart
++		physmapL2[i] = (*physStart + linux64_phys_base)
+ 		    | INTEL_PTE_PS
+ 		    | INTEL_PTE_VALID
+ 		    | INTEL_PTE_NX
+@@ -275,7 +296,7 @@ physmap_init_L3(int startIndex, uint64_t highest_phys, uint64_t *physStart, pt_e
+ 			return ret;
+ 		}
+ 
+-		physmapL3[i] =  ((uintptr_t)ID_MAP_VTOP(l2pte))
++		physmapL3[i] =  pa_to_pte((uintptr_t)ID_MAP_VTOP(l2pte))
+ 		    | INTEL_PTE_VALID
+ 		    | INTEL_PTE_NX
+ 		    | INTEL_PTE_WRITE;
+@@ -307,7 +328,12 @@ physmap_init(uint8_t phys_random_L3, uint64_t *new_physmap_base, uint64_t *new_p
+ 	 * XXX in a perfect world, we'd scan PCI buses and count the max memory requested in BARs by
+ 	 * XXX all enumerated device, then add more for hot-pluggable devices.
+ 	 */
+-	highest_physaddr = kernelBootArgs->PhysicalMemorySize + 4 * GB;
++	if (linux64_hook) {
++		highest_physaddr = linux64_mem_size;
++		phys_random_L3 = 0;
++	} else {
++		highest_physaddr = kernelBootArgs->PhysicalMemorySize + 4 * GB;
++	}
+ 
+ 	/*
+ 	 * Calculate the number of PML4 entries we'll need.  The total number of entries is
+@@ -331,7 +357,12 @@ physmap_init(uint8_t phys_random_L3, uint64_t *new_physmap_base, uint64_t *new_p
+ #endif
+ 	}
+ 
+-	kernPhysPML4Index = KERNEL_KEXTS_INDEX - kernPhysPML4EntryCount;        /* utb: KERNEL_PHYSMAP_PML4_INDEX */
++	if (linux64_hook) {
++		/* LINUX64: place PHYSMAP in Linux's unused PML4[472..507] hole (avoids cpu_entry_area@508, ESPFIX@510). */
++		kernPhysPML4Index = 480;
++	} else {
++		kernPhysPML4Index = KERNEL_KEXTS_INDEX - kernPhysPML4EntryCount;        /* utb: KERNEL_PHYSMAP_PML4_INDEX */
++	}
+ 
+ 	/*
+ 	 * XXX: Make sure that the addresses returned for physmapL3 and physmapL2 plus their extents
+@@ -363,7 +394,7 @@ physmap_init(uint8_t phys_random_L3, uint64_t *new_physmap_base, uint64_t *new_p
+ 
+ 		L3_start_index = 0;
+ 
+-		IdlePML4[pml4_index] = ((uintptr_t)ID_MAP_VTOP(l3pte))
++		IdlePML4[pml4_index] = pa_to_pte((uintptr_t)ID_MAP_VTOP(l3pte))
+ 		    | INTEL_PTE_VALID
+ 		    | INTEL_PTE_NX
+ 		    | INTEL_PTE_WRITE;
+@@ -419,13 +450,21 @@ Idle_PTs_init(void)
+ 	 * gsbase is initialized, so use the full 64-bit value to extract the
+ 	 * two 8-bit entropy values needed for address randomization.
+ 	 */
+-	rand64 = early_random();
++	rand64 = linux64_hook ? 0 : early_random();
+ 	physmap_init(rand64 & 0xFF, &new_physmap_base, &new_physmap_max);
+ 	doublemap_init((rand64 >> 8) & 0xFF);
+ 	idt64_remap();
+ 
+ 	postcode(VSTART_SET_CR3);
+ 
++	/*
++	 * LINUX64 (xnulinux): mirror Linux's kernel PML4 + PDPT[444..511] into IdlePML4/IdlePDPT
++	 * and install IdlePDPT[0..443] into Linux's PML4[511] before switching CR3.
++	 */
++	if (linux64_hook) {
++		linux64_call2(LINUX64_CALL_KERNEL_TABLES, (unsigned long)IdlePML4, (unsigned long)IdlePDPT);
++	}
++
+ 	/*
+ 	 * Switch to the page tables. We set physmap_base and physmap_max just
+ 	 * before switching to the new page tables to avoid someone calling
+@@ -436,7 +475,7 @@ Idle_PTs_init(void)
+ 	 */
+ 	physmap_base = new_physmap_base;
+ 	physmap_max = new_physmap_max;
+-	set_cr3_raw((uintptr_t)ID_MAP_VTOP(IdlePML4));
++	set_cr3_raw(pa_to_pte((uintptr_t)ID_MAP_VTOP(IdlePML4)));
+ }
+ 
+ /*
+@@ -512,7 +551,7 @@ Idle_PTs_release(vm_offset_t start, vm_offset_t end)
+ 			return;
+ 		}
+ 
+-		pn = (ppnum_t)((PG_FRAME & IdlePTD[i]) >> PTSHIFT);
++		pn = (ppnum_t)(pte_to_pa(IdlePTD[i]) >> PTSHIFT);
+ 		if (cnt == 0) {
+ 			pn_first = pn;
+ 		} else {
+@@ -827,6 +866,52 @@ vstart(vm_offset_t boot_args_start)
+ 	    cpu_datap(cpu)->cpu_int_stack_top);
+ }
+ 
++extern long __stack_chk_guard[];
++
++/*
++ * LINUX64 (xnulinux): hosted x86_64 entry point called from xnu.ko via xnu_world_call.
++ * Linux has already mapped the carve-out DRAM at 0xffffff8000000000+ (PML4[511] PDPT[0])
++ * and initialized linux64_hook, linux64_phys_base, linux64_mem_size, linux64_tsc_hz, linux64_ncpus.
++ */
++__attribute__((noreturn, no_stack_protector))
++void
++linux64_i386_init(vm_offset_t boot_args_gpa)
++{
++	uint64_t guard = 0;
++	uint32_t lphysfree;
++
++	linux64_random(&guard, sizeof(guard));
++	guard &= ~(0xffULL << 8);
++	__stack_chk_guard[0] = (long)guard;
++
++	kernelBootArgs = (boot_args *)ml_static_ptovirt(boot_args_gpa);
++	lphysfree = kernelBootArgs->kaddr + kernelBootArgs->ksize;
++	physfree = (char *)(uintptr_t)((lphysfree + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
++
++	pal_serial_init();
++	kprintf("linux64_i386_init: boot_args=%p kaddr=0x%x ksize=0x%x phys_base=0x%lx mem=0x%lx tsc=%lu\n",
++	    kernelBootArgs, kernelBootArgs->kaddr, kernelBootArgs->ksize,
++	    linux64_phys_base, linux64_mem_size, linux64_tsc_hz);
++
++	if (kernelBootArgs->Version >= 2 && kernelBootArgs->Revision >= 1 &&
++	    kernelBootArgs->KC_hdrs_vaddr != 0) {
++		i386_slide_and_rebase_image((uintptr_t)ml_static_ptovirt(kernelBootArgs->KC_hdrs_vaddr));
++	}
++
++	PE_init_platform(FALSE, kernelBootArgs);
++	Idle_PTs_init();
++
++	first_avail = (vm_offset_t)ID_MAP_VTOP(physfree);
++
++	cpu_data_alloc(TRUE);
++	cpu_desc_init(cpu_datap(0));
++	cpu_desc_load(cpu_datap(0));
++
++	early_boot = 0;
++	x86_init_wrapper((uintptr_t)i386_init, cpu_datap(0)->cpu_int_stack_top);
++	__builtin_unreachable();
++}
++
+ void
+ pstate_trace(void)
+ {
+@@ -856,7 +941,9 @@ i386_init(void)
+ 
+ #if CONFIG_MCA
+ 	/* Initialize machine-check handling */
+-	mca_cpu_init();
++	if (!linux64_hook) {
++		mca_cpu_init();
++	}
+ #endif
+ 
+ 	boot_cpu_id = 0;
+@@ -1011,8 +1098,10 @@ i386_init(void)
+ 	xcpm_bootstrap();
+ 
+ #if CONFIG_CPU_COUNTERS
+-	cpc_cpu_transition(CPC_CPU_EARLY_INIT, cpu_datap(0));
+-	cpc_cpu_transition(CPC_CPU_ONLINE, cpu_datap(0));
++	if (!linux64_hook) {
++		cpc_cpu_transition(CPC_CPU_EARLY_INIT, cpu_datap(0));
++		cpc_cpu_transition(CPC_CPU_ONLINE, cpu_datap(0));
++	}
+ #endif /* CONFIG_CPU_COUNTERS */
+ 
+ 	processor_bootstrap();
+@@ -1162,7 +1251,7 @@ doublemap_init(uint8_t randL3)
+ 	} * dblmapL2 = ALLOCPAGES(1); // for 512 2MiB entries
+ 	dblallocs++;
+ 
+-	dblmapL3[randL3] = ((uintptr_t)ID_MAP_VTOP(&dblmapL2[0]))
++	dblmapL3[randL3] = pa_to_pte((uintptr_t)ID_MAP_VTOP(&dblmapL2[0]))
+ 	    | INTEL_PTE_VALID
+ 	    | INTEL_PTE_WRITE;
+ 
+@@ -1186,7 +1275,7 @@ doublemap_init(uint8_t randL3)
+ 			pt_entry_t entries[PTE_PER_PAGE];
+ 		} * dblmapL1 = ALLOCPAGES(1);
+ 		dblallocs++;
+-		dblmapL2[0].entries[i] = ((uintptr_t)ID_MAP_VTOP(&dblmapL1[0])) | INTEL_PTE_VALID | INTEL_PTE_WRITE | INTEL_PTE_REF;
++		dblmapL2[0].entries[i] = pa_to_pte((uintptr_t)ID_MAP_VTOP(&dblmapL1[0])) | INTEL_PTE_VALID | INTEL_PTE_WRITE | INTEL_PTE_REF;
+ 		int hdescn = (int) ((hdesce - hdescc) / PAGE_SIZE);
+ 		for (int j = 0; j < MIN(PTE_PER_PAGE, hdescn); j++) {
+ 			uint64_t template = INTEL_PTE_VALID;
+@@ -1195,12 +1284,12 @@ doublemap_init(uint8_t randL3)
+ 			} else {
+ 				template |= INTEL_PTE_WRITE | INTEL_PTE_NX;  /* Writeable, NX */
+ 			}
+-			dblmapL1[0].entries[j] = ((uintptr_t)ID_MAP_VTOP(hdescc)) | template;
++			dblmapL1[0].entries[j] = pa_to_pte((uintptr_t)ID_MAP_VTOP(hdescc)) | template;
+ 			hdescc += PAGE_SIZE;
+ 		}
+ 	}
+ 
+-	IdlePML4[KERNEL_DBLMAP_PML4_INDEX] = ((uintptr_t)ID_MAP_VTOP(dblmapL3)) | INTEL_PTE_VALID | INTEL_PTE_WRITE | INTEL_PTE_REF;
++	IdlePML4[KERNEL_DBLMAP_PML4_INDEX] = pa_to_pte((uintptr_t)ID_MAP_VTOP(dblmapL3)) | INTEL_PTE_VALID | INTEL_PTE_WRITE | INTEL_PTE_REF;
+ 
+ 	dblmap_base = KVADDR(KERNEL_DBLMAP_PML4_INDEX, randL3, 0, 0);
+ 	dblmap_max = dblmap_base + hdescszr;
+diff --git a/osfmk/i386/lapic_native.c b/osfmk/i386/lapic_native.c
+index 186f466..3e4a2c7 100644
+--- a/osfmk/i386/lapic_native.c
++++ b/osfmk/i386/lapic_native.c
+@@ -58,6 +58,21 @@
+ #endif
+ 
+ #include <sys/kdebug.h>
++#include <linux64/linux64.h>
++
++static void linux64_lapic_init_op(void) {}
++static uint32_t linux64_lapic_read(lapic_register_t reg) { (void)reg; return 0; }
++static void linux64_lapic_write(lapic_register_t reg, uint32_t val) { (void)reg; (void)val; }
++static uint64_t linux64_lapic_read_icr(void) { return 0; }
++static void linux64_lapic_write_icr(uint32_t dst, uint32_t cmd) { (void)dst; (void)cmd; }
++
++static lapic_ops_table_t linux64_lapic_ops = {
++	linux64_lapic_init_op,
++	linux64_lapic_read,
++	linux64_lapic_write,
++	linux64_lapic_read_icr,
++	linux64_lapic_write_icr
++};
+ 
+ #if     MP_DEBUG
+ #define PAUSE           delay(1000000)
+@@ -372,6 +387,14 @@ lapic_init(void)
+ 	boolean_t       is_boot_processor;
+ 	boolean_t       is_lapic_enabled;
+ 
++	if (linux64_hook) {
++		lapic_ops = &linux64_lapic_ops;
++		lapic_cpu_map_init();
++		lapic_cpu_map(0, 0);
++		current_cpu_datap()->cpu_phys_number = 0;
++		return;
++	}
++
+ 	/* Examine the local APIC state */
+ 	rdmsr(MSR_IA32_APIC_BASE, lo, hi);
+ 	is_boot_processor = (lo & MSR_IA32_APIC_BASE_BSP) != 0;
+@@ -766,6 +789,9 @@ lapic_config_timer(
+ void
+ lapic_config_tsc_deadline_timer(void)
+ {
++	if (linux64_hook) {
++		return;
++	}
+ 	uint32_t        timer_vector;
+ 
+ 	DBG("lapic_config_tsc_deadline_timer()\n");
+@@ -797,6 +823,9 @@ lapic_set_timer_fast(
+ void
+ lapic_set_tsc_deadline_timer(uint64_t deadline)
+ {
++	if (linux64_hook) {
++		return;
++	}
+ 	/* Don't bother disarming: wrmsr64(MSR_IA32_TSC_DEADLINE, 0); */
+ 	wrmsr64(MSR_IA32_TSC_DEADLINE, deadline);
+ }
+@@ -804,6 +833,9 @@ lapic_set_tsc_deadline_timer(uint64_t deadline)
+ uint64_t
+ lapic_get_tsc_deadline_timer(void)
+ {
++	if (linux64_hook) {
++		return 0;
++	}
+ 	return rdmsr64(MSR_IA32_TSC_DEADLINE);
+ }
+ 
+@@ -1033,6 +1065,11 @@ lapic_smm_restore(void)
+ void
+ lapic_send_ipi(int cpu, int vector)
+ {
++	if (linux64_hook) {
++		(void)cpu;
++		(void)vector;
++		return;
++	}
+ 	boolean_t       state;
+ 
+ 	if (vector < lapic_interrupt_base) {
+@@ -1057,6 +1094,10 @@ lapic_send_ipi(int cpu, int vector)
+ void
+ lapic_send_nmi(int cpu)
+ {
++	if (linux64_hook) {
++		(void)cpu;
++		return;
++	}
+ 	if (!is_x2apic) {
+ 		if (LAPIC_READ_ICR() & LAPIC_ICR_DS_PENDING) {
+ 			uint64_t now = mach_absolute_time();
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index d7e433d..125bcb9 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -368,6 +368,10 @@ ml_get_interrupts_enabled(void)
+ {
+ 	unsigned long flags;
+ 
++	if (linux64_hook) {
++		return LINUX64_VINT != 0;
++	}
++
+ 	__asm__ volatile ("pushf; pop	%0":  "=r" (flags));
+ 	return (flags & EFL_IF) != 0;
+ }
+@@ -379,6 +383,23 @@ ml_set_interrupts_enabled(boolean_t enable)
+ 	unsigned long flags;
+ 	boolean_t istate;
+ 
++	if (linux64_hook) {
++		extern void ast_taken_kernel(void);
++
++		assert(get_interrupt_level() ? (enable == FALSE) : TRUE);
++		istate = (LINUX64_VINT != 0);
++		if (enable) {
++			if ((get_preemption_level() == 0) && (*ast_pending() & AST_URGENT)) {
++				LINUX64_VINT = 0;
++				ast_taken_kernel();
++			}
++			LINUX64_VINT = 1;
++		} else {
++			LINUX64_VINT = 0;
++		}
++		return istate;
++	}
++
+ 	__asm__ volatile ("pushf; pop	%0"  :  "=r" (flags));
+ 
+ 	assert(get_interrupt_level() ? (enable == FALSE) : TRUE);
+@@ -855,6 +876,9 @@ ml_set_max_cpus(unsigned int max_cpus)
+ unsigned int
+ ml_wait_max_cpus(void)
+ {
++	if (linux64_hook && max_cpus_initialized != MAX_CPUS_SET) {
++		ml_set_max_cpus(linux64_ncpus ? linux64_ncpus : 1);
++	}
+ 	lck_mtx_lock(&max_cpus_lock);
+ 	while (max_cpus_initialized != MAX_CPUS_SET) {
+ 		max_cpus_initialized = MAX_CPUS_WAIT;
+@@ -1175,6 +1199,10 @@ ml_state_is64bit(void *saved_state)
+ void
+ ml_cpu_set_ldt(int selector)
+ {
++	if (linux64_hook) {
++		current_cpu_datap()->cpu_ldt = selector;
++		return;
++	}
+ 	/*
+ 	 * Avoid loading the LDT
+ 	 * if we're setting the KERNEL LDT and it's already set.
+@@ -1259,6 +1287,17 @@ kernel_preempt_check(void)
+ 
+ 	assert(get_preemption_level() == 0);
+ 
++	if (linux64_hook) {
++		extern void ast_taken_kernel(void);
++
++		if (__improbable(*ast_pending() & AST_URGENT) && LINUX64_VINT) {
++			LINUX64_VINT = 0;
++			ast_taken_kernel();
++			LINUX64_VINT = 1;
++		}
++		return;
++	}
++
+ 	if (__improbable(*ast_pending() & AST_URGENT)) {
+ 		/*
+ 		 * can handle interrupts and preemptions
+diff --git a/osfmk/i386/mp_desc.c b/osfmk/i386/mp_desc.c
+index 9d70163..311af8b 100644
+--- a/osfmk/i386/mp_desc.c
++++ b/osfmk/i386/mp_desc.c
+@@ -470,6 +470,15 @@ cpu_desc_load(cpu_data_t *cdp)
+ 
+ 	postcode(CPU_DESC_LOAD_ENTRY);
+ 
++	if (linux64_hook) {
++		/*
++		 * LINUX64 (xnulinux): Linux owns GDT/IDT/LDT/TSS and user KERNEL_GS_BASE.
++		 * Only load XNU's per-CPU GSBASE via FSGSBASE; world_x86_64.S swaps it on upcalls.
++		 */
++		__asm__ volatile ("wrgsbase %0" :: "r"((uintptr_t)cdp) : "memory");
++		return;
++	}
++
+ 	/* Stuff the kernel per-cpu data area address into the MSRs */
+ 	postcode(CPU_DESC_LOAD_GS_BASE);
+ 	wrmsr64(MSR_IA32_GS_BASE, (uintptr_t) cdp);
+@@ -796,6 +805,11 @@ cpu_data_realloc(void)
+ 	 */
+ 	istate = ml_set_interrupts_enabled(FALSE);
+ 	cpu_data_ptr[0] = cdp;
++	if (linux64_hook) {
++		__asm__ volatile ("wrgsbase %0" :: "r"((uintptr_t)cdp) : "memory");
++		ml_set_interrupts_enabled(istate);
++		return;
++	}
+ 	master_ktss64.ist2 = DBLMAP((uintptr_t) cfstk);
+ 	master_ktss64.ist1 = DBLMAP((uintptr_t) cfstk - sizeof(x86_64_intr_stack_frame_t));
+ 	wrmsr64(MSR_IA32_GS_BASE, (uintptr_t) cdp);
+diff --git a/osfmk/i386/mp_native.c b/osfmk/i386/mp_native.c
+index 78796d3..2a8e655 100644
+--- a/osfmk/i386/mp_native.c
++++ b/osfmk/i386/mp_native.c
+@@ -53,6 +53,14 @@ int     trappedalready = 0;     /* (BRINGUP) */
+ boolean_t
+ i386_smp_init(int nmi_vector, i386_intr_func_t nmi_handler, int ipi_vector, i386_intr_func_t ipi_handler)
+ {
++	if (linux64_hook) {
++		(void)nmi_vector;
++		(void)nmi_handler;
++		(void)ipi_vector;
++		(void)ipi_handler;
++		lapic_init();
++		return TRUE;
++	}
+ 	/* Local APIC? */
+ 	if (!lapic_probe()) {
+ 		return FALSE;
+diff --git a/osfmk/i386/mtrr.c b/osfmk/i386/mtrr.c
+index 4b5020f..d0ad12e 100644
+--- a/osfmk/i386/mtrr.c
++++ b/osfmk/i386/mtrr.c
+@@ -35,6 +35,7 @@
+ #include <i386/proc_reg.h>
+ #include <i386/mtrr.h>
+ #include <i386/machine_check.h>
++#include <linux64/linux64.h>
+ 
+ struct mtrr_var_range {
+ 	uint64_t  base;         /* in IA32_MTRR_PHYSBASE format */
+@@ -268,6 +269,9 @@ mtrr_msr_dump(void)
+ void
+ mtrr_init(void)
+ {
++	if (linux64_hook) {
++		return;
++	}
+ 	/* no reason to init more than once */
+ 	if (mtrr_initialized == TRUE) {
+ 		return;
+@@ -695,6 +699,10 @@ pat_init(void)
+ 	boolean_t       istate;
+ 	uint64_t        pat;
+ 
++	if (linux64_hook) {
++		return;
++	}
++
+ 	if (!(cpuid_features() & CPUID_FEATURE_PAT)) {
+ 		return;
+ 	}
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+index 226a721..5890bd8 100644
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -74,18 +74,27 @@ uint64_t        pal_efi_saved_cr3;
+ int
+ pal_serial_init(void)
+ {
++	if (linux64_hook) {
++		return 1;
++	}
+ 	return serial_init();
+ }
+ 
+ void
+ pal_serial_putc_nocr(char c)
+ {
++	if (linux64_hook) {
++		return;
++	}
+ 	serial_putc(c);
+ }
+ 
+ void
+ pal_serial_putc(char c)
+ {
++	if (linux64_hook) {
++		return;
++	}
+ 	serial_putc(c);
+ 	if (c == '\n') {
+ 		serial_putc('\r');
+diff --git a/osfmk/i386/pcb_native.c b/osfmk/i386/pcb_native.c
+index 1cbb630..750d6cb 100644
+--- a/osfmk/i386/pcb_native.c
++++ b/osfmk/i386/pcb_native.c
+@@ -88,6 +88,7 @@
+ #include <i386/tss.h>
+ #include <i386/user_ldt.h>
+ #include <i386/fpu.h>
++#include <linux64/linux64.h>
+ #include <i386/mp_desc.h>
+ #include <i386/misc_protos.h>
+ #include <i386/thread.h>
+@@ -544,17 +545,19 @@ act_machine_switch_pcb(thread_t old, thread_t new)
+ 	 * unconditionally for DS/ES/FS but more carefully for GS whose
+ 	 * cached state we track.
+ 	 */
+-	set_ds(NULL_SEG);
+-	set_es(NULL_SEG);
+-	set_fs(NULL_SEG);
+-
+-	if (get_gs() != NULL_SEG) {
+-		swapgs();               /* switch to user's GS context */
+-		set_gs(NULL_SEG);
+-		swapgs();               /* and back to kernel */
+-
+-		/* record the active machine state lost */
+-		cdp->cpu_uber.cu_user_gs_base = 0;
++	if (!linux64_hook) {
++		set_ds(NULL_SEG);
++		set_es(NULL_SEG);
++		set_fs(NULL_SEG);
++
++		if (get_gs() != NULL_SEG) {
++			swapgs();               /* switch to user's GS context */
++			set_gs(NULL_SEG);
++			swapgs();               /* and back to kernel */
++
++			/* record the active machine state lost */
++			cdp->cpu_uber.cu_user_gs_base = 0;
++		}
+ 	}
+ 
+ 	vm_offset_t                     isf;
+@@ -599,7 +602,9 @@ act_machine_switch_pcb(thread_t old, thread_t new)
+ 		 * in the event it was altered in user space.
+ 		 */
+ 		if ((pcb->cthread_self != 0) || (get_threadtask(new) != kernel_task)) {
+-			if ((cdp->cpu_uber.cu_user_gs_base != pcb->cthread_self) ||
++			if (linux64_hook) {
++				cdp->cpu_uber.cu_user_gs_base = pcb->cthread_self;
++			} else if ((cdp->cpu_uber.cu_user_gs_base != pcb->cthread_self) ||
+ 			    (pcb->cthread_self != rdmsr64(MSR_IA32_KERNEL_GS_BASE))) {
+ 				cdp->cpu_uber.cu_user_gs_base = pcb->cthread_self;
+ 				wrmsr64(MSR_IA32_KERNEL_GS_BASE, pcb->cthread_self);
+diff --git a/osfmk/i386/pmCPU.c b/osfmk/i386/pmCPU.c
+index bb1900a..3ff7365 100644
+--- a/osfmk/i386/pmCPU.c
++++ b/osfmk/i386/pmCPU.c
+@@ -159,6 +159,38 @@ machine_idle(void)
+ 		}
+ 	}
+ 
++	if (linux64_hook) {
++		extern void timer_intr(boolean_t inuser, uint64_t iaddr);
++		uint64_t delta_ns;
++		uint64_t now;
++
++		linux64_count(LINUX64_CTR_MACHINE_IDLE);
++		if (ehdeadline == EndOfAllTime) {
++			delta_ns = 20000000ULL;
++		} else if (ehdeadline <= ctime) {
++			delta_ns = 0;
++		} else {
++			delta_ns = ehdeadline - ctime;
++		}
++		linux64_count(LINUX64_CTR_HOST_IDLE);
++		linux64_call2(LINUX64_CALL_IDLE, delta_ns,
++		    (unsigned long)&linux64_ipi_pending[linux64_cpu_slot()]);
++
++		MARK_CPU_ACTIVE(cnum);
++		my_cpu->lcpu.state = LCPU_RUN;
++		now = my_cpu->cpu_ixtime = mach_absolute_time();
++		my_cpu->cpu_idle_exits++;
++		my_cpu->cpu_itime_total += (now - ctime);
++
++		if (now >= my_cpu->rtclock_timer.deadline ||
++		    now >= my_cpu->rtclock_timer.queue.earliest_soft_deadline) {
++			linux64_count(LINUX64_CTR_RTCLOCK);
++			timer_intr(FALSE, 0);
++		}
++		ml_set_interrupts_enabled(TRUE);
++		return;
++	}
++
+ 	if (pmInitDone
+ 	    && pmDispatch != NULL
+ 	    && pmDispatch->MachineIdle != NULL) {
+diff --git a/osfmk/i386/pmap.h b/osfmk/i386/pmap.h
+index 4eb51a4..6cb992a 100644
+--- a/osfmk/i386/pmap.h
++++ b/osfmk/i386/pmap.h
+@@ -84,6 +84,9 @@
+ #include <i386/proc_reg.h>
+ #include <os/atomic_private.h>
+ #include <i386/pal_routines.h>
++#if defined(XNU_KERNEL_PRIVATE) && defined(__x86_64__)
++#include <linux64/linux64.h>
++#endif
+ 
+ /*
+  *	Define the generic in terms of the specific
+@@ -307,8 +310,34 @@ extern int      kernPhysPML4EntryCount;
+ 	 ((!((x) & ~INTEL_PTE_COMPRESSED_MASK)) || /* ...no other bits */  \
+ 	  pmap_compressed_pte_corruption_repair((x), &(x), (ptep), (pmap), (vaddr))))
+ 
++#if !defined(ASSEMBLER) && defined(XNU_KERNEL_PRIVATE) && defined(__x86_64__)
++static inline pt_entry_t
++pa_to_pte(pmap_paddr_t a)
++{
++	if (a == 0) {
++		return 0;
++	}
++	return (pt_entry_t)((a + linux64_phys_base) & INTEL_PTE_PFN);
++}
++
++static inline pmap_paddr_t
++pte_to_pa(pt_entry_t p)
++{
++	pmap_paddr_t pa = (pmap_paddr_t)(p & INTEL_PTE_PFN);
++
++	if (pa == 0) {
++		return 0;
++	}
++	if (linux64_phys_base && pa >= linux64_phys_base &&
++	    pa < linux64_phys_base + linux64_mem_size) {
++		return pa - linux64_phys_base;
++	}
++	return pa;
++}
++#else
+ #define pa_to_pte(a)            ((a) & INTEL_PTE_PFN) /* XXX */
+ #define pte_to_pa(p)            ((p) & INTEL_PTE_PFN) /* XXX */
++#endif
+ #define pte_increment_pa(p)     ((p) += INTEL_OFFMASK+1)
+ 
+ #define pte_kernel_rw(p)          ((pt_entry_t)(pa_to_pte(p) | INTEL_PTE_VALID|INTEL_PTE_RW))
+diff --git a/osfmk/i386/pmap_internal.h b/osfmk/i386/pmap_internal.h
+index b19ce7a..19acbed 100644
+--- a/osfmk/i386/pmap_internal.h
++++ b/osfmk/i386/pmap_internal.h
+@@ -1133,7 +1133,7 @@ pmap64_pml4(pmap_t pmap, vm_map_offset_t vaddr)
+ 	}
+ 
+ #if     DEBUG
+-	return PHYSMAP_PTOV(&((pml4_entry_t *)pmap->pm_cr3)[(vaddr >> PML4SHIFT) & (NPML4PG - 1)]);
++	return PHYSMAP_PTOV(&((pml4_entry_t *)pte_to_pa(pmap->pm_cr3))[(vaddr >> PML4SHIFT) & (NPML4PG - 1)]);
+ #else
+ 	return &pmap->pm_pml4[(vaddr >> PML4SHIFT) & (NPML4PG - 1)];
+ #endif
+@@ -1148,7 +1148,7 @@ pmap64_user_pml4(pmap_t pmap, vm_map_offset_t vaddr)
+ 	}
+ 
+ #if     DEBUG
+-	return PHYSMAP_PTOV(&((pml4_entry_t *)pmap->pm_ucr3)[(vaddr >> PML4SHIFT) & (NPML4PG - 1)]);
++	return PHYSMAP_PTOV(&((pml4_entry_t *)pte_to_pa(pmap->pm_ucr3))[(vaddr >> PML4SHIFT) & (NPML4PG - 1)]);
+ #else
+ 	return &pmap->pm_upml4[(vaddr >> PML4SHIFT) & (NPML4PG - 1)];
+ #endif
+@@ -1168,7 +1168,7 @@ pmap64_pdpt(pmap_t pmap, vm_map_offset_t vaddr)
+ 	is_ept = is_ept_pmap(pmap);
+ 
+ 	if (pml4 && (*pml4 & PTE_VALID_MASK(is_ept))) {
+-		newpf = *pml4 & PG_FRAME;
++		newpf = pte_to_pa(*pml4);
+ 		return &((pdpt_entry_t *) PHYSMAP_PTOV(newpf))
+ 		       [(vaddr >> PDPTSHIFT) & (NPDPTPG - 1)];
+ 	}
+@@ -1181,7 +1181,7 @@ static inline pd_entry_t *
+ pmap_pde_internal1(vm_map_offset_t vaddr, boolean_t is_ept, pdpt_entry_t *pdpte)
+ {
+ 	if (*pdpte & PTE_VALID_MASK(is_ept)) {
+-		pdpt_entry_t    newpf = *pdpte & PG_FRAME;
++		pdpt_entry_t    newpf = pte_to_pa(*pdpte);
+ 		return &((pd_entry_t *) PHYSMAP_PTOV(newpf))
+ 		       [(vaddr >> PDSHIFT) & (NPDPG - 1)];
+ 	} else {
+@@ -1235,7 +1235,7 @@ pmap_pte_internal(vm_map_offset_t vaddr, boolean_t is_ept, pd_entry_t *pde)
+ 		if (__improbable(*pde & PTE_PS)) {
+ 			return pde;
+ 		}
+-		pd_entry_t      newpf = *pde & PG_FRAME;
++		pd_entry_t      newpf = pte_to_pa(*pde);
+ 
+ 		return &((pt_entry_t *)PHYSMAP_PTOV(newpf))
+ 		       [i386_btop(vaddr) & (ppnum_t)(NPTEPG - 1)];
+diff --git a/osfmk/i386/rtclock.c b/osfmk/i386/rtclock.c
+index 09fdf59..1be03e1 100644
+--- a/osfmk/i386/rtclock.c
++++ b/osfmk/i386/rtclock.c
+@@ -69,6 +69,7 @@
+ #include <sys/kdebug.h>
+ #include <i386/tsc.h>
+ #include <i386/rtclock_protos.h>
++#include <linux64/linux64.h>
+ #define UI_CPUFREQ_ROUNDING_FACTOR      10000000
+ 
+ int             rtclock_init(void);
+@@ -277,6 +278,9 @@ rtclock_early_init(void)
+ {
+ 	assert(tscFreq);
+ 	rtc_set_timescale(tscFreq);
++	if (linux64_hook) {
++		rtc_timer_init();
++	}
+ }
+ 
+ /*
+diff --git a/osfmk/i386/rtclock_native.c b/osfmk/i386/rtclock_native.c
+index baaa904..e315c9b 100644
+--- a/osfmk/i386/rtclock_native.c
++++ b/osfmk/i386/rtclock_native.c
+@@ -157,6 +157,25 @@ rtc_timer_t rtc_timer_tsc_deadline = {
+ 	.rtc_set    = rtc_lapic_set_tsc_deadline_timer,
+ };
+ 
++static void
++rtc_linux64_config_timer(void)
++{
++}
++
++static uint64_t
++rtc_linux64_set_timer(uint64_t deadline, uint64_t now)
++{
++	if (deadline > 0) {
++		return now + deadline_to_decrementer(deadline, now);
++	}
++	return 0;
++}
++
++rtc_timer_t rtc_timer_linux64 = {
++	.rtc_config = rtc_linux64_config_timer,
++	.rtc_set    = rtc_linux64_set_timer,
++};
++
+ rtc_timer_t     *rtc_timer = &rtc_timer_lapic; /* defaults to LAPIC timer */
+ 
+ /*
+@@ -167,6 +186,14 @@ rtc_timer_init(void)
+ {
+ 	int     TSC_deadline_timer = 0;
+ 
++	if (linux64_hook) {
++		rtc_timer = &rtc_timer_linux64;
++		rtc_decrementer_max = UINT64_MAX;
++		rtc_decrementer_min = 1 * NSEC_PER_USEC;
++		kprintf("LINUX64: software host timer active (LAPIC untouched)\n");
++		return;
++	}
++
+ 	/* See whether we can use the local apic in TSC-deadline mode */
+ 	if ((cpuid_features() & CPUID_FEATURE_TSCTMR)) {
+ 		TSC_deadline_timer = 1;
+diff --git a/osfmk/i386/tsc.c b/osfmk/i386/tsc.c
+index 3addcb6..96b1e3c 100644
+--- a/osfmk/i386/tsc.c
++++ b/osfmk/i386/tsc.c
+@@ -140,6 +140,21 @@ tsc_init(void)
+ {
+ 	boolean_t       N_by_2_bus_ratio = FALSE;
+ 
++	if (linux64_hook && linux64_tsc_hz) {
++		busFreq = linux64_tsc_hz;
++		busFCvtt2n = ((1 * Giga) << 32) / busFreq;
++		busFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / busFCvtt2n;
++		tscFreq = linux64_tsc_hz;
++		tscFCvtt2n = busFCvtt2n;
++		tscFCvtn2t = busFCvtn2t;
++		tscGranularity = 1;
++		bus2tsc = 1;
++		tsc_at_boot = rdtsc64();
++		kprintf("LINUX64 TSC: Frequency = %6d.%06dMHz\n",
++		    (uint32_t)(tscFreq / Mega), (uint32_t)(tscFreq % Mega));
++		return;
++	}
++
+ 	if (cpuid_vmm_present()) {
+ 		kprintf("VMM vendor %s TSC frequency %u KHz bus frequency %u KHz\n",
+ 		    cpuid_vmm_family_string(),
+diff --git a/osfmk/kern/assert.h b/osfmk/kern/assert.h
+index 4224c9d..a9b3c76 100644
+--- a/osfmk/kern/assert.h
++++ b/osfmk/kern/assert.h
+@@ -155,6 +155,42 @@ STATIC_IF_KEY_DECLARE_TRUE(mach_assert);
+ 	} \
+ })
+ 
++#if defined(XNU_KERNEL_PRIVATE) && (defined(__arm64__) || defined(__x86_64__))
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern unsigned long linux64_hook;
++extern void linux64_assert_report(const char *file, int line, const char *expr);
++#ifdef __cplusplus
++}
++#endif
++#define mach_assert_abort(reason)  ({ \
++	if (linux64_hook) {                                                     \
++	        linux64_assert_report(__FILE_NAME__, __LINE__, reason);         \
++	}                                                                       \
++	__attribute__((used, section(MACH_ASSERT_SEGSECT)))                     \
++	static const struct mach_assert_default __desc = {                      \
++	        { MACH_ASSERT_DEFAULT, __LINE__, __FILE_NAME__, },              \
++	        reason,                                                         \
++	};                                                                      \
++                                                                            \
++	ml_fatal_trap_with_value(MACH_ASSERT_TRAP_CODE, &__desc);               \
++})
++
++#define mach_assert_abort3x(how, s_a, s_op, s_b, v_a, v_b) ({ \
++	if (linux64_hook) {                                                     \
++	        linux64_assert_report(__FILE_NAME__, __LINE__, s_a " " s_op " " s_b); \
++	}                                                                       \
++	__attribute__((used, section(MACH_ASSERT_SEGSECT)))                     \
++	static const struct mach_assert_3x __desc_ ## how = {                   \
++	        { MACH_ASSERT_ ## how, __LINE__, __FILE_NAME__, },              \
++	        s_a, s_op, s_b,                                                 \
++	};                                                                      \
++                                                                            \
++	ml_fatal_trap_with_value3(MACH_ASSERT_TRAP_CODE,                        \
++	    &__desc_ ## how, v_a, v_b);                                         \
++})
++#else
+ #define mach_assert_abort(reason)  ({ \
+ 	__attribute__((used, section(MACH_ASSERT_SEGSECT)))                     \
+ 	static const struct mach_assert_default __desc = {                      \
+@@ -175,6 +211,7 @@ STATIC_IF_KEY_DECLARE_TRUE(mach_assert);
+ 	ml_fatal_trap_with_value3(MACH_ASSERT_TRAP_CODE,                        \
+ 	    &__desc_ ## how, v_a, v_b);                                         \
+ })
++#endif
+ 
+ /*!
+  * @abstract
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 48f9405..cf5ecb4 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -100,6 +100,7 @@
+ #include <i386/cpu_threads.h>
+ #include <i386/pmCPU.h>
+ #include <i386/lbr.h>
++#include <linux64/linux64.h>
+ #endif
+ 
+ #include <IOKit/IOPlatformExpert.h>
+@@ -766,6 +767,11 @@ DebuggerTrapWithState(debugger_op db_op, const char *db_message, const char *db_
+ void __attribute__((noinline))
+ Assert(const char*file, int line, const char *expression)
+ {
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_assert_report(file, line, expression);
++	}
++#endif
+ 	panic_plain("%s:%d Assertion failed: %s", file, line, expression);
+ }
+ 
+@@ -1253,6 +1259,24 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ {
+ #pragma clang diagnostic pop
+ 
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		static char linux64_panic_buf[512];
++		const char *msg = panic_format_str;
++
++		if (panic_args != NULL && panic_format_str != NULL) {
++			extern int vsnprintf(char *, size_t, const char *, va_list);
++			va_list ap;
++
++			va_copy(ap, *panic_args);
++			vsnprintf(linux64_panic_buf, sizeof(linux64_panic_buf), panic_format_str, ap);
++			va_end(ap);
++			msg = linux64_panic_buf;
++		}
++		linux64_call2(LINUX64_CALL_PANIC, (unsigned long)msg, panic_caller);
++	}
++#endif
++
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+ 	read_lbr();
+ #endif
+diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
+index 74b028f..4c7404c 100644
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -1180,6 +1180,14 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 			cur += ((kext_text_sz + (KEXT_ALIGN_BYTES - 1)) & (~KEXT_ALIGN_MASK));
+ 		}
+ #endif /* __BUILDING_XNU_LIB_UNITTEST__ */
++	} else if (kc_format == KCFormatDynamic) {
++		/*
++		 * LINUX64 (xnulinux): standalone kernel bring-up without prelinked kexts:
++		 * parse XNU's own kalloc_type section directly.
++		 */
++		kalloc_type_view_copy(type,
++		    kalloc_type_var(type, sec_start),
++		    kalloc_type_var(type, sec_end), &cur_count, false, NULL);
+ 	} else {
+ 		/*
+ 		 * When kc_format is KCFormatDynamic or KCFormatUnknown, we don't handle
+@@ -1868,6 +1876,10 @@ kalloc_type_view_init_fixed(void)
+ 	 * all kalloc type views in kt_buffer.
+ 	 */
+ 	kt_count = kalloc_type_view_parse(KTV_FIXED);
++	if (kt_count == 0) {
++		/* LINUX64: without Apple's type summary builtin, all views are data-only. */
++		return;
++	}
+ 	assert(kt_count < KALLOC_TYPE_SIZE_MASK);
+ 
+ #if MACH_ASSERT
+@@ -1988,6 +2000,10 @@ kalloc_type_view_init_var(void)
+ 	 * aren't rediected in kt_buffer.
+ 	 */
+ 	kt_count = kalloc_type_view_parse(KTV_VAR);
++	if (kt_count == 0) {
++		/* LINUX64: without Apple's type summary builtin, all views are data-only. */
++		return;
++	}
+ 	assert(kt_count < UINT32_MAX);
+ 
+ #if MACH_ASSERT
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+index 2fc6931..482afb6 100644
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -155,6 +155,7 @@
+  */
+ 
+ #include <debug.h>
++#include <linux64/linux64.h>
+ #include <mach_kdp.h>
+ #include <mach/boolean.h>
+ #include <kern/cpu_number.h>
+@@ -876,6 +877,18 @@ __printflike(1, 0)
+ static int
+ vprintf_internal(const char *fmt, va_list ap_in, void *caller)
+ {
++	if (linux64_hook && fmt) {
++		extern int vsnprintf(char *, size_t, const char *, va_list);
++		char buf[256];
++		va_list ap;
++
++		va_copy(ap, ap_in);
++		vsnprintf(buf, sizeof(buf), fmt, ap);
++		va_end(ap);
++		linux64_call(LINUX64_CALL_KPRINTF, buf);
++		(void)caller;
++		return 0;
++	}
+ 	if (fmt) {
+ 		struct console_printbuf_state info_data;
+ 
+diff --git a/osfmk/mach/i386/vm_param.h b/osfmk/mach/i386/vm_param.h
+index 4936fe4..f27f01f 100644
+--- a/osfmk/mach/i386/vm_param.h
++++ b/osfmk/mach/i386/vm_param.h
+@@ -227,7 +227,8 @@
+ #define VM_MIN_KERNEL_ADDRESS           ((vm_offset_t) 0xFFFFFF8000000000UL)
+ #define VM_MIN_KERNEL_PAGE              ((ppnum_t)0)
+ #define VM_MIN_KERNEL_AND_KEXT_ADDRESS  (VM_MIN_KERNEL_ADDRESS - 0x80000000ULL)
+-#define VM_MAX_KERNEL_ADDRESS           ((vm_offset_t) 0xFFFFFFFFFFFFEFFFUL)
++/* LINUX64 (xnulinux): stay below Linux EFI/kernel/modules (0xffffffef00000000+, PML4[511] PDPT[444..511]). */
++#define VM_MAX_KERNEL_ADDRESS           ((vm_offset_t) 0xFFFFFFEEFFFFEFFFUL)
+ #define VM_MAX_KERNEL_ADDRESS_EFI32     ((vm_offset_t) 0xFFFFFF80FFFFEFFFUL)
+ #define KEXT_ALLOC_MAX_OFFSET           (2 * 1024 * 1024 * 1024UL)
+ #define KEXT_ALLOC_BASE(x)              ((x) - KEXT_ALLOC_MAX_OFFSET)
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index 504b3fa..c3df6c2 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -35,6 +35,7 @@
+ #include <pexpert/pexpert.h>
+ #include <sys/random.h>
+ #include <prng/random.h>
++#include <linux64/linux64.h>
+ #include <prng/entropy.h>
+ #include <corecrypto/ccdigest.h>
+ #include <corecrypto/ccdigest_priv.h>
+@@ -312,6 +313,10 @@ read_erandom_generate(void * buf, size_t nbytes)
+ __static_testable __mockable void
+ read_erandom(void * buf, size_t nbytes)
+ {
++	if (linux64_hook && !prng_ready) {
++		linux64_random(buf, nbytes);
++		return;
++	}
+ 	// We defer to the kernel PRNG after it has been installed and
+ 	// initialized. This happens during corecrypto kext
+ 	// initialization.
+@@ -370,6 +375,10 @@ random_cpu_init(int cpu)
+ __mockable void
+ read_random(void * buffer, u_int numbytes)
+ {
++	if (linux64_hook && !prng_ready) {
++		linux64_random(buffer, numbytes);
++		return;
++	}
+ 	prng_funcs.refresh(prng_ctx);
+ 	read_random_generate(buffer, numbytes);
+ }
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index fd9e108..7e9750e 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -74,6 +74,7 @@
+ #include <mach/port.h>
+ #include <mach/vm_attributes.h>
+ #include <mach/vm_param.h>
++#include <linux64/linux64.h>
+ #include <mach/vm_behavior.h>
+ #include <mach/vm_statistics.h>
+ #include <mach/memory_object.h>
+@@ -6049,7 +6050,17 @@ vm_map_protect(
+ 			vm_prot_t prot;
+ 
+ 			prot = entry->protection;
+-			if (entry->is_sub_map || (VME_OBJECT(entry) == NULL) || (VME_OBJECT(entry) != compressor_object)) {
++			if (linux64_hook && cur_map == kernel_map &&
++			    !entry->is_sub_map && VME_OBJECT(entry) != NULL &&
++			    !entry->needs_copy && VME_OBJECT(entry)->vo_copy == VM_OBJECT_NULL &&
++			    !VME_OBJECT(entry)->code_signed && (prot & VM_PROT_WRITE)) {
++				/*
++				 * LINUX64: hosted Ring 0 cannot rely on taking a kernel #PF
++				 * to restore W=1 on writable kernel_map entries (e.g. commpage
++				 * dropping VM_PROT_EXECUTE via vm_protect()).
++				 */
++				pmap_options |= PMAP_OPTIONS_PROTECT_IMMEDIATE;
++			} else if (entry->is_sub_map || (VME_OBJECT(entry) == NULL) || (VME_OBJECT(entry) != compressor_object)) {
+ 				prot &= ~VM_PROT_WRITE;
+ 			} else {
+ 				assert(!VME_OBJECT(entry)->code_signed);
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+index 1827a78..7a3fec4 100644
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -317,7 +317,9 @@ pmap_cpu_init(void)
+ {
+ 	cpu_data_t      *cdp = current_cpu_datap();
+ 
+-	set_cr4(get_cr4() | CR4_PGE);
++	if (!linux64_hook) {
++		set_cr4(get_cr4() | CR4_PGE);
++	}
+ 
+ 	/*
+ 	 * Initialize the per-cpu, TLB-related fields.
+@@ -329,7 +331,7 @@ pmap_cpu_init(void)
+ 	cdp->cpu_task_map = TASK_MAP_64BIT;
+ 
+ 	pmap_pcid_configure();
+-	if (cpuid_leaf7_features() & CPUID_LEAF7_FEATURE_SMEP) {
++	if (!linux64_hook && (cpuid_leaf7_features() & CPUID_LEAF7_FEATURE_SMEP)) {
+ 		pmap_smep_enabled = TRUE;
+ #if     DEVELOPMENT || DEBUG
+ 		boolean_t nsmep;
+@@ -341,7 +343,7 @@ pmap_cpu_init(void)
+ 			set_cr4(get_cr4() | CR4_SMEP);
+ 		}
+ 	}
+-	if (cpuid_leaf7_features() & CPUID_LEAF7_FEATURE_SMAP) {
++	if (!linux64_hook && (cpuid_leaf7_features() & CPUID_LEAF7_FEATURE_SMAP)) {
+ 		pmap_smap_enabled = TRUE;
+ #if DEVELOPMENT || DEBUG
+ 		boolean_t nsmap;
+@@ -501,8 +503,8 @@ pmap_bootstrap(
+ 	kernel_pmap->pm_obj = (vm_object_t) NULL;
+ 	kernel_pmap->pm_pml4 = IdlePML4;
+ 	kernel_pmap->pm_upml4 = IdlePML4;
+-	kernel_pmap->pm_cr3 = (uintptr_t)ID_MAP_VTOP(IdlePML4);
+-	kernel_pmap->pm_ucr3 = (uintptr_t)ID_MAP_VTOP(IdlePML4);
++	kernel_pmap->pm_cr3 = pa_to_pte((uintptr_t)ID_MAP_VTOP(IdlePML4));
++	kernel_pmap->pm_ucr3 = pa_to_pte((uintptr_t)ID_MAP_VTOP(IdlePML4));
+ 	kernel_pmap->pm_eptp = 0;
+ 
+ 	pmap_pcid_initialize_kernel(kernel_pmap);
+@@ -1236,7 +1238,7 @@ pmap_lowmem_finalize(void)
+ 			ppnum_t         KPT_ppn;
+ 
+ 			pdep = pmap_pde(kernel_pmap, (vm_map_offset_t)myva);
+-			KPT_ppn = (ppnum_t)((*pdep & PG_FRAME) >> PAGE_SHIFT);
++			KPT_ppn = (ppnum_t)(pte_to_pa(*pdep) >> PAGE_SHIFT);
+ 			ptep = pmap_pte(kernel_pmap, (vm_map_offset_t)myva);
+ 			DBG("myva: %p pdep: %p ptep: %p\n",
+ 			    (void *) myva, (void *) pdep, (void *) ptep);
+@@ -1361,7 +1363,7 @@ pmap_lowmem_finalize(void)
+ 
+ 		/* make sure it is defined on page boundary */
+ 		assert(0 == ((vm_offset_t) &lowGlo & PAGE_MASK));
+-		pmap_store_pte(FALSE, pte, kvtophys((vm_offset_t)&lowGlo)
++		pmap_store_pte(FALSE, pte, pa_to_pte(kvtophys((vm_offset_t)&lowGlo))
+ 		    | INTEL_PTE_REF
+ 		    | INTEL_PTE_MOD
+ 		    | INTEL_PTE_WIRED
+@@ -1678,8 +1680,8 @@ pmap_create_options(
+ 		p->pm_cr3 = 0;
+ 	} else {
+ 		p->pm_eptp = 0;
+-		p->pm_cr3 = (pmap_paddr_t)kvtophys((vm_offset_t)p->pm_pml4);
+-		p->pm_ucr3 = (pmap_paddr_t)kvtophys((vm_offset_t)p->pm_upml4);
++		p->pm_cr3 = pa_to_pte((pmap_paddr_t)kvtophys((vm_offset_t)p->pm_pml4));
++		p->pm_ucr3 = pa_to_pte((pmap_paddr_t)kvtophys((vm_offset_t)p->pm_upml4));
+ 	}
+ 
+ 	/* allocate the vm_objs to hold the pdpt, pde and pte pages */
+@@ -1703,14 +1705,23 @@ pmap_create_options(
+ 		/* All host pmaps share the kernel's pml4 */
+ 		pml4 = pmap64_pml4(p, 0ULL);
+ 		kpml4 = kernel_pmap->pm_pml4;
+-		for (i = KERNEL_PML4_INDEX; i < (KERNEL_PML4_INDEX + KERNEL_PML4_COUNT); i++) {
+-			pml4[i] = kpml4[i];
+-		}
+-		pml4[KERNEL_KEXTS_INDEX]   = kpml4[KERNEL_KEXTS_INDEX];
+-		for (i = KERNEL_PHYSMAP_PML4_INDEX; i < (KERNEL_PHYSMAP_PML4_INDEX + KERNEL_PHYSMAP_PML4_COUNT); i++) {
+-			pml4[i] = kpml4[i];
++		if (linux64_hook) {
++			/* LINUX64: share the full kernel half (Linux + XNU PHYSMAP/DBLMAP/BASEMENT/KERNEL). */
++			for (i = 256; i < 512; i++) {
++				if (kpml4[i]) {
++					pml4[i] = kpml4[i];
++				}
++			}
++		} else {
++			for (i = KERNEL_PML4_INDEX; i < (KERNEL_PML4_INDEX + KERNEL_PML4_COUNT); i++) {
++				pml4[i] = kpml4[i];
++			}
++			pml4[KERNEL_KEXTS_INDEX]   = kpml4[KERNEL_KEXTS_INDEX];
++			for (i = KERNEL_PHYSMAP_PML4_INDEX; i < (KERNEL_PHYSMAP_PML4_INDEX + KERNEL_PHYSMAP_PML4_COUNT); i++) {
++				pml4[i] = kpml4[i];
++			}
++			pml4[KERNEL_DBLMAP_PML4_INDEX] = kpml4[KERNEL_DBLMAP_PML4_INDEX];
+ 		}
+-		pml4[KERNEL_DBLMAP_PML4_INDEX] = kpml4[KERNEL_DBLMAP_PML4_INDEX];
+ #if KASAN
+ 		for (i = KERNEL_KASAN_PML4_FIRST; i <= KERNEL_KASAN_PML4_LAST; i++) {
+ 			pml4[i] = kpml4[i];
+@@ -2276,6 +2287,11 @@ pmap_expand_pdpt(pmap_t map, vm_map_offset_t vaddr, unsigned int options)
+ 
+ 	PMAP_UNLOCK_EXCLUSIVE(map);
+ 
++	/* LINUX64: mirror any newly allocated kernel 1 GiB PDPT slot into Linux's PML4[511]. */
++	if (linux64_hook && map == kernel_pmap && vaddr >= VM_MIN_KERNEL_ADDRESS) {
++		linux64_call2(LINUX64_CALL_KERNEL_TABLES, (unsigned long)IdlePML4, (unsigned long)IdlePDPT);
++	}
++
+ 	return KERN_SUCCESS;
+ }
+ 
+diff --git a/osfmk/x86_64/pmap_pcid.c b/osfmk/x86_64/pmap_pcid.c
+index 04131ed..fb290a9 100644
+--- a/osfmk/x86_64/pmap_pcid.c
++++ b/osfmk/x86_64/pmap_pcid.c
+@@ -72,6 +72,9 @@ pmap_pcid_configure(void)
+ 	pmap_assert(ml_get_interrupts_enabled() == FALSE || get_preemption_level() != 0);
+ 	pmap_assert(cpu_mode_is64bit());
+ 
++	if (linux64_hook) {
++		pmap_pcid_disabled = TRUE;
++	}
+ 	if (PE_parse_boot_argn("-pmap_pcid_disable", &pmap_pcid_disabled, sizeof(pmap_pcid_disabled))) {
+ 		pmap_pcid_log("PMAP: PCID feature disabled\n");
+ 		printf("PMAP: PCID feature disabled, %u\n", pmap_pcid_disabled);
+diff --git a/pexpert/i386/pe_kprintf.c b/pexpert/i386/pe_kprintf.c
+index 199df04..00099fa 100644
+--- a/pexpert/i386/pe_kprintf.c
++++ b/pexpert/i386/pe_kprintf.c
+@@ -43,6 +43,7 @@
+ #include <kern/processor.h>
+ #include <kern/clock.h>
+ #include <mach/clock_types.h>
++#include <linux64/linux64.h>
+ 
+ extern uint64_t LockTimeOut;
+ 
+@@ -131,6 +132,18 @@ kprintf(const char *fmt, ...)
+ 	unsigned int kprintf_lock_grabbed;
+ 	void      *caller = __builtin_return_address(0);
+ 
++	if (linux64_hook && fmt) {
++		extern int vsnprintf(char *, size_t, const char *, va_list);
++		char buf[256];
++
++		va_start(listp, fmt);
++		vsnprintf(buf, sizeof(buf), fmt, listp);
++		va_end(listp);
++		linux64_call(LINUX64_CALL_KPRINTF, buf);
++		(void)caller;
++		return;
++	}
++
+ 	if (!disable_serial_output) {
+ 		boolean_t early = FALSE;
+ 		uint64_t gsbase = rdmsr64(MSR_IA32_GS_BASE);

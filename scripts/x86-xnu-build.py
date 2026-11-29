@@ -54,6 +54,13 @@ def prepare_tree():
             rev = subprocess.run(["git", "-C", str(TREE), "apply", "--reverse", "--check", str(p)], capture_output=True)
             if rev.returncode != 0:
                 run(["git", "-C", TREE, "apply", p])
+    # Copy shared LINUX64 headers into EXTERNAL_HEADERS/linux64 so every XNU component can #include <linux64/linux64.h>.
+    l64_dst = TREE / "EXTERNAL_HEADERS/linux64"
+    l64_dst.mkdir(parents=True, exist_ok=True)
+    for hdr in (ROOT / "xnu-patches/include").glob("linux64*.h"):
+        dst = l64_dst / hdr.name
+        if not dst.exists() or dst.read_bytes() != hdr.read_bytes():
+            shutil.copy2(hdr, dst)
     # Fix decomment EOF char signedness just in case.
     decomment = TREE / "SETUP/decomment/decomment.c"
     txt = decomment.read_text()

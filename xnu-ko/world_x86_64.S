@@ -14,53 +14,69 @@
 	movq	(\reg, %rcx, 8), \reg
 .endm
 
-/* Switch CR3 / GSBASE / FSBASE from Linux to XNU (when configured). %r11 = &world; clobbers %rax. */
+/*
+ * Switch CR3 / GSBASE / FSBASE from Linux to XNU. %r11 = &world; clobbers %rax, %rcx.
+ * Hardware IF remains 0 (masked) while in XNU kernel mode.
+ */
 .macro TO_XNU_STATE
 	movq	%cr3, %rax
-	movq	%rax, 120(%r11)
-	rdgsbase %rax
-	movq	%rax, 136(%r11)
-	rdfsbase %rax
-	movq	%rax, 152(%r11)
-	movq	128(%r11), %rax
-	testq	%rax, %rax
+	movq	%rax, 120(%r11)		/* linux_cr3 */
+	rdgsbase %rcx
+	movq	%rcx, 136(%r11)		/* linux_gsbase */
+	rdfsbase %rcx
+	movq	%rcx, 152(%r11)		/* linux_fsbase */
+
+	movq	128(%r11), %rcx		/* xnu_cr3 */
+	testq	%rcx, %rcx
 	jz	101f
-	movq	%rax, %cr3
+	cmpq	%rax, %rcx
+	je	101f
+	movq	%rcx, %cr3
 101:
-	movq	144(%r11), %rax
+	movq	144(%r11), %rax		/* xnu_gsbase */
 	testq	%rax, %rax
 	jz	102f
 	wrgsbase %rax
 102:
-	movq	160(%r11), %rax
+	movq	160(%r11), %rax		/* xnu_fsbase */
 	testq	%rax, %rax
 	jz	103f
 	wrfsbase %rax
 103:
 .endm
 
-/* Switch CR3 / GSBASE / FSBASE from XNU back to Linux. %r11 = &world; clobbers %rax. */
+/*
+ * Switch CR3 / GSBASE / FSBASE from XNU back to Linux. %r11 = &world; clobbers %rax, %rcx.
+ * Always captures the live XNU CR3/GSBASE/FSBASE (even if XNU switched them itself via
+ * set_cr3_raw or wrgsbase) and restores Linux's exact state.
+ */
 .macro TO_LINUX_STATE
-	movq	128(%r11), %rax
-	testq	%rax, %rax
-	jz	201f
+	pushfq
+	popq	%rax
+	movq	%rax, 184(%r11)		/* xnu_rflags */
+	cli
+
 	movq	%cr3, %rax
-	movq	%rax, 128(%r11)
-	movq	120(%r11), %rax
-	movq	%rax, %cr3
+	movq	%rax, 128(%r11)		/* save live xnu_cr3 */
+	movq	120(%r11), %rcx		/* linux_cr3 */
+	cmpq	%rax, %rcx
+	je	201f
+	movq	%rcx, %cr3
 201:
-	movq	144(%r11), %rax
-	testq	%rax, %rax
-	jz	202f
 	rdgsbase %rax
-	movq	%rax, 144(%r11)
-	movq	136(%r11), %rax
-	wrgsbase %rax
+	movq	%rax, 144(%r11)		/* save live xnu_gsbase */
+	movq	136(%r11), %rcx		/* linux_gsbase */
+	cmpq	%rax, %rcx
+	je	202f
+	wrgsbase %rcx
 202:
 	rdfsbase %rax
-	movq	%rax, 160(%r11)
-	movq	152(%r11), %rax
-	wrfsbase %rax
+	movq	%rax, 160(%r11)		/* save live xnu_fsbase */
+	movq	152(%r11), %rcx		/* linux_fsbase */
+	cmpq	%rax, %rcx
+	je	203f
+	wrfsbase %rcx
+203:
 .endm
 
 	.text
@@ -163,7 +179,25 @@ xnu_world_upcall:
 
 	TO_LINUX_STATE
 
+	/*
+	 * If XNU has already pivoted onto its own stack (inside [0xffffff8000000000, 0xffffffee00000000)),
+	 * switch back to Linux's saved kernel stack (48(%r11) - 8) so fki_leave/schedule/printk run
+	 * on Linux's task stack. If XNU is still on Linux's stack (early boot before x86_init_wrapper),
+	 * stay below XNU's live frames on that stack.
+	 */
+	movq	112(%r11), %rax
+	movabsq	$0xffffff8000000000, %rcx
+	cmpq	%rcx, %rax
+	jb	301f
+	movabsq	$0xffffffee00000000, %rcx
+	cmpq	%rcx, %rax
+	jae	301f
+	movq	48(%r11), %rsp
+	subq	$8, %rsp		/* orig_rsp is 8 mod 16 -> 16-byte aligned */
+	jmp	302f
+301:
 	andq	$-16, %rsp		/* guarantee 16-byte stack alignment for C */
+302:
 	movq	%r12, %rdi
 	movq	%r13, %rsi
 	movq	%r14, %rdx

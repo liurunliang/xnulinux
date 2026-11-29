@@ -6,12 +6,15 @@
  * mode=1 (M1): load, relocate/slide an x86_64 Mach-O XNU image, enter the XNU world
  *              through xnu_world_call(), invoke _strlen(_version) and _crc32(0, _version, len),
  *              and optionally verify an xnu_world_upcall() roundtrip.
- * mode=3 (M2b): map contiguous DRAM into Linux PML4[511] PDPT[0..443] (0xffffff8000000000+)
- *               at XNU's link address and prepare x86_64 boot_args (work in progress).
+ * mode=3 (M1-win): map contiguous DRAM into Linux PML4[511] PDPT[0] at XNU's unmodified
+ *                  link address (0xffffff8000100000+, slide=0) and run the M1 checks.
+ * mode=4 (M2): build x86_64 boot_args + EFI memory map + Apple DeviceTree in carve-out DRAM,
+ *              wire _linux64_* globals, and boot XNU via _linux64_i386_init().
  */
 #include <linux/module.h>
 #include "../fki-ko/fki.h"
 #include "xrt.h"
+#include "adt.h"
 #include "macho.h"
 #include "world_x86_64.h"
 #include "../xnu-patches/include/linux64_abi.h"
@@ -20,10 +23,18 @@ static char *image = "xnu/kernel.macho";
 module_param(image, charp, 0444);
 static int mode = 1;
 module_param(mode, int, 0444);
-static int ram_mb = 256;
+static int ram_mb = 512;
 module_param(ram_mb, int, 0444);
 static int cpus = 1;
 module_param(cpus, int, 0444);
+static int kmax = 0;
+module_param(kmax, int, 0444);
+static int idle_max = 64;
+module_param(idle_max, int, 0444);
+static int assert_fatal = 1;
+module_param(assert_fatal, int, 0444);
+static char *boot_args = "debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=1 startup_debug=1";
+module_param(boot_args, charp, 0444);
 
 #define XNU_MAX_CPUS LINUX64_MAX_CPUS
 struct xnu_world_x86 xnu_W;
@@ -36,13 +47,112 @@ static unsigned long long *window_slot, *window_pdpt;
 static unsigned char window_owned[512];
 static void *blob;
 static unsigned long upcall_count;
+static unsigned long kcount;
+static unsigned long idle_count;
+static int tables_installed;
+static u64_t diag_boot_args_va;
+static u64_t diag_version_va;
+static u64_t diag_macho_va;
 
 /* XNU x86_64 kernel window inside Linux PML4[511]: PDPT[0..443] (444 GiB, below EFI at 0xffffffef00000000). */
-#define XNU_X86_VA_LO  0xffffff8000000000ULL
-#define XNU_X86_VA_HI  0xffffffee00000000ULL
+#define XNU_X86_VA_LO     0xffffff8000000000ULL
+#define XNU_X86_VA_HI     0xffffffee00000000ULL
 #define XNU_X86_PDPT_LAST 443
 
+/* ---- x86_64 XNU boot_args / EFI memory map (pexpert/pexpert/i386/boot.h) ---- */
+
+enum {
+	XNU_EFI_RESERVED_MEM      = 0,
+	XNU_EFI_CONVENTIONAL_MEM  = 7,
+};
+
+struct xnu_efi_mem_range {
+	unsigned int Type;
+	unsigned int Pad;
+	u64_t PhysicalStart;
+	u64_t VirtualStart;
+	u64_t NumberOfPages;
+	u64_t Attribute;
+};
+_Static_assert(sizeof(struct xnu_efi_mem_range) == 40, "EfiMemoryRange size");
+
+struct xnu_boot_video_v1 {
+	unsigned int v_baseAddr;
+	unsigned int v_display;
+	unsigned int v_rowBytes;
+	unsigned int v_width;
+	unsigned int v_height;
+	unsigned int v_depth;
+};
+
+struct xnu_boot_video {
+	unsigned int v_display;
+	unsigned int v_rowBytes;
+	unsigned int v_width;
+	unsigned int v_height;
+	unsigned int v_depth;
+	unsigned char v_rotate;
+	unsigned char v_resv_byte[3];
+	unsigned int v_resv[6];
+	u64_t v_baseAddr;
+};
+_Static_assert(sizeof(struct xnu_boot_video) == 56, "Boot_Video size");
+
+struct xnu_boot_args_x86 {
+	unsigned short Revision;
+	unsigned short Version;
+	unsigned char efiMode;
+	unsigned char debugMode;
+	unsigned short flags;
+	char CommandLine[1024];
+	unsigned int MemoryMap;
+	unsigned int MemoryMapSize;
+	unsigned int MemoryMapDescriptorSize;
+	unsigned int MemoryMapDescriptorVersion;
+	struct xnu_boot_video_v1 VideoV1;
+	unsigned int deviceTreeP;
+	unsigned int deviceTreeLength;
+	unsigned int kaddr;
+	unsigned int ksize;
+	unsigned int efiRuntimeServicesPageStart;
+	unsigned int efiRuntimeServicesPageCount;
+	u64_t efiRuntimeServicesVirtualPageStart;
+	unsigned int efiSystemTable;
+	unsigned int kslide;
+	unsigned int performanceDataStart;
+	unsigned int performanceDataSize;
+	unsigned int keyStoreDataStart;
+	unsigned int keyStoreDataSize;
+	u64_t bootMemStart;
+	u64_t bootMemSize;
+	u64_t PhysicalMemorySize;
+	u64_t FSBFrequency;
+	u64_t pciConfigSpaceBaseAddress;
+	unsigned int pciConfigSpaceStartBusNumber;
+	unsigned int pciConfigSpaceEndBusNumber;
+	unsigned int csrActiveConfig;
+	unsigned int csrCapabilities;
+	unsigned int boot_SMC_plimit;
+	unsigned short bootProgressMeterStart;
+	unsigned short bootProgressMeterEnd;
+	struct xnu_boot_video Video;
+	unsigned int apfsDataStart;
+	unsigned int apfsDataSize;
+	u64_t KC_hdrs_vaddr;
+	u64_t arvRootHashStart;
+	u64_t arvRootHashSize;
+	u64_t arvManifestStart;
+	u64_t arvManifestSize;
+	u64_t bsARVRootHashStart;
+	u64_t bsARVRootHashSize;
+	u64_t bsARVManifestStart;
+	u64_t bsARVManifestSize;
+	unsigned int __reserved4[692];
+};
+_Static_assert(sizeof(struct xnu_boot_args_x86) == 4096, "x86_64 boot_args size must be 4096");
+
 static void logs(const char *s) { fki_log(s, x_strlen(s)); }
+static void logs_alert(const char *s) { fki_log_alert(s, x_strlen(s)); }
 static void logkv(const char *k, u64_t v)
 {
 	char buf[128];
@@ -59,6 +169,14 @@ static void logkv(const char *k, u64_t v)
 	logs(buf);
 }
 
+static void x_zero(void *dst, unsigned long n)
+{
+	unsigned char *p = dst;
+
+	while (n--)
+		*p++ = 0;
+}
+
 static int setup_boot_world(void)
 {
 	int err = fki_bind_cpu(0);
@@ -73,11 +191,13 @@ static int setup_boot_world(void)
 		logkv("xnu: invalid boot CPU slot", cpu_id);
 		return -22;
 	}
+	x_zero(&xnu_W, sizeof(xnu_W));
 	for (unsigned i = 0; i < LINUX64_CPU_SLOTS; i++)
 		xnu_worlds[i] = 0;
 	xnu_worlds[(unsigned)cpu_id] = &xnu_W;
 	for (int c = 1; c < cpus && c < XNU_MAX_CPUS; c++) {
 		fki_u64 cid = 0;
+		x_zero(&worlds[c], sizeof(worlds[c]));
 		if (!fki_cpu_mpidr(c, &cid) && cid < LINUX64_CPU_SLOTS && !xnu_worlds[(unsigned)cid])
 			xnu_worlds[(unsigned)cid] = &worlds[c];
 	}
@@ -86,34 +206,214 @@ static int setup_boot_world(void)
 	return 0;
 }
 
+/*
+ * Handle LINUX64_CALL_KERNEL_TABLES(IdlePML4_va, IdlePDPT_va).
+ *
+ * 1. On initial setup (Idle_PTs_init):
+ *    - Mirror Linux's kernel PML4[256..509] into empty slots of XNU's IdlePML4[256..509]
+ *      so Linux kernel, direct map, vmalloc, vmemmap, and cpu_entry_area (PML4[508]) stay
+ *      mapped while XNU's CR3 is active. Refuse any PML4 slot collision.
+ *    - Leave IdlePML4[510] alone so XNU owns the kext basement slot cleanly.
+ *    - Mirror Linux's PML4[511] PDPT[444..511] (EFI, Linux text/modules, fixmap) into
+ *      XNU's IdlePDPT[444..511].
+ * 2. On initial setup and every pmap_expand_pdpt() growth:
+ *    - Mirror present entries of XNU's IdlePDPT[0..443] into Linux's PML4[511] PDPT[0..443]
+ *      so Linux (xnu.ko) can read XNU kernel pointers directly on every upcall.
+ */
+static long handle_kernel_tables(unsigned long pml4_va, unsigned long pdpt_va)
+{
+	static u64_t pdpt_copy[512];
+
+	if (!window_pdpt || !pml4_va || !pdpt_va) {
+		logs("xnu: KERNEL_TABLES missing window_pdpt or table pointers");
+		return 1;
+	}
+	/* Copy IdlePDPT before modifying window_pdpt[0], which currently maps IdlePDPT! */
+	x_memcpy(pdpt_copy, (const void *)pdpt_va, sizeof(pdpt_copy));
+
+	if (!tables_installed) {
+		u64_t *xnu_pml4 = (u64_t *)pml4_va;
+		u64_t *xnu_pdpt = (u64_t *)pdpt_va;
+		u64_t linux_pml4_pa = xnu_W.linux_cr3 & ~0xfffULL;
+		int mirrored_pml4 = 0, mirrored_pdpt = 0;
+
+		if (!linux_pml4_pa) {
+			logs("xnu: KERNEL_TABLES: linux_cr3 is zero");
+			return 1;
+		}
+		/* Mirror Linux PML4[256..509] into empty slots of XNU's IdlePML4. */
+		for (int i = 256; i <= 509; i++) {
+			u64_t le = fki_phys_peek(linux_pml4_pa + (u64_t)i * 8ULL);
+			if (le == ~0ULL) {
+				logkv("xnu: fki_phys_peek failed for Linux PML4 slot", (u64_t)i);
+				return 1;
+			}
+			if (!(le & 1ULL))
+				continue;
+			if (xnu_pml4[i] & 1ULL) {
+				logkv("xnu: PML4 collision with Linux at slot", (u64_t)i);
+				logkv("xnu:   Linux PML4 entry", le);
+				logkv("xnu:   XNU   PML4 entry", xnu_pml4[i]);
+				return 1;
+			}
+			xnu_pml4[i] = le;
+			mirrored_pml4++;
+		}
+		/* Mirror Linux PML4[511] PDPT[444..511] into XNU's IdlePDPT. */
+		for (int i = XNU_X86_PDPT_LAST + 1; i < 512; i++) {
+			u64_t le = window_pdpt[i];
+			if (!(le & 1ULL))
+				continue;
+			if (xnu_pdpt[i] & 1ULL) {
+				logkv("xnu: PML4[511] PDPT collision with Linux at slot", (u64_t)i);
+				return 1;
+			}
+			xnu_pdpt[i] = le;
+			mirrored_pdpt++;
+		}
+		logkv("xnu: mirrored Linux PML4 slots into IdlePML4", (u64_t)mirrored_pml4);
+		logkv("xnu: mirrored Linux PDPT[444..511] into IdlePDPT", (u64_t)mirrored_pdpt);
+	}
+
+	/* Install XNU's IdlePDPT[0..443] into Linux's PML4[511] PDPT[0..443]. */
+	int n = 0, last = -1;
+	for (int i = 0; i <= XNU_X86_PDPT_LAST; i++) {
+		if (!(pdpt_copy[i] & 1ULL))
+			continue;
+		if (window_pdpt[i] && !window_owned[i]) {
+			logkv("xnu: Linux PML4[511] PDPT slot occupied, refusing:", (u64_t)i);
+			return 1;
+		}
+		if (window_pdpt[i] != pdpt_copy[i]) {
+			window_pdpt[i] = pdpt_copy[i];
+			window_owned[i] = 1;
+			last = i;
+			n++;
+		}
+	}
+	if (last >= 0)
+		fki_window_set(&window_pdpt[last], pdpt_copy[last]);
+
+	if (!tables_installed) {
+		tables_installed = 1;
+		logkv("xnu: installed XNU IdlePDPT entries into Linux PML4[511]", (u64_t)n);
+		if (diag_macho_va)
+			logkv("xnu: probe Mach-O magic via XNU PT", *(volatile unsigned int *)diag_macho_va);
+		if (diag_boot_args_va) {
+			volatile struct xnu_boot_args_x86 *ba = (volatile void *)diag_boot_args_va;
+			logkv("xnu: probe boot_args Version via XNU PT", ba->Version);
+		}
+		if (diag_version_va)
+			logs((const char *)diag_version_va);
+	}
+	return 0;
+}
+
 /* Linux-world upcall handler called via xnu_world_upcall(). */
 long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 {
 	upcall_count++;
-	if (call == LINUX64_CALL_KPRINTF && a1) {
-		logs((const char *)a1);
+	if (call == LINUX64_CALL_KPRINTF) {
+		char m[280];
+		const char *f = (const char *)a1;
+		unsigned i = 0, j = 0;
+
+		m[j++] = 'x'; m[j++] = 'n'; m[j++] = 'u'; m[j++] = ']'; m[j++] = ' ';
+		while (f && f[i] && j < sizeof(m) - 1) {
+			if (f[i] != '\n' && f[i] != '\r')
+				m[j++] = f[i];
+			i++;
+		}
+		m[j] = 0;
+		kcount++;
+		if (!(f && !x_strncmp(f, "kernel_startup_initialize_upto[", 31)))
+			logs(m);
+		if (kmax && kcount >= (unsigned long)kmax) {
+			logs("xnu: kprintf budget reached");
+			return 1;
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_CONSOLE_WRITE && a1 && a2) {
 		fki_log((const char *)a1, a2);
 		return 0;
 	}
-	if (call == LINUX64_CALL_PANIC) {
-		logs("xnu: XNU panic upcall");
-		if (a1)
-			logs((const char *)a1);
-		return 1;
+	if (call == LINUX64_CALL_KERNEL_TABLES)
+		return handle_kernel_tables(a1, a2);
+	if (call == LINUX64_CALL_IDLE) {
+		idle_count++;
+		if ((idle_count & (idle_count - 1)) == 0)
+			logkv("xnu: XNU idle, count", idle_count);
+		if (!a1) {
+			fki_yield();
+		} else {
+			u64_t ns = a1 < 20000000ULL ? a1 : 20000000ULL;
+			u64_t freq = fki_counter_frequency();
+			fki_idle_until(fki_counter() + (ns * (freq / 1000ULL)) / 1000000ULL,
+			    ns, (const volatile unsigned int *)a2);
+		}
+		return idle_max && idle_count >= (unsigned long)idle_max;
 	}
-	if (call == LINUX64_CALL_HALT) {
-		logs("xnu: XNU halt upcall");
-		return 1;
+	if (call == LINUX64_CALL_PREEMPTED) {
+		fki_yield();
+		return 0;
+	}
+	if (call == LINUX64_CALL_WALLCLOCK && a1) {
+		fki_u64 *t = (fki_u64 *)a1;
+		fki_realtime(&t[0], &t[1]);
+		return 0;
 	}
 	if (call == LINUX64_CALL_RANDOM && a1 && a2) {
 		fki_random((void *)a1, a2);
 		return 0;
 	}
+	if (call == LINUX64_CALL_ASSERT && a1) {
+		const struct linux64_assert_info *a = (const void *)a1;
+		char m[260];
+		unsigned j = 0, i;
+		const char *parts[3] = { "xnu: XNU assert failed: ", a->file, ": " };
+
+		for (int p = 0; p < 3; p++)
+			for (i = 0; parts[p] && parts[p][i] && j < sizeof(m) - 1; i++)
+				m[j++] = parts[p][i];
+		for (i = 0; a->expr && a->expr[i] && j < sizeof(m) - 1; i++)
+			m[j++] = a->expr[i];
+		m[j] = 0;
+		logs_alert(m);
+		logkv("xnu:   at line", (u64_t)a->line);
+		return assert_fatal;
+	}
+	if (call == LINUX64_CALL_PANIC) {
+		char m[512];
+		const char *f = (const char *)a1;
+		unsigned i = 0;
+
+		while (f && f[i] && i < sizeof(m) - 1) {
+			m[i] = f[i];
+			i++;
+		}
+		m[i] = 0;
+		logs_alert("xnu: XNU panic:");
+		logs_alert(m);
+		logkv("xnu: panic caller", a2);
+		/* Walk saved XNU RBP chain safely via fki_high_read_u64x2. */
+		unsigned long fp = (unsigned long)xnu_W.xnu_regs[1]; /* saved XNU %rbp */
+		for (int k = 0; k < 20 && fp >= XNU_X86_VA_LO && fp + 16 <= XNU_X86_VA_HI && !(fp & 7UL); k++) {
+			fki_u64 next_fp = 0, ret_rip = 0;
+			if (fki_high_read_u64x2(fp, &next_fp, &ret_rip) != 0)
+				break;
+			logkv("xnu:   frame", ret_rip);
+			if (next_fp <= fp || next_fp - fp > 0x100000ULL)
+				break;
+			fp = (unsigned long)next_fp;
+		}
+		return 1;
+	}
+	if (call == LINUX64_CALL_HALT) {
+		logs(a1 ? "xnu: hosted system asked for restart: run ended" : "xnu: hosted system halted: run ended");
+		return 1;
+	}
 	logkv("xnu: unhandled x86_64 upcall", call);
-	(void)a2;
 	return 0;
 }
 
@@ -139,7 +439,6 @@ static int run_m1(void)
 	logkv("xnu: _strlen  at", sl);
 	logkv("xnu: _crc32   at", cr);
 
-	/* Invoke _strlen(_version) inside the XNU world switch. */
 	long aborted = xnu_world_call(sl, v);
 	if (aborted) {
 		logs("xnu: _strlen aborted unexpectedly");
@@ -147,7 +446,6 @@ static int run_m1(void)
 	}
 	unsigned long len = (unsigned long)xnu_W.call_ret;
 
-	/* Invoke _crc32(0, _version, len) inside the XNU world switch. */
 	aborted = xnu_world_call3(cr, 0, v, len);
 	if (aborted) {
 		logs("xnu: _crc32 aborted unexpectedly");
@@ -161,7 +459,6 @@ static int run_m1(void)
 	logkv("xnu: strlen(version) computed by XNU", len);
 	logkv("xnu: crc32(version) computed by XNU", crc);
 
-	/* Optional M1 upcall roundtrip test symbol (present in synthetic M1 test images). */
 	u64_t up = macho_sym(&img, "_xnu_m1_upcall_test");
 	if (up) {
 		upcall_count = 0;
@@ -173,22 +470,24 @@ static int run_m1(void)
 	return 0;
 }
 
-/* ---- M2b window validation (map into Linux PML4[511] PDPT[0..443] at exact link address) ---- */
+/* ---- Shared PML4[511] contiguous DRAM + bootstrap PDPT[0] setup ---- */
 
 #define XNU_WINDOW_BASE (img.vmlow & ~0x1fffffULL)
 
-static int run_m2b_window_test(void)
+static int map_pml4_511_dram(u64_t want_bytes, u64_t *image_off_out)
 {
 	u64_t image_size = img.vmhigh - img.vmlow;
+	u64_t image_off;
 
 	if (img.vmlow < XNU_X86_VA_LO || img.vmhigh > XNU_X86_VA_HI) {
 		logs("xnu: x86_64 link address outside Linux PML4[511] free window [0xffffff8000000000, 0xffffffee00000000)");
 		return -22;
 	}
-	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
-	u64_t want = image_off + image_size + 0x60000 + ((u64_t)ram_mb << 20);
-	int err = fki_contig_alloc(want, &img.region);
+	image_off = img.vmlow - XNU_WINDOW_BASE;
+	if (want_bytes < image_off + image_size + 0x2000000ULL)
+		want_bytes = image_off + image_size + 0x2000000ULL;
 
+	int err = fki_contig_alloc(want_bytes, &img.region);
 	if (err) {
 		logkv("xnu: contiguous allocation failed, err", (u64_t)err);
 		return err;
@@ -211,7 +510,7 @@ static int run_m2b_window_test(void)
 	if (boot_map > max_slot)
 		boot_map = max_slot;
 	for (u64_t o = 0; o < boot_map; o += 0x200000ULL) {
-		/* x86_64 2 MiB page: Present (0x1) | Read/Write (0x2) | PageSize (0x80) = 0x83, WB (PAT=0), Executable (NX=0) */
+		/* 2 MiB RWX page: Present (0x1) | Read/Write (0x2) | PageSize (0x80) = 0x83 */
 		pd[first + (o >> 21)] = (img.region.pa + o) | 0x83ULL;
 	}
 
@@ -238,7 +537,6 @@ static int run_m2b_window_test(void)
 	window_slot = &pdpt[idx];
 	window_pdpt = pdpt;
 	window_owned[idx] = 1;
-	/* PDPT entry pointing to our PD table: Present (0x1) | Read/Write (0x2) = 0x3 */
 	fki_window_set(window_slot, pdpage.pa | 0x3ULL);
 	logs("xnu: PML4[511] bootstrap window mapped at link address");
 
@@ -248,11 +546,208 @@ static int run_m2b_window_test(void)
 		return err;
 	}
 	img.slide = 0;
+	*image_off_out = image_off;
+	return 0;
+}
+
+static int run_m2b_window_test(void)
+{
+	u64_t image_off = 0;
+	u64_t want = (img.vmhigh - (img.vmlow & ~0x1fffffULL)) + 0x60000 + ((u64_t)ram_mb << 20);
+	int err;
+
+	/* Keep M1 window test modest so 512 MiB carve-out easily holds it. */
+	if (ram_mb >= 512)
+		want = (u64_t)ram_mb << 20;
+	err = map_pml4_511_dram(want, &image_off);
+	if (err)
+		return err;
 	return run_m1();
+}
+
+/* ---- M2: Full x86_64 hosted XNU boot (linux64_i386_init -> i386_init -> kernel_bootstrap) ---- */
+
+static int build_x86_adt(void *buf, unsigned long cap, unsigned long *out_len)
+{
+	struct adt a;
+	unsigned char seed[64];
+	static const char compat[] = "iMac20,1\0ACPI";
+	u64_t tsc_hz = fki_counter_frequency();
+	u64_t art_hz = 24000000ULL;
+	u64_t init_tsc = fki_counter();
+
+	fki_random(seed, sizeof(seed));
+	adt_init(&a, buf, cap);
+
+	/* Root node: 3 props, 2 children (chosen, efi) */
+	adt_node(&a, 3, 2);
+	adt_prop_str(&a, "name", "device-tree");
+	adt_prop_str(&a, "model", "iMac20,1");
+	adt_prop(&a, "compatible", compat, sizeof(compat));
+
+	/* /chosen: 2 props, 0 children */
+	adt_node(&a, 2, 0);
+	adt_prop_str(&a, "name", "chosen");
+	adt_prop(&a, "random-seed", seed, sizeof(seed));
+
+	/* /efi: 1 prop, 1 child (platform) */
+	adt_node(&a, 1, 1);
+	adt_prop_str(&a, "name", "efi");
+
+	/* /efi/platform: 4 props, 0 children */
+	adt_node(&a, 4, 0);
+	adt_prop_str(&a, "name", "platform");
+	adt_prop_u64(&a, "FSBFrequency", tsc_hz);
+	adt_prop_u64(&a, "ARTFrequency", art_hz);
+	adt_prop_u64(&a, "InitialTSC", init_tsc);
+
+	if (a.err)
+		return -28;
+	*out_len = adt_size(&a);
+	return 0;
+}
+
+static int run_m2_boot(void)
+{
+	u64_t image_off = 0;
+	u64_t want = (u64_t)ram_mb << 20;
+	int err;
+
+	if (XNU_WINDOW_BASE != XNU_X86_VA_LO) {
+		logkv("xnu: expected XNU_WINDOW_BASE == 0xffffff8000000000, got", XNU_WINDOW_BASE);
+		return -22;
+	}
+	err = map_pml4_511_dram(want, &image_off);
+	if (err)
+		return err;
+
+	/* Locate hosted entry & LINUX64 control globals inside the loaded XNU image. */
+	u64_t s_entry = macho_sym(&img, "_linux64_i386_init");
+	u64_t s_hook  = macho_sym(&img, "_linux64_hook");
+	u64_t s_pbase = macho_sym(&img, "_linux64_phys_base");
+	u64_t s_msize = macho_sym(&img, "_linux64_mem_size");
+	u64_t s_tsc   = macho_sym(&img, "_linux64_tsc_hz");
+	u64_t s_ncpus = macho_sym(&img, "_linux64_ncpus");
+
+	if (!s_entry || !s_hook || !s_pbase || !s_msize || !s_tsc || !s_ncpus) {
+		logs("xnu: missing _linux64_* hosted symbols (rebuild XNU with xnu-patches-x86_64)");
+		logkv("xnu:   _linux64_i386_init", s_entry);
+		logkv("xnu:   _linux64_hook", s_hook);
+		logkv("xnu:   _linux64_phys_base", s_pbase);
+		logkv("xnu:   _linux64_mem_size", s_msize);
+		logkv("xnu:   _linux64_tsc_hz", s_tsc);
+		logkv("xnu:   _linux64_ncpus", s_ncpus);
+		return -2;
+	}
+
+	/* Place boot_args, EfiMemoryRange[], and flattened DeviceTree right after the kernel image. */
+	u64_t cursor = (img.vmhigh - XNU_X86_VA_LO + 0xfffULL) & ~0xfffULL;
+	u64_t ba_gpa = cursor;
+	cursor += 0x1000ULL;
+	u64_t mmap_gpa = cursor;
+	cursor += 0x1000ULL;
+	u64_t dt_gpa = cursor;
+	u64_t dt_cap = 0x4000ULL;
+	cursor += dt_cap;
+	u64_t top_gpa = cursor;
+
+	if (top_gpa + 0x2000000ULL > img.region.size) {
+		logs("xnu: carve-out DRAM too small for kernel + boot data");
+		return -12;
+	}
+
+	struct xnu_boot_args_x86 *ba = (struct xnu_boot_args_x86 *)(XNU_X86_VA_LO + ba_gpa);
+	struct xnu_efi_mem_range *mm = (struct xnu_efi_mem_range *)(XNU_X86_VA_LO + mmap_gpa);
+	void *dt = (void *)(XNU_X86_VA_LO + dt_gpa);
+	unsigned long dt_len = 0;
+
+	x_zero(ba, sizeof(*ba));
+	x_zero(mm, 0x1000);
+	x_zero(dt, dt_cap);
+
+	err = build_x86_adt(dt, dt_cap, &dt_len);
+	if (err) {
+		logs("xnu: build_x86_adt failed");
+		return err;
+	}
+
+	/*
+	 * Guest-relative EFI memory map (GPAs 0 .. region.size):
+	 *   [0x00000000 .. 0x00100000): reserved (avoids low 1 MiB BIOS/ISA quirks)
+	 *   [0x00100000 .. region.size): conventional memory (i386_vm_init splits at first_avail)
+	 */
+	mm[0].Type = XNU_EFI_RESERVED_MEM;
+	mm[0].PhysicalStart = 0;
+	mm[0].VirtualStart = 0;
+	mm[0].NumberOfPages = 0x100ULL; /* 1 MiB */
+	mm[0].Attribute = 0xfULL;
+
+	mm[1].Type = XNU_EFI_CONVENTIONAL_MEM;
+	mm[1].PhysicalStart = 0x100000ULL;
+	mm[1].VirtualStart = 0;
+	mm[1].NumberOfPages = (img.region.size - 0x100000ULL) >> 12;
+	mm[1].Attribute = 0xfULL;
+
+	ba->Revision = 0;
+	ba->Version = 2;
+	ba->efiMode = 64;
+	ba->debugMode = 0;
+	ba->flags = 0;
+	if (boot_args) {
+		unsigned long bl = x_strlen(boot_args);
+		if (bl >= sizeof(ba->CommandLine))
+			bl = sizeof(ba->CommandLine) - 1;
+		x_memcpy(ba->CommandLine, boot_args, bl);
+		ba->CommandLine[bl] = 0;
+	}
+	ba->MemoryMap = (unsigned int)mmap_gpa;
+	ba->MemoryMapSize = (unsigned int)(2 * sizeof(struct xnu_efi_mem_range));
+	ba->MemoryMapDescriptorSize = (unsigned int)sizeof(struct xnu_efi_mem_range);
+	ba->MemoryMapDescriptorVersion = 1;
+	ba->deviceTreeP = (unsigned int)dt_gpa;
+	ba->deviceTreeLength = (unsigned int)dt_len;
+	ba->kaddr = (unsigned int)image_off;
+	ba->ksize = (unsigned int)(top_gpa - image_off);
+	ba->kslide = 0;
+	ba->PhysicalMemorySize = img.region.size;
+	ba->FSBFrequency = fki_counter_frequency();
+
+	/* Wire hosted XNU control globals before entering linux64_i386_init. */
+	*(volatile unsigned long *)s_hook  = (unsigned long)xnu_world_upcall;
+	*(volatile unsigned long *)s_pbase = (unsigned long)img.region.pa;
+	*(volatile unsigned long *)s_msize = (unsigned long)img.region.size;
+	*(volatile unsigned long *)s_tsc   = (unsigned long)fki_counter_frequency();
+	*(volatile unsigned int *)s_ncpus  = (unsigned int)(cpus > 0 ? cpus : 1);
+
+	diag_boot_args_va = (u64_t)ba;
+	diag_version_va = macho_sym(&img, "_version");
+	diag_macho_va = macho_sym(&img, "__mh_execute_header");
+	tables_installed = 0;
+	upcall_count = 0;
+	kcount = 0;
+	idle_count = 0;
+
+	logkv("xnu: entering _linux64_i386_init at", s_entry);
+	logkv("xnu:   boot_args VA", (u64_t)ba);
+	logkv("xnu:   boot_args GPA", ba_gpa);
+	logkv("xnu:   kaddr", ba->kaddr);
+	logkv("xnu:   ksize", ba->ksize);
+	logkv("xnu:   ADT len", dt_len);
+
+	long aborted = xnu_world_call(s_entry, (unsigned long)ba_gpa);
+	logkv("xnu: _linux64_i386_init returned, aborted", (u64_t)aborted);
+	logkv("xnu:   upcalls", upcall_count);
+	logkv("xnu:   kprintf lines", kcount);
+	logkv("xnu:   idle calls", idle_count);
+	return 0;
 }
 
 static void xnu_cleanup(void)
 {
+	xnu_W.xnu_cr3 = 0;
+	xnu_W.xnu_gsbase = 0;
+	xnu_W.xnu_fsbase = 0;
+	tables_installed = 0;
 	if (window_pdpt) {
 		int last = -1;
 		for (int i = 0; i < 512; i++) {
@@ -267,7 +762,7 @@ static void xnu_cleanup(void)
 		window_pdpt = 0;
 		window_slot = 0;
 	}
-	if (mode == 3) {
+	if (mode == 3 || mode == 4) {
 		if (img.region.va)
 			fki_contig_free(&img.region);
 		if (pdpage.va)
@@ -304,7 +799,7 @@ static int __init xnu_init(void)
 		logkv("xnu: cannot read image, err", (u64_t)err);
 		goto fail;
 	}
-	err = macho_load(&img, data, size, mode == 3 ? ~0UL : 0);
+	err = macho_load(&img, data, size, (mode == 3 || mode == 4) ? ~0UL : 0);
 	if (err) {
 		logkv("xnu: macho_load failed, err", (u64_t)err);
 		goto fail;
@@ -316,7 +811,7 @@ static int __init xnu_init(void)
 	}
 	logkv("xnu: image vmlow", img.vmlow);
 	logkv("xnu: image size", img.vmhigh - img.vmlow);
-	if (mode != 3) {
+	if (mode != 3 && mode != 4) {
 		logkv("xnu: region at", (u64_t)img.region.va);
 		logkv("xnu: slide", img.slide);
 	}
@@ -325,8 +820,10 @@ static int __init xnu_init(void)
 		err = run_m1();
 	else if (mode == 3)
 		err = run_m2b_window_test();
+	else if (mode == 4)
+		err = run_m2_boot();
 	else {
-		logs("xnu: x86_64 bring-up currently supports mode=1 (M1) and mode=3 (PML4[511] window test)");
+		logs("xnu: x86_64 supports mode=1 (M1), mode=3 (PML4[511] smoke), mode=4 (M2 boot)");
 		err = -22;
 	}
 	if (err)

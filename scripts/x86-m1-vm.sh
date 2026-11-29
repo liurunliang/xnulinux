@@ -131,12 +131,15 @@ INITDIR="$WORK/initramfs"
 rm -rf "$INITDIR"
 mkdir -p "$INITDIR"/{bin,sbin,dev,proc,sys,lib/modules,lib/firmware/xnu}
 cp "$BUSYBOX" "$INITDIR/bin/busybox"
-for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head; do
+for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail; do
   ln -sf busybox "$INITDIR/bin/$cmd"
 done
 cp "$ROOT/fki-ko/fki.ko" "$INITDIR/lib/modules/fki.ko"
 cp "$ROOT/xnu-ko/xnu.ko" "$INITDIR/lib/modules/xnu.ko"
 cp "$MACHO" "$INITDIR/lib/firmware/xnu/kernel.macho"
+
+TEST_MODE="${TEST_MODE:-m1}"
+XNU_EXTRA="${XNU_EXTRA:-}"
 
 cat > "$INITDIR/init" <<EOF
 #!/bin/sh
@@ -145,13 +148,11 @@ mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
 
-echo "=== xnulinux x86_64 QEMU test VM ==="
+echo "=== xnulinux x86_64 QEMU test VM (TEST_MODE=$TEST_MODE) ==="
 uname -a
 cat /proc/cmdline
-echo "--- /proc/iomem (RAM / reserved) ---"
-grep -E "System RAM|reserved|usable" /proc/iomem | head -n 30
 
-echo "=== [1/3] insmod fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB ==="
+echo "=== [1] insmod fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB ==="
 insmod /lib/modules/fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB
 RC=\$?
 echo "fki.ko rc=\$RC"
@@ -160,23 +161,35 @@ if [ "\$RC" -ne 0 ]; then
   poweroff -f
 fi
 
-echo "=== [2/3] M1 test (mode=1: vmalloc + chained fixups + xnu_world_call + upcall) ==="
-insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=1
-RC1=\$?
-echo "xnu.ko mode=1 rc=\$RC1"
-rmmod xnu 2>/dev/null || true
+if [ "$TEST_MODE" = "m2" ]; then
+  echo "=== [2] M2 boot test (mode=4 ram_mb=$CARVE_MB $XNU_EXTRA) ==="
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB $XNU_EXTRA
+  RC4=\$?
+  echo "xnu.ko mode=4 rc=\$RC4"
+  rmmod xnu 2>/dev/null || true
+  rmmod fki 2>/dev/null || true
+  echo "=== dmesg (fki / xnu) ==="
+  dmesg | grep -E "fki:|xnu:|xnu\]|BUG|Oops|RIP:|Call Trace|general protection|page fault" | tail -n 300
+  echo "=== DONE (mode4=\$RC4) ==="
+else
+  echo "=== [2/3] M1 test (mode=1: vmalloc + relocs + xnu_world_call + upcall) ==="
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=1
+  RC1=\$?
+  echo "xnu.ko mode=1 rc=\$RC1"
+  rmmod xnu 2>/dev/null || true
 
-echo "=== [3/3] M2b window test (mode=3: PML4[511] PDPT[0] at 0xffffff8000200000, slide=0) ==="
-insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=3 ram_mb=64
-RC3=\$?
-echo "xnu.ko mode=3 rc=\$RC3"
-rmmod xnu 2>/dev/null || true
+  echo "=== [3/3] M1-window test (mode=3: PML4[511] PDPT[0] at link address, slide=0) ==="
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=3 ram_mb=64
+  RC3=\$?
+  echo "xnu.ko mode=3 rc=\$RC3"
+  rmmod xnu 2>/dev/null || true
 
-rmmod fki 2>/dev/null || true
+  rmmod fki 2>/dev/null || true
 
-echo "=== dmesg (fki / xnu) ==="
-dmesg | grep -E "fki:|xnu:|BUG|Oops|RIP:|Call Trace" | tail -n 80
-echo "=== DONE (mode1=\$RC1 mode3=\$RC3) ==="
+  echo "=== dmesg (fki / xnu) ==="
+  dmesg | grep -E "fki:|xnu:|BUG|Oops|RIP:|Call Trace" | tail -n 80
+  echo "=== DONE (mode1=\$RC1 mode3=\$RC3) ==="
+fi
 
 if [ "${SHELL_VM:-0}" = "1" ]; then
   exec /bin/sh
