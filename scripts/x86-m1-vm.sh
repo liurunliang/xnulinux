@@ -145,6 +145,9 @@ TRUSTCACHE="${TRUSTCACHE:-}"
 SHARE_DIR="${SHARE_DIR:-}"
 M3B_DISK="${M3B_DISK:-x86_64SURamDisk.dmg}"
 M3B_BOOT_ARGS="${M3B_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=1 rd=md0}"
+M4A_DISK="${M4A_DISK:-$ROOT/build/macos26-intel/macos26-root.hfs}"
+M4A_SNAPSHOT="${M4A_SNAPSHOT:-1}"
+M4A_BOOT_ARGS="${M4A_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=1 rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050}"
 
 # 2b. For TEST_MODE=m3, build the freestanding static x86_64 Mach-O /sbin/launchd if HOSTDISK not given.
 if [ "$TEST_MODE" = "m3" ] && [ -z "$HOSTDISK" ]; then
@@ -174,6 +177,14 @@ if [ "$TEST_MODE" = "m3b" ]; then
     xz -dc "$ko" > "$INITDIR/lib/modules/$(basename "${ko%.xz}")"
   done
   SHARE_DIR="${SHARE_DIR:-$ROOT/build/macos26-intel}"
+elif [ "$TEST_MODE" = "m4a" ]; then
+  xz -dc "/lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko.xz" > "$INITDIR/lib/modules/virtio_blk.ko"
+fi
+
+if [ "$TEST_MODE" = "m4a" ] && [ -n "${M4A_CONSOLE_CMD:-}" ]; then
+  printf '%b' "$M4A_CONSOLE_CMD" > "$INITDIR/tmp/xnu_cmd.txt"
+elif [ "$TEST_MODE" = "m3b" ] && [ -n "${M3B_CONSOLE_CMD:-}" ]; then
+  printf '%b' "$M3B_CONSOLE_CMD" > "$INITDIR/tmp/xnu_cmd.txt"
 fi
 
 cat > "$INITDIR/init" <<EOF
@@ -196,7 +207,30 @@ if [ "\$RC" -ne 0 ]; then
   poweroff -f
 fi
 
-if [ "$TEST_MODE" = "m3b" ]; then
+if [ "$TEST_MODE" = "m4a" ]; then
+  echo "=== [2] M4a full multi-user macOS 26.7.3 HFS+ boot test ==="
+  insmod /lib/modules/virtio_blk.ko
+  ls -la /dev/vda
+  TC_ARG=""
+  [ -f /lib/firmware/xnu/trustcache.tc ] && TC_ARG="trustcache=xnu/trustcache.tc"
+  CI_ARG=""
+  if [ -f /tmp/xnu_cmd.txt ]; then
+    : > /tmp/xnu_cons_in
+    CI_ARG="console_in=/tmp/xnu_cons_in"
+    (sleep ${M4A_CONSOLE_DELAY:-20}; cat /tmp/xnu_cmd.txt >> /tmp/xnu_cons_in) &
+  fi
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB idle_max=${M4A_IDLE_MAX:-2000} \
+    hostdisk=/dev/vda hostdisk_rw=1 \$TC_ARG \$CI_ARG \
+    'boot_args="$M4A_BOOT_ARGS"' \
+    $XNU_EXTRA
+  RC4=\$?
+  echo "xnu.ko mode=4 (m4a) rc=\$RC4"
+  rmmod xnu 2>/dev/null || true
+  rmmod fki 2>/dev/null || true
+  echo "=== dmesg (fki / xnu / xnu-cons) ==="
+  dmesg | grep -E "fki:|xnu:|xnu\]|xnu-cons\]|BUG|Oops|RIP:|Call Trace|general protection|page fault" | tail -n 500
+  echo "=== DONE (mode4=\$RC4) ==="
+elif [ "$TEST_MODE" = "m3b" ]; then
   echo "=== [2] M3b Apple macOS 26 KC + APFS boot test ==="
   insmod /lib/modules/netfs.ko
   insmod /lib/modules/9pnet.ko
@@ -207,10 +241,10 @@ if [ "$TEST_MODE" = "m3b" ]; then
   TC_ARG=""
   [ -f /lib/firmware/xnu/trustcache.tc ] && TC_ARG="trustcache=xnu/trustcache.tc"
   CI_ARG=""
-  if [ -n "${M3B_CONSOLE_CMD:-}" ]; then
+  if [ -f /tmp/xnu_cmd.txt ]; then
     : > /tmp/xnu_cons_in
     CI_ARG="console_in=/tmp/xnu_cons_in"
-    (sleep ${M3B_CONSOLE_DELAY:-8}; printf '%b' "${M3B_CONSOLE_CMD:-}" >> /tmp/xnu_cons_in) &
+    (sleep ${M3B_CONSOLE_DELAY:-8}; cat /tmp/xnu_cmd.txt >> /tmp/xnu_cons_in) &
   fi
   insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB idle_max=500 \
     hostdisk=/mnt/$M3B_DISK \$TC_ARG \$CI_ARG \
@@ -286,11 +320,16 @@ if [ ! -f "$KIMG" ]; then
   exit 1
 fi
 
+QEMU_MEM=${QEMU_MEM:-6144}
+if [ "$CARVE_MB" -ge 1536 ] && [ "$QEMU_MEM" -lt 8192 ]; then
+  QEMU_MEM=8192
+fi
+
 QEMU_ARGS=(
   -accel kvm
   -cpu host
   -smp 4
-  -m 6144
+  -m "$QEMU_MEM"
   -kernel "$KIMG"
   -initrd "$INITRD"
   -append "console=ttyS0 nokaslr no5lvl ibt=off pti=off nmi_watchdog=0 memmap=${CARVE_MB}M\$${CARVE_BASE} panic=-1"
@@ -298,6 +337,11 @@ QEMU_ARGS=(
   -no-reboot
 )
 [ -n "$SHARE_DIR" ] && QEMU_ARGS+=(-virtfs "local,path=$SHARE_DIR,mount_tag=mac26,security_model=none")
+if [ "$TEST_MODE" = "m4a" ]; then
+  SNAP_OPT=""
+  [ "$M4A_SNAPSHOT" = "1" ] && SNAP_OPT=",snapshot=on"
+  QEMU_ARGS+=(-drive "file=$M4A_DISK,if=virtio,format=raw,cache=writeback$SNAP_OPT")
+fi
 [ "${GDB:-0}" = "1" ] && QEMU_ARGS+=(-s)
 [ "${WAIT_GDB:-0}" = "1" ] && QEMU_ARGS+=(-S)
 

@@ -1,0 +1,92 @@
+From: xnulinux
+Subject: [PATCH] linux64: x86_64 multi-user rootfs support (kernel_map #PF range, DBOP_STACKSHOT, md0 VCHR EIO)
+SPDX-License-Identifier: APSL-2.0
+
+Enable full multi-user macOS 26.7.3 Intel (Build 25G342) boot on hosted x86_64:
+- osfmk/i386/trap.c: cover the full [VM_MIN_KERNEL_AND_KEXT_ADDRESS,
+  VM_MAX_KERNEL_ADDRESS] range (including 0xffffffee00000000..0xffffffeeffffefff)
+  in linux64_x86_kernel_pf() so pageable kernel_map allocations (such as
+  OSKext::addKextsFromKextCollection) demand-fault via vm_fault().
+- osfmk/kern/debug.c: route DBOP_STACKSHOT directly to handle_debugger_trap()
+  when linux64_hook is active instead of executing INT3 (TRAP_DEBUGGER),
+  allowing launchd shutdown stackshots and clean halt -q.
+- security/mac_vfs.c: when hosted root is rd=md0 (memdev without an IOKit
+  IOMedia), Sandbox.kext's protected-device check fails closed with EIO on
+  character devices with rdev != 0 (/dev/null, /dev/zero, /dev/tty). Ignore
+  EIO on VCHR in mac_vnode_check_open/ioctl while leaving real EPERM denials
+  and IOMedia-backed roots untouched.
+---
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+index e739df8..9ed7a34 100644
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -2088,7 +2088,7 @@ linux64_x86_kernel_pf(uint64_t cr2, uint64_t err_code, uint64_t *rip_ptr)
+ 	const struct recovery *rp;
+ 
+ 	if (kernel_map != VM_MAP_NULL &&
+-	    cr2 >= 0xffffff8000000000ULL && cr2 < 0xffffffee00000000ULL) {
++	    cr2 >= VM_MIN_KERNEL_AND_KEXT_ADDRESS && cr2 <= VM_MAX_KERNEL_ADDRESS) {
+ 		vm_prot_t prot = VM_PROT_READ;
+ 		if (err_code & T_PF_WRITE) {
+ 			prot |= VM_PROT_WRITE;
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index cf5ecb4..d9dbc18 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -755,7 +755,18 @@ DebuggerTrapWithState(debugger_op db_op, const char *db_message, const char *db_
+ 	 * The rest of the cores are halted by IPI if possible; if that
+ 	 * fails it will fall back to dbgwrap.
+ 	 */
++	/*
++	 * LINUX64 (xnulinux): the hosted kernel's INT3 debugger trap is not
++	 * routed back into XNU's kdp_trap handler. Stackshots (triggered by
++	 * launchd shutdown, spindump, tailspin) need no trap frame, so invoke
++	 * handle_debugger_trap directly just as kdp_trap would.
++	 */
++	if (linux64_hook && db_op == DBOP_STACKSHOT) {
++		handle_debugger_trap(0, 0, 0, NULL);
++		goto trapped;
++	}
+ 	TRAP_DEBUGGER;
++trapped:
+ 
+ 	ret = CPUDEBUGGERRET;
+ 
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index a2655d1..7075929 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -63,6 +63,7 @@
+  */
+ 
+ #include <kern/kalloc.h>
++#include <linux64/linux64.h>
+ #include <libkern/OSAtomic.h>
+ 
+ #include <sys/param.h>
+@@ -1510,6 +1511,9 @@ mac_vnode_check_ioctl(vfs_context_t ctx, struct vnode *vp, u_long cmd)
+ 	VFS_KERNEL_DEBUG_START1(46, vp);
+ 	MAC_CHECK(vnode_check_ioctl, cred, vp, mac_vnode_label(vp), cmd);
+ 	VFS_KERNEL_DEBUG_END1(46, vp);
++	if (linux64_hook && error == EIO && vp != NULL && vp->v_type == VCHR) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1672,6 +1676,15 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ 	VFS_KERNEL_DEBUG_START1(52, vp);
+ 	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
+ 	VFS_KERNEL_DEBUG_END1(52, vp);
++	/*
++	 * LINUX64 (xnulinux): When hosted root is md0 (memdev, no IOKit IOMedia),
++	 * Sandbox.kext's protected-device check cannot locate the root IOMedia and
++	 * fails closed with EIO on VCHR devices with rdev != 0 (/dev/null, /dev/zero,
++	 * /dev/tty). Real EPERM denials and IOMedia-backed roots are unaffected.
++	 */
++	if (linux64_hook && error == EIO && vp != NULL && vp->v_type == VCHR) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
