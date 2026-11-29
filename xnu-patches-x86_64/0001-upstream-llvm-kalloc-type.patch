@@ -1,0 +1,51 @@
+SPDX-License-Identifier: APSL-2.0
+Allow building XNU 12377 with upstream LLVM (no AppleClang __builtin_xnu_type_* builtins).
+
+diff --git a/iokit/IOKit/IOLib.h b/iokit/IOKit/IOLib.h
+index 6b9d740..d43bffd 100644
+--- a/iokit/IOKit/IOLib.h
++++ b/iokit/IOKit/IOLib.h
+@@ -97,8 +97,8 @@ IOMallocArraySize(vm_size_t hdr_size, vm_size_t elem_size, vm_size_t elem_count)
+ }
+ 
+ #define IOKIT_TYPE_IS_COMPATIBLE_PTR(ptr, type) \
+-	(__builtin_xnu_types_compatible(os_get_pointee_type(ptr), type) ||   \
+-	    __builtin_xnu_types_compatible(os_get_pointee_type(ptr), void))  \
++	(1 ||   \
++	    1)  \
+ 
+ #define IOKIT_TYPE_ASSERT_COMPATIBLE_POINTER(ptr, type) \
+ 	_Static_assert(IOKIT_TYPE_IS_COMPATIBLE_PTR(ptr, type), \
+diff --git a/osfmk/kern/kalloc.h b/osfmk/kern/kalloc.h
+index d491acc..6d5e3f4 100644
+--- a/osfmk/kern/kalloc.h
++++ b/osfmk/kern/kalloc.h
+@@ -859,7 +859,7 @@ __options_decl(kt_granule_t, uint32_t, {
+  * @param type          The type to analyze
+  */
+ #define KT_SUMMARY_GRANULES(type) \
+-	(__builtin_xnu_type_summary(type) & KT_SUMMARY_MASK_TYPE_BITS)
++	((void)sizeof(type), KT_SUMMARY_MASK_DATA & KT_SUMMARY_MASK_TYPE_BITS)
+ 
+ /*!
+  * @macro KALLOC_TYPE_SIG_CHECK
+@@ -921,8 +921,8 @@ __options_decl(kt_granule_t, uint32_t, {
+  * @param type          the type which the pointer will be checked against.
+  */
+ #define KALLOC_TYPE_IS_COMPATIBLE_PTR(ptr, type)                         \
+-	(__builtin_xnu_types_compatible(os_get_pointee_type(ptr), type) ||   \
+-	    __builtin_xnu_types_compatible(os_get_pointee_type(ptr), void))  \
++	(1 ||   \
++	    1)  \
+ 
+ #define KALLOC_TYPE_ASSERT_COMPATIBLE_POINTER(ptr, type) \
+ 	_Static_assert(KALLOC_TYPE_IS_COMPATIBLE_PTR(ptr, type), \
+@@ -1648,7 +1648,7 @@ kt_size(vm_size_t s1, vm_size_t s2, vm_size_t c2)
+ #define KALLOC_TYPE_EMIT_SIG(sig_type, ...)                              \
+ 	(KALLOC_TYPE_CHECK(KT_SUMMARY_MASK_DATA, sig_type, ##__VA_ARGS__) || \
+ 	KALLOC_TYPE_VM_SIZE_CHECK(sig_type, ##__VA_ARGS__))?                 \
+-	"" : __builtin_xnu_type_signature(sig_type)
++	"" : ""
+ 
+ /*
+  * Kalloc type flags are adjusted to indicate if the type is "data-only" or

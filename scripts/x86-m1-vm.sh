@@ -1,0 +1,216 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Build a minimal initramfs containing fki.ko, xnu.ko, and an x86_64 Mach-O image,
+# then boot a QEMU/KVM x86_64 Linux 6.12 test VM to run M1 (mode=1) and PML4[511] (mode=3).
+#
+# Usage:
+#   scripts/x86-m1-vm.sh [KERNEL_MACHO]
+# Env:
+#   BUILD_ONLY=1 build modules, synthetic Mach-O, and initramfs without launching QEMU
+#   KERNEL=/boot/vmlinuz-$(uname -r)
+#   GDB=1        expose QEMU gdbstub on tcp::1234
+#   WAIT_GDB=1   also pass -S to pause at reset until GDB connects
+#   SHELL_VM=1   drop into interactive /bin/sh inside the VM after running tests
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+KVER=${KVER:-$(uname -r)}
+KIMG=${KERNEL:-/boot/vmlinuz-$KVER}
+KDIR=/lib/modules/$KVER/build
+WORK=${WORK:-$ROOT/tests/x86-m1/build}
+MACHO=${1:-}
+CARVE_BASE=${CARVE_BASE:-0x120000000}
+CARVE_MB=${CARVE_MB:-512}
+
+mkdir -p "$WORK"
+
+LD64=$(command -v ld64.lld || command -v ld64.lld-19 || true)
+BUSYBOX=$(command -v busybox)
+
+# 1. Build synthetic x86_64 Mach-O M1 test images (slid + 0xffffff8000200000 high-window) if none supplied.
+if [ -z "$MACHO" ]; then
+  [ -n "$LD64" ] || { echo "x86-m1-vm: missing ld64.lld" >&2; exit 1; }
+  echo "=== Building synthetic x86_64 Mach-O M1 test images ==="
+  clang -target x86_64-apple-macos15 -ffreestanding -fno-builtin -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -O2 -c "$ROOT/tests/x86-m1/m1_kernel.c" -o "$WORK/m1_kernel.o"
+  "$LD64" -arch x86_64 -platform_version macos 15.0 15.0 -pie -fixup_chains \
+    -e _xnu_m1_entry "$WORK/m1_kernel.o" -o "$WORK/kernel-low.macho"
+  # Produce a kernel-space linked image at 0xffffff8000200000 (XNU's real x86_64 link address)
+  # with DYLD_CHAINED_PTR_64_OFFSET (format 6) so both mode=1 (slid) and mode=3 (slide=0) work.
+  python3 - "$WORK/kernel-low.macho" "$WORK/kernel.macho" <<'PY'
+import struct, sys
+
+src, dst = sys.argv[1], sys.argv[2]
+data = bytearray(open(src, 'rb').read())
+magic, cputype, cpusub, filetype, ncmds, sizeofcmds, flags, res = struct.unpack_from('<8I', data, 0)
+assert magic == 0xfeedfacf and cputype == 0x01000007
+
+NEW_BASE = 0xffffff8000200000
+OLD_BASE = 0x100000000
+DELTA = (NEW_BASE - OLD_BASE) & 0xffffffffffffffff
+
+off = 32
+symtab = None
+chained = None
+segs = []
+for _ in range(ncmds):
+    cmd, cmdsize = struct.unpack_from('<2I', data, off)
+    if cmd == 0x19:  # LC_SEGMENT_64
+        segname = data[off+8:off+24].split(b'\0', 1)[0].decode()
+        vmaddr, vmsize, fileoff, filesize = struct.unpack_from('<4Q', data, off+24)
+        maxprot, initprot, nsects, sflags = struct.unpack_from('<4I', data, off+56)
+        if segname != '__PAGEZERO' and vmsize:
+            new_vm = (vmaddr + DELTA) & 0xffffffffffffffff
+            struct.pack_into('<Q', data, off+24, new_vm)
+            segs.append((segname, vmaddr, fileoff, filesize))
+            soff = off + 72
+            for _s in range(nsects):
+                saddr = struct.unpack_from('<Q', data, soff+32)[0]
+                struct.pack_into('<Q', data, soff+32, (saddr + DELTA) & 0xffffffffffffffff)
+                soff += 80
+    elif cmd == 0x2:  # LC_SYMTAB
+        symtab = struct.unpack_from('<4I', data, off+8)
+    elif cmd == 0x80000034:  # LC_DYLD_CHAINED_FIXUPS
+        chained = struct.unpack_from('<2I', data, off+8)
+    off += cmdsize
+
+if symtab:
+    symoff, nsyms, stroff, strsize = symtab
+    for i in range(nsyms):
+        eo = symoff + i * 16
+        n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from('<IBBHQ', data, eo)
+        if (n_type & 0x0e) == 0x0e and n_value >= OLD_BASE:
+            struct.pack_into('<Q', data, eo+8, (n_value + DELTA) & 0xffffffffffffffff)
+
+if chained:
+    cf_off, cf_size = chained
+    starts_off = struct.unpack_from('<I', data, cf_off + 4)[0]
+    seg_count = struct.unpack_from('<I', data, cf_off + starts_off)[0]
+    for s in range(seg_count):
+        so = struct.unpack_from('<I', data, cf_off + starts_off + 4 + s * 4)[0]
+        if not so:
+            continue
+        si = cf_off + starts_off + so
+        page_size, ptr_fmt = struct.unpack_from('<2H', data, si + 4)
+        seg_off = struct.unpack_from('<Q', data, si + 8)[0]
+        page_count = struct.unpack_from('<H', data, si + 20)[0]
+        if ptr_fmt == 2:  # DYLD_CHAINED_PTR_64 -> convert to DYLD_CHAINED_PTR_64_OFFSET (6)
+            struct.pack_into('<H', data, si + 6, 6)
+            for p in range(page_count):
+                pstart = struct.unpack_from('<H', data, si + 22 + p * 2)[0]
+                if pstart == 0xffff:
+                    continue
+                fo = seg_off + p * page_size + pstart
+                while True:
+                    raw = struct.unpack_from('<Q', data, fo)[0]
+                    bind = (raw >> 63) & 1
+                    nxt = (raw >> 51) & 0xfff
+                    if not bind:
+                        target = raw & 0xfffffffff
+                        assert target >= OLD_BASE
+                        new_target = target - OLD_BASE
+                        raw = (raw & ~0xfffffffff) | new_target
+                        struct.pack_into('<Q', data, fo, raw)
+                    if not nxt:
+                        break
+                    fo += nxt * 4
+
+open(dst, 'wb').write(data)
+print(f'relocated synthetic x86_64 Mach-O to {hex(NEW_BASE)} -> {dst} ({len(data)} bytes)')
+PY
+  MACHO="$WORK/kernel.macho"
+fi
+
+# 2. Build fki.ko and xnu.ko for KVER.
+echo "=== Building fki.ko and xnu.ko against $KDIR ==="
+make -C "$KDIR" M="$ROOT/fki-ko" modules
+make -C "$KDIR" M="$ROOT/xnu-ko" KBUILD_EXTRA_SYMBOLS="$ROOT/fki-ko/Module.symvers" modules
+
+# 3. Assemble minimal initramfs.
+INITDIR="$WORK/initramfs"
+rm -rf "$INITDIR"
+mkdir -p "$INITDIR"/{bin,sbin,dev,proc,sys,lib/modules,lib/firmware/xnu}
+cp "$BUSYBOX" "$INITDIR/bin/busybox"
+for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head; do
+  ln -sf busybox "$INITDIR/bin/$cmd"
+done
+cp "$ROOT/fki-ko/fki.ko" "$INITDIR/lib/modules/fki.ko"
+cp "$ROOT/xnu-ko/xnu.ko" "$INITDIR/lib/modules/xnu.ko"
+cp "$MACHO" "$INITDIR/lib/firmware/xnu/kernel.macho"
+
+cat > "$INITDIR/init" <<EOF
+#!/bin/sh
+export PATH=/bin:/sbin
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev 2>/dev/null || true
+
+echo "=== xnulinux x86_64 QEMU test VM ==="
+uname -a
+cat /proc/cmdline
+echo "--- /proc/iomem (RAM / reserved) ---"
+grep -E "System RAM|reserved|usable" /proc/iomem | head -n 30
+
+echo "=== [1/3] insmod fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB ==="
+insmod /lib/modules/fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB
+RC=\$?
+echo "fki.ko rc=\$RC"
+if [ "\$RC" -ne 0 ]; then
+  dmesg | tail -n 30
+  poweroff -f
+fi
+
+echo "=== [2/3] M1 test (mode=1: vmalloc + chained fixups + xnu_world_call + upcall) ==="
+insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=1
+RC1=\$?
+echo "xnu.ko mode=1 rc=\$RC1"
+rmmod xnu 2>/dev/null || true
+
+echo "=== [3/3] M2b window test (mode=3: PML4[511] PDPT[0] at 0xffffff8000200000, slide=0) ==="
+insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=3 ram_mb=64
+RC3=\$?
+echo "xnu.ko mode=3 rc=\$RC3"
+rmmod xnu 2>/dev/null || true
+
+rmmod fki 2>/dev/null || true
+
+echo "=== dmesg (fki / xnu) ==="
+dmesg | grep -E "fki:|xnu:|BUG|Oops|RIP:|Call Trace" | tail -n 80
+echo "=== DONE (mode1=\$RC1 mode3=\$RC3) ==="
+
+if [ "${SHELL_VM:-0}" = "1" ]; then
+  exec /bin/sh
+fi
+poweroff -f
+EOF
+chmod +x "$INITDIR/init"
+
+INITRD="$WORK/initramfs.cpio.gz"
+(cd "$INITDIR" && find . | cpio -o -H newc --quiet | gzip -1 > "$INITRD")
+echo "=== Initramfs built: $INITRD ($(stat -c %s "$INITRD") bytes) ==="
+
+if [ "${BUILD_ONLY:-0}" = "1" ]; then
+  exit 0
+fi
+
+if [ ! -f "$KIMG" ]; then
+  echo "x86-m1-vm: host kernel image not found at $KIMG (set KERNEL=...)" >&2
+  exit 1
+fi
+
+QEMU_ARGS=(
+  -accel kvm
+  -cpu host
+  -smp 4
+  -m 6144
+  -kernel "$KIMG"
+  -initrd "$INITRD"
+  -append "console=ttyS0 nokaslr no5lvl ibt=off pti=off nmi_watchdog=0 memmap=${CARVE_MB}M\$${CARVE_BASE} panic=-1"
+  -nographic
+  -no-reboot
+)
+[ "${GDB:-0}" = "1" ] && QEMU_ARGS+=(-s)
+[ "${WAIT_GDB:-0}" = "1" ] && QEMU_ARGS+=(-S)
+
+echo "=== Launching QEMU x86_64 Linux 6.12 test VM ==="
+exec qemu-system-x86_64 "${QEMU_ARGS[@]}"

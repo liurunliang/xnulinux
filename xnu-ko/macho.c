@@ -55,10 +55,14 @@ int macho_load(struct xnu_image *img, const void *file, unsigned long size, unsi
 	(void)err;
 
 	img->file = file; img->file_size = size;
+	img->symtab = 0; img->dysymtab = 0; img->chained_fixups = 0;
+	img->thread_starts = 0; img->thread_starts_size = 0;
+	img->entry = 0; img->kernel_mh = 0;
 	if (!file || size < sizeof(*mh) || mh->magic != MH_MAGIC_64)
 		return -ENOEXEC;
 	if (!lc_bounds_ok(img->file, size, mh->ncmds, mh->sizeofcmds))
 		return -ENOEXEC;
+	img->cputype = mh->cputype;
 	img->vmlow = ~0ULL; img->vmhigh = 0;
 	FOR_EACH_LC(img, l) {
 		if (l->cmd == LC_SEGMENT_64) {
@@ -85,12 +89,27 @@ int macho_load(struct xnu_image *img, const void *file, unsigned long size, unsi
 			if (l->cmdsize < sizeof(struct symtab_lc))
 				return -ENOEXEC;
 			img->symtab = (const void *)l;
-		} else if (l->cmd == LC_UNIXTHREAD) {
-			/* flavor, count, then arm_thread_state64: x[29], fp, lr, sp, pc */
-			if (l->cmdsize < sizeof(struct lc) + (2 + 2 * 32) * sizeof(u32_t) + sizeof(u64_t))
+		} else if (l->cmd == LC_DYSYMTAB) {
+			if (l->cmdsize < sizeof(struct dysymtab_lc))
 				return -ENOEXEC;
+			img->dysymtab = (const void *)l;
+		} else if (l->cmd == LC_DYLD_CHAINED_FIXUPS) {
+			if (l->cmdsize < sizeof(struct linkedit_data_lc))
+				return -ENOEXEC;
+			img->chained_fixups = (const void *)l;
+		} else if (l->cmd == LC_UNIXTHREAD) {
 			const u32_t *t = (const void *)(l + 1);
-			img->entry = *(const u64_t *)(t + 2 + 2 * 32);
+			if (img->cputype == CPU_TYPE_X86_64) {
+				/* flavor (4), count (42), x86_thread_state64: 16 u64 regs then rip */
+				if (l->cmdsize < sizeof(struct lc) + (2 + 2 * 16) * sizeof(u32_t) + sizeof(u64_t))
+					return -ENOEXEC;
+				img->entry = *(const u64_t *)(t + 2 + 2 * 16);
+			} else {
+				/* flavor, count, then arm_thread_state64: x[29], fp, lr, sp, pc */
+				if (l->cmdsize < sizeof(struct lc) + (2 + 2 * 32) * sizeof(u32_t) + sizeof(u64_t))
+					return -ENOEXEC;
+				img->entry = *(const u64_t *)(t + 2 + 2 * 32);
+			}
 		}
 	}
 	if (img->vmhigh <= img->vmlow)
@@ -164,18 +183,144 @@ int macho_copy(struct xnu_image *img, void *dst)
 
 static inline u64_t sign(u64_t v, unsigned key, u64_t disc)
 {
+#if defined(__aarch64__)
 	switch (key) {
 	case 0: asm volatile(".arch_extension pauth\n\tpacia %0, %1" : "+r"(v) : "r"(disc)); break;
 	case 1: asm volatile(".arch_extension pauth\n\tpacib %0, %1" : "+r"(v) : "r"(disc)); break;
 	case 2: asm volatile(".arch_extension pauth\n\tpacda %0, %1" : "+r"(v) : "r"(disc)); break;
 	default: asm volatile(".arch_extension pauth\n\tpacdb %0, %1" : "+r"(v) : "r"(disc)); break;
 	}
+#else
+	(void)key;
+	(void)disc;
+#endif
 	return v;
 }
 
-/* Runs inside fki_enter() with the XNU kernel keys loaded. */
+static int macho_rebase_chained_x86_64(struct xnu_image *img)
+{
+	const struct linkedit_data_lc *cf = img->chained_fixups;
+	if (!cf || !cf->datasize)
+		return 0;
+	if ((u64_t)cf->dataoff > img->file_size || (u64_t)cf->datasize > img->file_size - cf->dataoff ||
+	    cf->datasize < 28)
+		return -ENOEXEC;
+	const unsigned char *base = img->file + cf->dataoff;
+	u32_t dsize = cf->datasize;
+	u32_t starts_off = *(const u32_t *)(base + 4);
+	if (starts_off > dsize || dsize - starts_off < 4)
+		return -ENOEXEC;
+	u32_t seg_count = *(const u32_t *)(base + starts_off);
+	if ((u64_t)seg_count > (dsize - starts_off - 4) / 4)
+		return -ENOEXEC;
+	const u32_t *seg_offs = (const u32_t *)(base + starts_off + 4);
+	u64_t lo = img->vmlow + img->slide, hi = img->vmhigh + img->slide;
+	int n = 0;
+
+	for (u32_t s = 0; s < seg_count; s++) {
+		u32_t soff = seg_offs[s];
+		if (!soff)
+			continue;
+		if (soff > dsize - starts_off || (dsize - starts_off - soff) < 22)
+			return -ENOEXEC;
+		const unsigned char *si = base + starts_off + soff;
+		unsigned short page_size = *(const unsigned short *)(si + 4);
+		unsigned short ptr_fmt = *(const unsigned short *)(si + 6);
+		u64_t seg_off = *(const u64_t *)(si + 8);
+		unsigned short page_count = *(const unsigned short *)(si + 20);
+		if (!page_size || (u64_t)page_count > (dsize - starts_off - soff - 22) / 2)
+			return -ENOEXEC;
+		const unsigned short *pstarts = (const unsigned short *)(si + 22);
+		u64_t stride = (ptr_fmt == 8) ? 1 : 4;	/* DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE uses 1-byte stride */
+		for (unsigned short p = 0; p < page_count; p++) {
+			if (pstarts[p] == 0xffff)
+				continue;
+			u64_t addr = lo + seg_off + (u64_t)p * page_size + pstarts[p];
+			for (;;) {
+				if (addr < lo || addr > hi - 8)
+					return -ENOEXEC;
+				u64_t raw = *(u64_t *)addr;
+				u64_t next;
+				if (ptr_fmt == 2 || ptr_fmt == 6) {
+					/* DYLD_CHAINED_PTR_64 (2) / DYLD_CHAINED_PTR_64_OFFSET (6) */
+					int bind = (int)((raw >> 63) & 1);
+					next = (raw >> 51) & 0xfffULL;
+					if (!bind) {
+						u64_t target = raw & 0xfffffffffULL;
+						u64_t high8 = (raw >> 36) & 0xffULL;
+						u64_t val = (ptr_fmt == 6) ? (lo + target) : (target + img->slide);
+						if (high8)
+							val = (high8 << 56) | (val & 0x00ffffffffffffffULL);
+						*(u64_t *)addr = val;
+						n++;
+					}
+				} else if (ptr_fmt == 5 || ptr_fmt == 8) {
+					/* DYLD_CHAINED_PTR_64_KERNEL_CACHE (5) / X86_64_KERNEL_CACHE (8) */
+					next = (raw >> 51) & 0xfffULL;
+					u64_t target = raw & 0x3fffffffULL;
+					*(u64_t *)addr = lo + target;
+					n++;
+				} else {
+					return -ENOEXEC;
+				}
+				if (!next)
+					break;
+				addr += next * stride;
+			}
+		}
+	}
+	return n;
+}
+
+static int macho_rebase_x86_64(struct xnu_image *img)
+{
+	if (img->chained_fixups && img->chained_fixups->datasize)
+		return macho_rebase_chained_x86_64(img);
+	if (!img->slide)
+		return 0;
+	if (!img->dysymtab || !img->dysymtab->nlocrel)
+		return 0;
+	const struct dysymtab_lc *ds = img->dysymtab;
+	if ((u64_t)ds->locreloff > img->file_size ||
+	    (u64_t)ds->nlocrel > (img->file_size - ds->locreloff) / sizeof(struct reloc_info))
+		return -ENOEXEC;
+	const struct reloc_info *rel = (const void *)(img->file + ds->locreloff);
+	/* Apple ld64 x86_64 locrel r_address is a signed 32-bit offset from the first writable segment. */
+	u64_t rel_base_vm = img->vmlow;
+	FOR_EACH_LC(img, l) {
+		if (l->cmd != LC_SEGMENT_64)
+			continue;
+		const struct seg64 *s = (const void *)l;
+		if (s->vmsize && (s->initprot & 2) && x_strncmp(s->segname, "__PAGEZERO", 16)) {
+			rel_base_vm = s->vmaddr;
+			break;
+		}
+	}
+	u64_t lo = img->vmlow + img->slide, hi = img->vmhigh + img->slide;
+	u64_t rel_base = rel_base_vm + img->slide;
+	int n = 0;
+	for (u32_t i = 0; i < ds->nlocrel; i++) {
+		u32_t info = rel[i].r_info;
+		unsigned r_type = (info >> 28) & 0xf;
+		unsigned r_extern = (info >> 27) & 1;
+		unsigned r_length = (info >> 25) & 3;
+		unsigned r_pcrel = (info >> 24) & 1;
+		if (r_extern || r_pcrel || r_type != 0 || r_length != 3)
+			continue;
+		u64_t addr = rel_base + (long long)rel[i].r_address;
+		if (addr < lo || addr > hi - 8)
+			return -ENOEXEC;
+		*(u64_t *)addr += img->slide;
+		n++;
+	}
+	return n;
+}
+
+/* Runs inside fki_enter() with the XNU kernel keys loaded (arm64) or flat Ring 0 (x86_64). */
 int macho_rebase(struct xnu_image *img)
 {
+	if (img->cputype == CPU_TYPE_X86_64)
+		return macho_rebase_x86_64(img);
 	u64_t mh_vm = 0;
 	FOR_EACH_LC(img, l) {
 		if (l->cmd == LC_SEGMENT_64 && !x_strncmp(((const struct seg64 *)l)->segname, "__TEXT", 16) &&

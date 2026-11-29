@@ -15,6 +15,7 @@
 #include "fki.h"
 #include "fki_internal.h"
 #include <linux/fs.h>
+#include <linux/io.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>

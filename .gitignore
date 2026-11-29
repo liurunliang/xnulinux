@@ -1,0 +1,18 @@
+# Build outputs and fetched toolchains / upstream trees
+build/
+tests/x86-m1/build/
+InstallAssistant.pkg
+.codely-cli/
+
+# Linux kbuild artifacts
+*.ko
+*.o
+*.o.d
+*.mod
+*.mod.c
+.*.cmd
+.module-common.o
+Module.symvers
+modules.order
+*.symvers
+*.order

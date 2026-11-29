@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Foreign kernel interface, version 1: native x86_64 (Ring 0) backend.
+ */
+#include "fki.h"
+#include "fki_internal.h"
+#include <linux/efi.h>
+#include <linux/gfp.h>
+#include <linux/io.h>
+#include <linux/ioport.h>
+#include <linux/irqflags.h>
+#include <linux/kprobes.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/preempt.h>
+#include <linux/printk.h>
+#include <linux/sched.h>
+#include <linux/sched/task_stack.h>
+#include <linux/smp.h>
+#include <linux/uaccess.h>
+#include <linux/vmalloc.h>
+#include <asm/cpufeature.h>
+#include <asm/fpu/api.h>
+#include <asm/nospec-branch.h>
+#include <asm/page.h>
+#include <asm/pgtable.h>
+#include <asm/processor.h>
+#include <asm/special_insns.h>
+#include <asm/tlbflush.h>
+#include <asm/tsc.h>
+
+unsigned long fki_caps(void)
+{
+	/* Native Ring 0 x86_64: no EL0 host mode, no PAC, no hardware execute-only PTEs. */
+	return 0;
+}
+EXPORT_SYMBOL(fki_caps);
+
+int fki_cpu_id(void)
+{
+	return smp_processor_id();
+}
+EXPORT_SYMBOL(fki_cpu_id);
+
+/*
+ * Out-of-tree form: stock kernels do not export set_memory_x() / alloc_contig_pages() /
+ * cma_alloc(). Resolve them once through kallsyms (via a kprobe), matching fki_arm64.c.
+ */
+typedef int (*set_memory_fn)(unsigned long addr, int numpages);
+typedef struct page *(*alloc_contig_fn)(unsigned long nr_pages, gfp_t gfp, int nid, nodemask_t *nodemask);
+typedef void (*free_contig_fn)(unsigned long pfn, unsigned long nr_pages);
+static alloc_contig_fn p_alloc_contig;
+static free_contig_fn p_free_contig;
+struct cma;
+static struct cma **p_cma_area;
+static struct page *(*p_cma_alloc)(struct cma *, unsigned long, unsigned int, bool);
+static bool (*p_cma_release)(struct cma *, const struct page *, unsigned long);
+static set_memory_fn p_set_memory_x, p_set_memory_nx;
+static unsigned long p_stext, p_end;
+static int (*p_efi_mem_type)(unsigned long);
+
+static int fki_resolve(void)
+{
+	static unsigned long (*lookup)(const char *);
+	struct kprobe kp = { .symbol_name = "kallsyms_lookup_name" };
+
+	if (p_set_memory_x)
+		return 0;
+	if (!lookup) {
+		if (register_kprobe(&kp))
+			return -ENOENT;
+		lookup = (void *)kp.addr;
+		unregister_kprobe(&kp);
+	}
+	p_set_memory_x = (set_memory_fn)lookup("set_memory_x");
+	p_set_memory_nx = (set_memory_fn)lookup("set_memory_nx");
+	p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages_noprof");
+	if (!p_alloc_contig)
+		p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages");
+	p_free_contig = (free_contig_fn)lookup("free_contig_range");
+	p_cma_area = (struct cma **)lookup("dma_contiguous_default_area");
+	p_cma_alloc = (void *)lookup("cma_alloc");
+	p_cma_release = (void *)lookup("cma_release");
+	p_stext = lookup("_stext");
+	p_end = lookup("_end");
+	p_efi_mem_type = (void *)lookup("efi_mem_type");
+	return p_set_memory_x && p_set_memory_nx ? 0 : -ENOENT;
+}
+
+int fki_region_alloc(unsigned long size, struct fki_region *r)
+{
+	unsigned long n = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	void *va;
+	int err;
+
+	err = fki_resolve();
+	if (err)
+		return err;
+	va = vzalloc(n << PAGE_SHIFT);
+	if (!va)
+		return -ENOMEM;
+	err = p_set_memory_x((unsigned long)va, (int)n);
+	if (err) {
+		vfree(va);
+		return err;
+	}
+	r->va = va;
+	r->pa = page_to_phys(vmalloc_to_page(va));
+	r->size = n << PAGE_SHIFT;
+	r->handle = NULL;
+	return 0;
+}
+EXPORT_SYMBOL(fki_region_alloc);
+
+void fki_region_free(struct fki_region *r)
+{
+	if (!r || !r->va)
+		return;
+	if (p_set_memory_nx)
+		p_set_memory_nx((unsigned long)r->va, (int)(r->size >> PAGE_SHIFT));
+	vfree(r->va);
+}
+EXPORT_SYMBOL(fki_region_free);
+
+void fki_fpsimd_forget(void)
+{
+	/*
+	 * Save any active Linux task FPU/SSE/AVX state back to memory and mark this CPU's
+	 * FPU owner NULL so the foreign kernel can freely own the live FPU registers.
+	 */
+	if (irq_fpu_usable()) {
+		kernel_fpu_begin();
+		kernel_fpu_end();
+	}
+}
+
+unsigned long fki_enter(const struct fki_pac_keys *foreign, struct fki_pac_keys *saved)
+{
+	unsigned long flags;
+
+	(void)foreign;
+	(void)saved;
+	fki_fpsimd_forget();
+	preempt_disable();
+	local_irq_save(flags);
+	return flags;
+}
+EXPORT_SYMBOL(fki_enter);
+
+void fki_leave(unsigned long cookie, const struct fki_pac_keys *saved)
+{
+	(void)saved;
+	local_irq_restore(cookie);
+	preempt_enable();
+}
+EXPORT_SYMBOL(fki_leave);
+
+int fki_pac_swap(const struct fki_pac_keys *load, struct fki_pac_keys *save)
+{
+	(void)load;
+	(void)save;
+	return 0;
+}
+EXPORT_SYMBOL(fki_pac_swap);
+
+fki_u64 fki_counter_frequency(void)
+{
+	return (fki_u64)tsc_khz * 1000ULL;
+}
+EXPORT_SYMBOL(fki_counter_frequency);
+
+fki_u64 fki_counter(void)
+{
+	return rdtsc_ordered();
+}
+EXPORT_SYMBOL(fki_counter);
+
+/* ---- foreign kernel faults ---- */
+
+static unsigned long fki_fault_lo, fki_fault_hi;
+static int (*fki_fault_handler)(unsigned long far, unsigned long esr, void *regs);
+
+static int fki_fault_pre(struct kprobe *p, struct pt_regs *kregs)
+{
+	/* do_kern_addr_fault(struct pt_regs *regs, unsigned long hw_error_code, unsigned long address) */
+	struct pt_regs *regs = (struct pt_regs *)kregs->di;
+	unsigned long err_code = kregs->si;
+	unsigned long far = kregs->dx;
+	int (*h)(unsigned long, unsigned long, void *) = READ_ONCE(fki_fault_handler);
+
+	if (!h || !regs || user_mode(regs))
+		return 0;
+	if ((far < fki_fault_lo || far >= fki_fault_hi) &&
+	    (instruction_pointer(regs) < fki_fault_lo || instruction_pointer(regs) >= fki_fault_hi))
+		return 0;
+	if (h(far, err_code, regs))
+		return 0;
+	/* Skip do_kern_addr_fault by returning directly to its caller. */
+	kregs->ip = *(unsigned long *)kregs->sp;
+	kregs->sp += sizeof(unsigned long);
+	return 1;
+}
+NOKPROBE_SYMBOL(fki_fault_pre);
+
+unsigned long fki_regs_pc(void *regs) { return instruction_pointer((struct pt_regs *)regs); }
+EXPORT_SYMBOL(fki_regs_pc);
+unsigned long fki_regs_lr(void *regs) { return ((struct pt_regs *)regs)->bp; }
+EXPORT_SYMBOL(fki_regs_lr);
+unsigned long fki_regs_pstate(void *regs) { return ((struct pt_regs *)regs)->flags; }
+EXPORT_SYMBOL(fki_regs_pstate);
+void fki_regs_set_pc(void *regs, unsigned long pc) { instruction_pointer_set((struct pt_regs *)regs, pc); }
+EXPORT_SYMBOL(fki_regs_set_pc);
+
+static unsigned long *fki_x86_reg_ptr(struct pt_regs *r, unsigned int n)
+{
+	switch (n) {
+	case 0: return &r->ax;
+	case 1: return &r->bx;
+	case 2: return &r->cx;
+	case 3: return &r->dx;
+	case 4: return &r->si;
+	case 5: return &r->di;
+	case 6: return &r->bp;
+	case 7: return &r->sp;
+	case 8: return &r->r8;
+	case 9: return &r->r9;
+	case 10: return &r->r10;
+	case 11: return &r->r11;
+	case 12: return &r->r12;
+	case 13: return &r->r13;
+	case 14: return &r->r14;
+	case 15: return &r->r15;
+	default: return NULL;
+	}
+}
+
+void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v)
+{
+	unsigned long *p = fki_x86_reg_ptr((struct pt_regs *)regs, n);
+
+	if (p)
+		*p = v;
+}
+EXPORT_SYMBOL(fki_regs_set_reg);
+
+unsigned long fki_regs_reg(void *regs, unsigned int n)
+{
+	unsigned long *p = fki_x86_reg_ptr((struct pt_regs *)regs, n);
+
+	return p ? *p : 0;
+}
+EXPORT_SYMBOL(fki_regs_reg);
+
+static struct kprobe fki_fault_kp = { .symbol_name = "do_kern_addr_fault", .pre_handler = fki_fault_pre };
+static int fki_fault_registered;
+
+int fki_fault_register(unsigned long lo, unsigned long hi, int (*handler)(unsigned long far, unsigned long esr, void *regs))
+{
+	int err;
+
+	if (fki_fault_registered)
+		return -EBUSY;
+	fki_fault_lo = lo;
+	fki_fault_hi = hi;
+	WRITE_ONCE(fki_fault_handler, handler);
+	err = register_kprobe(&fki_fault_kp);
+	if (err) {
+		WRITE_ONCE(fki_fault_handler, NULL);
+		return err;
+	}
+	fki_fault_registered = 1;
+	return 0;
+}
+EXPORT_SYMBOL(fki_fault_register);
+
+void fki_fault_unregister(void)
+{
+	if (!fki_fault_registered)
+		return;
+	unregister_kprobe(&fki_fault_kp);
+	WRITE_ONCE(fki_fault_handler, NULL);
+	fki_fault_registered = 0;
+	memset(&fki_fault_kp, 0, sizeof(fki_fault_kp));
+	fki_fault_kp.symbol_name = "do_kern_addr_fault";
+	fki_fault_kp.pre_handler = fki_fault_pre;
+}
+EXPORT_SYMBOL(fki_fault_unregister);
+
+fki_u64 fki_phys_peek(fki_u64 pa)
+{
+	if (!pfn_valid(PHYS_PFN(pa)))
+		return ~0ULL;
+	return READ_ONCE(*(u64 *)phys_to_virt(pa & ~7ULL));
+}
+EXPORT_SYMBOL(fki_phys_peek);
+
+/* ---- contiguous memory and the PML4[511] PDPT foreign window ---- */
+
+static unsigned long carve_base, carve_mb, reserve_mb;
+module_param(carve_base, ulong, 0444);
+module_param(carve_mb, ulong, 0444);
+module_param(reserve_mb, ulong, 0444);
+static struct page *resv_pg;
+static unsigned long resv_cnt;
+static bool resv_used, carve_used;
+
+static void fki_reserve(void)
+{
+	unsigned long cnt = ALIGN(reserve_mb << 20, SZ_2M) >> PAGE_SHIFT;
+
+	if (carve_mb)
+		pr_info("fki: %lu MiB at %#lx for the foreign kernel's DRAM (outside the host's memory)\n",
+			carve_mb, carve_base);
+	if (!reserve_mb || fki_resolve() || !p_cma_area || !*p_cma_area || !p_cma_alloc)
+		return;
+	resv_pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
+	if (resv_pg)
+		resv_cnt = cnt;
+	pr_info("fki: %lu MiB for the foreign kernel's DRAM %s\n", reserve_mb, resv_pg ? "reserved" : "NOT reserved (CMA)");
+}
+
+static int fki_carve_check(unsigned long base, unsigned long len)
+{
+	unsigned long end = base + len;
+
+	if (end < base) {
+		pr_err("fki: carve-out [%#lx, %#lx) overflows physical address space\n", base, end);
+		return -EINVAL;
+	}
+	if (p_efi_mem_type && p_efi_mem_type(base) != -ENOTSUPP) {
+		unsigned long a;
+
+		for (a = base; a < end; a += SZ_2M) {
+			int t = p_efi_mem_type(a);
+
+			if (t != EFI_LOADER_CODE && t != EFI_LOADER_DATA && t != EFI_BOOT_SERVICES_CODE &&
+			    t != EFI_BOOT_SERVICES_DATA && t != EFI_CONVENTIONAL_MEMORY) {
+				pr_err("fki: carve-out [%#lx, %#lx) is not all RAM (EFI type %d at %#lx)\n",
+				       base, end, t, a);
+				return -EINVAL;
+			}
+		}
+	}
+	if (p_stext && p_end && p_stext >= __START_KERNEL_map) {
+		unsigned long k_start = p_stext - __START_KERNEL_map + phys_base;
+		unsigned long k_end = p_end - __START_KERNEL_map + phys_base;
+
+		if (base < k_end && k_start < end) {
+			pr_err("fki: carve-out [%#lx, %#lx) overlaps Linux kernel image [%#lx, %#lx)\n",
+			       base, end, k_start, k_end);
+			return -EBUSY;
+		}
+	}
+	if (region_intersects(base, len, IORESOURCE_SYSTEM_RAM, IORES_DESC_NONE) != REGION_DISJOINT) {
+		pr_err("fki: carve-out [%#lx, %#lx) overlaps IORESOURCE_SYSTEM_RAM (check memmap= and carve_base)\n",
+		       base, end);
+		return -EBUSY;
+	}
+	if (region_intersects(base, len, IORESOURCE_MEM, IORES_DESC_NONE) != REGION_DISJOINT) {
+		/*
+		 * On x86_64, booting with memmap=SIZE$BASE marks the carve-out as E820_TYPE_RESERVED
+		 * (IORES_DESC_RESERVED) instead of omitting it from iomem_resource as mem= does.
+		 * Permit an exact/fully-covered IORES_DESC_RESERVED range, while still refusing any
+		 * mixed or non-reserved IORESOURCE_MEM (PCI BARs, ACPI tables, crashkernel, etc.).
+		 */
+		if (region_intersects(base, len, IORESOURCE_MEM, IORES_DESC_RESERVED) != REGION_INTERSECTS) {
+			pr_err("fki: carve-out [%#lx, %#lx) overlaps busy/non-reserved IORESOURCE_MEM (check /proc/iomem)\n",
+			       base, end);
+			return -EBUSY;
+		}
+	}
+	return 0;
+}
+
+int fki_contig_alloc(unsigned long size, struct fki_region *r)
+{
+	unsigned long n = 1;
+	struct page *pg;
+	int err = fki_resolve();
+
+	if (err)
+		return err;
+	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (SZ_2M - 1))) {
+		unsigned long clen = ALIGN(size, SZ_2M);
+		void *va;
+
+		err = fki_carve_check(carve_base, clen);
+		if (err)
+			return err;
+		va = memremap(carve_base, clen, MEMREMAP_WB);
+		if (va) {
+			carve_used = true;
+			r->va = va;
+			r->size = clen;
+			memset(r->va, 0, r->size);
+			r->pa = carve_base;
+			r->handle = (void *)4UL;
+			return 0;
+		}
+		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
+	}
+	if (resv_pg && !resv_used && ALIGN(size, SZ_2M) >> PAGE_SHIFT <= resv_cnt) {
+		resv_used = true;
+		r->va = page_address(resv_pg);
+		r->size = ALIGN(size, SZ_2M);
+		memset(r->va, 0, r->size);
+		r->pa = page_to_phys(resv_pg);
+		r->handle = (void *)((unsigned long)resv_pg | 2);
+		return 0;
+	}
+	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
+		unsigned long cnt = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
+
+		pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
+		if (pg) {
+			r->va = page_address(pg);
+			memset(r->va, 0, cnt << PAGE_SHIFT);
+			r->pa = page_to_phys(pg);
+			r->size = cnt << PAGE_SHIFT;
+			r->handle = (void *)((unsigned long)pg | 1);
+			return 0;
+		}
+	}
+	if (!p_alloc_contig)
+		return -ENOENT;
+	while ((n << PAGE_SHIFT) < size)
+		n <<= 1;
+	pg = p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL);
+	if (!pg)
+		return -ENOMEM;
+	r->va = page_address(pg);
+	memset(r->va, 0, n << PAGE_SHIFT);
+	r->pa = page_to_phys(pg);
+	r->size = n << PAGE_SHIFT;
+	r->handle = pg;
+	return 0;
+}
+EXPORT_SYMBOL(fki_contig_alloc);
+
+void fki_contig_free(struct fki_region *r)
+{
+	if (!r || !r->va)
+		return;
+	if ((unsigned long)r->handle == 4) {
+		memunmap(r->va);
+		carve_used = false;
+		return;
+	}
+	if ((unsigned long)r->handle & 2) {
+		resv_used = false;
+		return;
+	}
+	if ((unsigned long)r->handle & 1) {
+		p_cma_release(*p_cma_area, (struct page *)((unsigned long)r->handle & ~1UL), r->size >> PAGE_SHIFT);
+		return;
+	}
+	if (p_free_contig)
+		p_free_contig(page_to_pfn((struct page *)r->handle), r->size >> PAGE_SHIFT);
+}
+EXPORT_SYMBOL(fki_contig_free);
+
+/*
+ * Top foreign window on 4-level x86_64: the PDPT (L3 / 1 GiB entries) pointed to by PML4[(va >> 39) & 511].
+ * For va in [0xffffff8000000000, 0xffffffeeffffffff], that is PML4[511] slots PDPT[0..443], which Linux leaves empty.
+ */
+int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
+{
+	u64 cr3_pa = __read_cr3() & PHYSICAL_PAGE_MASK;
+	u64 *pml4 = phys_to_virt(cr3_pa);
+	u64 e = READ_ONCE(pml4[(va >> 39) & 511]);
+
+	if (!(e & _PAGE_PRESENT) || (e & _PAGE_PSE))
+		return -ENOENT;
+	*l1_pa = e & PHYSICAL_PAGE_MASK;
+	*l1_va = phys_to_virt(*l1_pa);
+	return 0;
+}
+EXPORT_SYMBOL(fki_window_l1);
+
+static void fki_tlb_flush_cpu(void *unused)
+{
+	(void)unused;
+	__flush_tlb_all();
+}
+
+void fki_window_set(unsigned long long *slot, fki_u64 desc)
+{
+	WRITE_ONCE(*slot, desc);
+	wmb();
+	__flush_tlb_all();
+	if (!irqs_disabled() && num_online_cpus() > 1)
+		smp_call_function(fki_tlb_flush_cpu, NULL, 1);
+}
+EXPORT_SYMBOL(fki_window_set);
+
+/* ---- Linux-compliant alternate stack & RFLAGS preservation ---- */
+
+static void *fki_alt_stack[NR_CPUS];
+#define FKI_ALT_STACK_ORDER get_order(2 * THREAD_SIZE)
+
+asmlinkage __visible noinline void fki_stack_call(void (*fn)(void *), void *arg);
+asmlinkage __visible noinline void fki_stack_call(void (*fn)(void *), void *arg)
+{
+	fn(arg);
+}
+
+/* Defined in fki_x86_64_asm.S */
+void fki_run_on_stack(void (*fn)(void *), void *arg, void *top);
+
+void fki_arch_linux_runs(void (*fn)(void *), void *arg)
+{
+	unsigned long flags;
+	unsigned long sp;
+	int cpu = smp_processor_id();
+
+	local_save_flags(flags);
+	asm volatile("movq %%rsp, %0" : "=r"(sp));
+	if (object_is_on_stack((void *)sp))
+		fn(arg);
+	else
+		fki_run_on_stack(fn, arg, (char *)fki_alt_stack[cpu] + (2 * THREAD_SIZE));
+	local_irq_restore(flags);
+}
+
+int fki_cpu_mpidr(int cpu, fki_u64 *mpidr)
+{
+	int lcpu = fki_cpu_map(cpu);
+
+	if (lcpu < 0 || lcpu >= nr_cpu_ids || !cpu_online(lcpu))
+		return -EINVAL;
+	/* On x86_64, return the Linux logical CPU id (matching IA32_TSC_AUX & 0xfff from rdtscp). */
+	*mpidr = (fki_u64)lcpu;
+	return 0;
+}
+EXPORT_SYMBOL(fki_cpu_mpidr);
+
+/* ---- FKI v1 EL0-host primitives (unsupported on native Ring 0 x86_64) ---- */
+
+int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL(fki_kmem_alloc);
+int fki_kmem_alias(struct fki_region *r, unsigned long va, unsigned long size) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL(fki_kmem_alias);
+void fki_kmem_free(struct fki_region *r) {}
+EXPORT_SYMBOL(fki_kmem_free);
+int fki_high_map(unsigned long va, fki_u64 xpa, unsigned long size, int prot) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL(fki_high_map);
+void fki_high_unmap(unsigned long va, unsigned long size) {}
+EXPORT_SYMBOL(fki_high_unmap);
+void fki_high_flush(void) {}
+EXPORT_SYMBOL(fki_high_flush);
+int fki_high_txn_begin(unsigned long va, unsigned long size, void **handle_out)
+{
+	if (handle_out)
+		*handle_out = NULL;
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL(fki_high_txn_begin);
+void fki_high_txn_restore(void *txn) {}
+EXPORT_SYMBOL(fki_high_txn_restore);
+void fki_high_txn_end(void *txn) {}
+EXPORT_SYMBOL(fki_high_txn_end);
+
+int fki_high_read_u64x2(unsigned long va, fki_u64 *out0, fki_u64 *out1)
+{
+	fki_u64 pair[2];
+
+	if (!out0 || !out1 || (va & 7UL) || va < 0xffffff8000000000UL || va > 0xffffffee00000000UL - sizeof(pair))
+		return -EFAULT;
+	if (copy_from_kernel_nofault(pair, (const void *)va, sizeof(pair)) != 0)
+		return -EFAULT;
+	*out0 = pair[0];
+	*out1 = pair[1];
+	return 0;
+}
+EXPORT_SYMBOL(fki_high_read_u64x2);
+
+void fki_icache_flush(unsigned long va, unsigned long size)
+{
+	(void)va;
+	(void)size;
+	/* x86_64 has coherent I/D caches; serialize the pipeline. */
+	sync_core();
+}
+EXPORT_SYMBOL(fki_icache_flush);
+
+void *fki_as_create(void) { return NULL; }
+EXPORT_SYMBOL(fki_as_create);
+void fki_as_destroy(void *as) {}
+EXPORT_SYMBOL(fki_as_destroy);
+int fki_as_map(void *as, unsigned long va, fki_u64 xpa, unsigned long size, int prot) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL(fki_as_map);
+void fki_as_unmap(void *as, unsigned long va, unsigned long size) {}
+EXPORT_SYMBOL(fki_as_unmap);
+void fki_as_flush(void *as) {}
+EXPORT_SYMBOL(fki_as_flush);
+
+void *fki_utcb_create(void *as) { return NULL; }
+EXPORT_SYMBOL(fki_utcb_create);
+void fki_utcb_destroy(void *utcb) {}
+EXPORT_SYMBOL(fki_utcb_destroy);
+int fki_utcb_set_as(void *utcb, void *as) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL(fki_utcb_set_as);
+int fki_utcb_set_pac(void *utcb, const struct fki_pac_keys *keys) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL(fki_utcb_set_pac);
+int fki_utcb_run(void *utcb, struct fki_utcb_regs *regs, struct fki_utcb_stop *stop) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL(fki_utcb_run);
+int fki_utcb_resume(void *utcb, struct fki_utcb_regs *regs, struct fki_utcb_stop *stop) { return -ENOSYS; }
+EXPORT_SYMBOL(fki_utcb_resume);
+int fki_utcb_sync_regs(void *utcb, struct fki_utcb_regs *regs) { return -ENOSYS; }
+EXPORT_SYMBOL(fki_utcb_sync_regs);
+int fki_utcb_fpu_read(void *utcb, void *buf, unsigned long len) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL(fki_utcb_fpu_read);
+int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len) { return -EOPNOTSUPP; }
+EXPORT_SYMBOL(fki_utcb_fpu_write);
+
+/* ---- arch init / exit ---- */
+
+static void fki_free_alt_stacks(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		if (fki_alt_stack[cpu])
+			free_pages((unsigned long)fki_alt_stack[cpu], FKI_ALT_STACK_ORDER);
+		fki_alt_stack[cpu] = NULL;
+	}
+}
+
+int fki_arch_init(void)
+{
+	int cpu;
+
+	if (pgtable_l5_enabled()) {
+		pr_err("fki: 5-level paging (LA57) is enabled; XNU x86_64 requires 4-level paging (boot with no5lvl)\n");
+		return -ENODEV;
+	}
+#ifdef X86_FEATURE_IBT
+	if (cpu_feature_enabled(X86_FEATURE_IBT)) {
+		pr_err("fki: hardware Kernel IBT (CET) is active; foreign XNU code lacks endbr64 (boot with ibt=off)\n");
+		return -ENODEV;
+	}
+#endif
+	if (!cpu_feature_enabled(X86_FEATURE_FSGSBASE)) {
+		pr_err("fki: CPU/kernel lacks FSGSBASE support required for fast GSBASE world switch\n");
+		return -ENODEV;
+	}
+	if (!boot_cpu_has(X86_FEATURE_RDTSCP)) {
+		pr_err("fki: CPU lacks RDTSCP (IA32_TSC_AUX) required for per-CPU world lookup\n");
+		return -ENODEV;
+	}
+#ifdef X86_FEATURE_PTI
+	if (static_cpu_has(X86_FEATURE_PTI))
+		pr_warn("fki: Linux PTI (KPTI) is enabled; M2/M3 hosted XNU recommends booting with pti=off\n");
+#endif
+	for_each_possible_cpu(cpu) {
+		struct page *pg = alloc_pages(GFP_KERNEL, FKI_ALT_STACK_ORDER);
+
+		if (!pg) {
+			fki_free_alt_stacks();
+			return -ENOMEM;
+		}
+		fki_alt_stack[cpu] = page_address(pg);
+	}
+	fki_reserve();
+	pr_info("fki: x86_64 Ring 0 backend ready (tsc_khz=%u, 4-level paging, FSGSBASE, RDTSCP)\n", tsc_khz);
+	return 0;
+}
+
+void fki_arch_exit(void)
+{
+	if (resv_pg && !resv_used)
+		p_cma_release(*p_cma_area, resv_pg, resv_cnt);
+	fki_free_alt_stacks();
+}
