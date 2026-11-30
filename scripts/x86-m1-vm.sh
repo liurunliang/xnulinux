@@ -151,9 +151,14 @@ M4A_SNAPSHOT="${M4A_SNAPSHOT:-1}"
 M4A_BOOT_ARGS="${M4A_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050}"
 M4C_DISK="${M4C_DISK:-$ROOT/build/macos26-intel/test-data.hfs}"
 M4C_SNAPSHOT="${M4C_SNAPSHOT:-1}"
-M5_FB_W="${M5_FB_W:-$([ "$TEST_MODE" = "m5b" ] && echo 1280 || echo 640)}"
-M5_FB_H="${M5_FB_H:-$([ "$TEST_MODE" = "m5b" ] && echo 800 || echo 480)}"
+M5_FB_W="${M5_FB_W:-$([ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ] && echo 1280 || echo 640)}"
+M5_FB_H="${M5_FB_H:-$([ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ] && echo 800 || echo 480)}"
 M5_OUT_DIR="${M5_OUT_DIR:-}"
+XM2V_PORT="${XM2V_PORT:-7001}"
+if [ "$TEST_MODE" = "m6" ]; then
+  [[ "$M4A_BOOT_ARGS" != *"xm2v-remote="* ]] && M4A_BOOT_ARGS="$M4A_BOOT_ARGS xm2v-remote=1"
+  [[ "$M4A_BOOT_ARGS" != *"bt-transport-override="* ]] && M4A_BOOT_ARGS="$M4A_BOOT_ARGS bt-transport-override=10"
+fi
 
 # 2b. For TEST_MODE=m3, build the freestanding static x86_64 Mach-O /sbin/launchd if HOSTDISK not given.
 if [ "$TEST_MODE" = "m3" ] && [ -z "$HOSTDISK" ]; then
@@ -165,16 +170,25 @@ if [ "$TEST_MODE" = "m3" ] && [ -z "$HOSTDISK" ]; then
     -c "$ROOT/tests/x86-m1/m3_launchd.c" -o "$WORK/m3_launchd.o"
   "$APPLE_LD" -arch x86_64 -static -e __start "$WORK/m3_launchd.o" -o "$WORK/launchd"
   HOSTDISK="$WORK/launchd"
-elif [ "$TEST_MODE" = "m5b" ]; then
-  SDK="$ROOT/build/dvm/toolchains/sdks/MacOSX26.1.sdk"
-  [ -d "$SDK" ] || { echo "x86-m1-vm: missing $SDK" >&2; exit 1; }
-  echo "=== Building macOS x86_64 CoreGraphics/IOFramebuffer demo for M5b ==="
-  mkdir -p "$INITDIR/tmp/www"
-  clang -target x86_64-apple-macos15 -fuse-ld=lld -Wall -Wextra -Werror \
-    -isysroot "$SDK" -F "$SDK/System/Library/Frameworks" \
-    -framework IOKit -framework CoreGraphics -framework CoreFoundation -framework CoreText \
-    "$ROOT/tests/x86-m1/m5_fb_demo.c" -o "$INITDIR/tmp/www/m5_fb_demo"
-  echo "=== Building xm2v-relay for M5b XnuDrm hostcall verification ==="
+elif [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
+  if [ "$TEST_MODE" = "m5b" ]; then
+    SDK="$ROOT/build/dvm/toolchains/sdks/MacOSX26.1.sdk"
+    [ -d "$SDK" ] || { echo "x86-m1-vm: missing $SDK" >&2; exit 1; }
+    echo "=== Building macOS x86_64 CoreGraphics/IOFramebuffer demo for M5b ==="
+    mkdir -p "$INITDIR/tmp/www"
+    clang -target x86_64-apple-macos15 -fuse-ld=lld -Wall -Wextra -Werror \
+      -isysroot "$SDK" -F "$SDK/System/Library/Frameworks" \
+      -framework IOKit -framework CoreGraphics -framework CoreFoundation -framework CoreText \
+      "$ROOT/tests/x86-m1/m5_fb_demo.c" -o "$INITDIR/tmp/www/m5_fb_demo"
+  fi
+  if [ "$TEST_MODE" = "m6" ] && [ -n "${M6_PROBE_BIN:-}" ] && [ -f "$M6_PROBE_BIN" ]; then
+    mkdir -p "$INITDIR/tmp/www"
+    cp "$M6_PROBE_BIN" "$INITDIR/tmp/www/m6_probe"
+  fi
+  if [ "$TEST_MODE" = "m6" ] && [ -n "${M6_INPUT_FILE:-}" ] && [ -f "$M6_INPUT_FILE" ]; then
+    cp "$M6_INPUT_FILE" "$INITDIR/tmp/m6_input.ev"
+  fi
+  echo "=== Building xm2v-relay for $TEST_MODE XnuDrm hostcall bridge ==="
   bash "$ROOT/gpu/xnu-m2v-remote/build.sh" relay
   cp "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" "$INITDIR/bin/xm2v-relay"
   mkdir -p "$INITDIR/lib64" "$INITDIR/lib/x86_64-linux-gnu"
@@ -198,9 +212,12 @@ if [ "$TEST_MODE" = "m3b" ]; then
     xz -dc "$ko" > "$INITDIR/lib/modules/$(basename "${ko%.xz}")"
   done
   SHARE_DIR="${SHARE_DIR:-$ROOT/build/macos26-intel}"
-elif [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; then
+elif [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
   xz -dc "/lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko.xz" > "$INITDIR/lib/modules/virtio_blk.ko"
-  if { [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; } && [ -n "$M5_OUT_DIR" ]; then
+  if [ "$TEST_MODE" = "m6" ]; then
+    xz -dc "/lib/modules/$KVER/kernel/drivers/net/ethernet/intel/e1000/e1000.ko.xz" > "$INITDIR/lib/modules/e1000.ko"
+  fi
+  if { [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; } && [ -n "$M5_OUT_DIR" ]; then
     mkdir -p "$INITDIR/mnt"
     for ko in \
       "/lib/modules/$KVER/kernel/fs/netfs/netfs.ko.xz" \
@@ -213,7 +230,7 @@ elif [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m
   fi
 fi
 
-if { [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; } && [ -n "${M4A_CONSOLE_CMD:-}" ]; then
+if { [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; } && [ -n "${M4A_CONSOLE_CMD:-}" ]; then
   printf '%b' "$M4A_CONSOLE_CMD" > "$INITDIR/tmp/xnu_cmd.txt"
 elif [ "$TEST_MODE" = "m3b" ] && [ -n "${M3B_CONSOLE_CMD:-}" ]; then
   printf '%b' "$M3B_CONSOLE_CMD" > "$INITDIR/tmp/xnu_cmd.txt"
@@ -239,27 +256,53 @@ if [ "\$RC" -ne 0 ]; then
   poweroff -f
 fi
 
-if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; then
+if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
   echo "=== [2] $TEST_MODE full multi-user macOS 26.7.3 HFS+ boot test ==="
   insmod /lib/modules/virtio_blk.ko
   ls -la /dev/vd*
   DISK_ARG=""
   M5_ARGS=""
-  if [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; then
+  if [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
     ip addr add 10.77.0.1/24 dev xnu0
     ip link set xnu0 up
     ip addr show xnu0
     [ -b /dev/vdb ] && DISK_ARG="disk=/dev/vdb"
   fi
   RELAY_PID=""
-  if [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; then
+  if [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
     mkdir -p /tmp/www
     echo "XNULINUX_X86_HTTP_OK" > /tmp/www/index.html
     httpd -p 10.77.0.1:8080 -h /tmp/www
     if [ -x /tmp/www/m5_fb_demo ]; then
       nc -ll -p 8081 -e /bin/cat /tmp/www/m5_fb_demo &
     fi
-    if [ -x /bin/xm2v-relay ]; then
+    if [ "$TEST_MODE" = "m6" ] && [ -x /bin/xm2v-relay ]; then
+      insmod /lib/modules/e1000.ko
+      ip link set lo up
+      ip addr add 10.0.2.15/24 dev eth0
+      ip link set eth0 up
+      ip route add default via 10.0.2.2
+      CARRIER_WAIT=0
+      while [ \$CARRIER_WAIT -lt 15 ]; do
+        [ "\$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo 0)" = "1" ] && break
+        sleep 1
+        CARRIER_WAIT=\$((CARRIER_WAIT + 1))
+      done
+      echo "e1000 carrier=\$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo ?) after \${CARRIER_WAIT}s"
+      sleep 1
+      RELAY_TRY=0
+      while [ \$RELAY_TRY -lt 5 ]; do
+        /bin/xm2v-relay 10.0.2.2 $XM2V_PORT -v &
+        RELAY_PID=\$!
+        sleep 1
+        if kill -0 "\$RELAY_PID" 2>/dev/null; then
+          echo "xm2v-relay running (pid=\$RELAY_PID)"
+          break
+        fi
+        RELAY_TRY=\$((RELAY_TRY + 1))
+        sleep 1
+      done
+    elif [ -x /bin/xm2v-relay ]; then
       ip link set lo up
       nc -ll -p 7001 -e /bin/cat &
       sleep 1
@@ -271,7 +314,11 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
     : > /tmp/xnu_fb.raw
     dd if=/dev/zero of=/tmp/xnu_keystore.bin bs=1024 count=1024 2>/dev/null
     M5_ARGS="input_in=/tmp/xnu_input keystore=/tmp/xnu_keystore.bin fb_width=$M5_FB_W fb_height=$M5_FB_H fb_dump=/tmp/xnu_fb.raw fb_dump_ms=500"
-    (sleep 10; printf '\x03\x00\x00\x00\x00\x40\x00\x00\x03\x00\x01\x00\x00\x40\x00\x00\x01\x00\x10\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' >> /tmp/xnu_input) &
+    if [ "$TEST_MODE" != "m6" ]; then
+      (sleep 10; printf '\x03\x00\x00\x00\x00\x40\x00\x00\x03\x00\x01\x00\x00\x40\x00\x00\x01\x00\x10\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' >> /tmp/xnu_input) &
+    elif [ -f /tmp/m6_input.ev ]; then
+      (sleep ${M6_INPUT_DELAY:-75}; cat /tmp/m6_input.ev >> /tmp/xnu_input) &
+    fi
   fi
   TC_ARG=""
   [ -f /lib/firmware/xnu/trustcache.tc ] && TC_ARG="trustcache=xnu/trustcache.tc"
@@ -287,10 +334,10 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
     $XNU_EXTRA
   RC4=\$?
   echo "xnu.ko mode=4 ($TEST_MODE) rc=\$RC4"
-  if { [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; } && [ -d /sys/class/net/xnu0/statistics ]; then
+  if { [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; } && [ -d /sys/class/net/xnu0/statistics ]; then
     echo "xnu0 host stats: rx_packets=\$(cat /sys/class/net/xnu0/statistics/rx_packets) tx_packets=\$(cat /sys/class/net/xnu0/statistics/tx_packets)"
   fi
-  if { [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; } && [ -f /tmp/xnu_fb.raw ]; then
+  if { [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; } && [ -f /tmp/xnu_fb.raw ]; then
     FB_BYTES=\$(( $M5_FB_W * $M5_FB_H * 4 ))
     echo "fb_dump stats: size=\$(stat -c %s /tmp/xnu_fb.raw) first16=\$(hexdump -n 16 -e '4/4 "%08x "' /tmp/xnu_fb.raw) seqlock=\$(hexdump -s \$FB_BYTES -n 8 -e '2/4 "%08x "' /tmp/xnu_fb.raw)"
     if [ -n "$M5_OUT_DIR" ]; then
@@ -398,14 +445,17 @@ if [ ! -f "$KIMG" ]; then
 fi
 
 QEMU_MEM=${QEMU_MEM:-6144}
-if [ "$CARVE_MB" -ge 1536 ] && [ "$QEMU_MEM" -lt 8192 ]; then
+if [ "$CARVE_MB" -ge 3072 ] && [ "$QEMU_MEM" -lt 10240 ]; then
+  QEMU_MEM=10240
+elif [ "$CARVE_MB" -ge 1536 ] && [ "$QEMU_MEM" -lt 8192 ]; then
   QEMU_MEM=8192
 fi
+QEMU_SMP=${QEMU_SMP:-$([ "$TEST_MODE" = "m6" ] && echo $((XNU_CPUS + 2)) || echo 4)}
 
 QEMU_ARGS=(
   -accel kvm
   -cpu host
-  -smp 4
+  -smp "$QEMU_SMP"
   -m "$QEMU_MEM"
   -kernel "$KIMG"
   -initrd "$INITRD"
@@ -413,8 +463,9 @@ QEMU_ARGS=(
   -nographic
   -no-reboot
 )
+[ "$TEST_MODE" = "m6" ] && QEMU_ARGS+=(-nic "user,model=e1000")
 [ -n "$SHARE_DIR" ] && QEMU_ARGS+=(-virtfs "local,path=$SHARE_DIR,mount_tag=mac26,security_model=none")
-if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; then
+if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
   SNAP_OPT=""
   [ "$M4A_SNAPSHOT" = "1" ] && SNAP_OPT=",snapshot=on"
   QEMU_ARGS+=(-drive "file=$M4A_DISK,if=virtio,format=raw,cache=writeback$SNAP_OPT")

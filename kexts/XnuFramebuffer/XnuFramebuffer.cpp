@@ -177,6 +177,7 @@ class XnuFramebuffer : public IOFramebuffer {
   void handleVblTick(IOTimerEventSource *sender);
 
 public:
+  bool start(IOService *provider) override;
   void stop(IOService *provider) override;
   void free() override;
 
@@ -202,6 +203,10 @@ public:
                                  IOIndex *depth) override;
   IOReturn setStartupDisplayMode(IODisplayModeID displayMode,
                                  IOIndex depth) override;
+  IOReturn setCLUTWithEntries(IOColorEntry *colors, UInt32 index,
+                              UInt32 numEntries, IOOptionBits options) override;
+  IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                         UInt32 dataWidth, void *data) override;
 
   IOReturn getTimingInfoForDisplayMode(IODisplayModeID displayMode,
                                        IOTimingInformation *info) override;
@@ -242,8 +247,32 @@ void XnuFramebuffer::handleVblTick(IOTimerEventSource *sender)
     sender->setTimeoutUS(kVblPeriodUs);
 }
 
+bool XnuFramebuffer::start(IOService *provider)
+{
+  if (!provider)
+    return false;
+
+  // CoreDisplay / WindowServer requires IOFBDependentID & IOFBDependentIndex
+  // (matching AppleVirtualGraphics / AppleBochVGAFB) to bind an IOFramebuffer.
+  setProperty("IOFBDependentID", static_cast<uint64_t>(provider->getRegistryEntryID()), 64);
+  setProperty("IOFBDependentIndex", static_cast<uint64_t>(0), 32);
+
+  if (enableController() != kIOReturnSuccess)
+    return false;
+
+  if (!super::start(provider))
+    return false;
+
+  setDisplayMode(kXnuModeID, 0);
+  registerService();
+  return true;
+}
+
 IOReturn XnuFramebuffer::enableController()
 {
+  if (fVram)
+    return kIOReturnSuccess;
+
   PE_Video v = {};
   IOPlatformExpert *pe = getPlatform();
   if (!pe || pe->getConsoleInfo(&v) != kIOReturnSuccess ||
@@ -276,10 +305,12 @@ IOReturn XnuFramebuffer::enableController()
   setProperty("IOFBWidth", static_cast<uint64_t>(fWidth), 32);
   setProperty("IOFBHeight", static_cast<uint64_t>(fHeight), 32);
 
-  if (IOWorkLoop *wl = getWorkLoop()) {
-    fVblTimer = IOTimerEventSource::timerEventSource(this, vblTimerFired);
-    if (fVblTimer)
-      wl->addEventSource(fVblTimer);
+  if (!fVblTimer) {
+    if (IOWorkLoop *wl = getWorkLoop()) {
+      fVblTimer = IOTimerEventSource::timerEventSource(this, vblTimerFired);
+      if (fVblTimer)
+        wl->addEventSource(fVblTimer);
+    }
   }
 
   IOLog("XnuFramebuffer: %ux%u (%u bpr, %llu bytes) at GPA 0x%llx\n",
@@ -425,6 +456,16 @@ IOReturn XnuFramebuffer::setStartupDisplayMode(IODisplayModeID displayMode,
                                                IOIndex depth)
 {
   return setDisplayMode(displayMode, depth);
+}
+
+IOReturn XnuFramebuffer::setCLUTWithEntries(IOColorEntry *, UInt32, UInt32, IOOptionBits)
+{
+  return kIOReturnSuccess;
+}
+
+IOReturn XnuFramebuffer::setGammaTable(UInt32, UInt32, UInt32, void *)
+{
+  return kIOReturnSuccess;
 }
 
 IOReturn XnuFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID displayMode,

@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: APSL-2.0
+# Poll pending XNU TLB-shootdown IPIs (linux64_spin_relax) inside x86_64 pmap
+# bit_lock() (LOCK_PVH / lock_hash_hash) and PTE_LOCK_LOCK() / pmap_remove
+# spin loops. On real x86 hardware those loops run with IF=1 so a waiting CPU
+# still services PMAP_UPDATE_TLBS IPIs from the lock holder; under zero-hypervisor
+# LINUX64 Ring 0 (IF=0), omitting linux64_spin_relax() caused AB-BA SMP IPI
+# timeouts under concurrent multi-core VM/WindowServer load.
+
+diff --git a/osfmk/i386/bit_routines.h b/osfmk/i386/bit_routines.h
+index f3b279a..afac6d6 100644
+--- a/osfmk/i386/bit_routines.h
++++ b/osfmk/i386/bit_routines.h
+@@ -71,16 +71,42 @@
+  *	General bit-lock routines.
+  */
+ 
+-#define	bit_lock(bit,l)							\
+-	__asm__ volatile("	jmp	1f	\n			\
+-		 	0:	btl	%0, %1	\n			\
+-				jb	0b	\n			\
+-			1:	lock		\n			\
+-				btsl	%0,%1	\n			\
+-				jb	0b"			:	\
+-								:	\
+-			"r" (bit), "m" (*(volatile int *)(l))	:	\
+-			"memory");
++#ifdef XNU_KERNEL_PRIVATE
++extern unsigned long linux64_hook;
++extern void linux64_spin_relax(void);
++#endif
++
++static inline void
++bit_lock(int bit, volatile void *l)
++{
++	unsigned char _was_set;
++
++	for (;;) {
++		__asm__ volatile ("lock; btsl %2, %1; setcb %0"
++		    : "=q" (_was_set), "+m" (*(volatile int *)(l))
++		    : "r" (bit)
++		    : "memory", "cc");
++		if (__builtin_expect(!_was_set, 1)) {
++			break;
++		}
++		for (;;) {
++			unsigned char _cur;
++			__asm__ volatile ("btl %1, %2; setcb %0"
++			    : "=q" (_cur)
++			    : "r" (bit), "m" (*(volatile int *)(l))
++			    : "cc");
++			if (!_cur) {
++				break;
++			}
++			__builtin_ia32_pause();
++#ifdef XNU_KERNEL_PRIVATE
++			if (__builtin_expect(linux64_hook != 0, 0)) {
++				linux64_spin_relax();
++			}
++#endif
++		}
++	}
++}
+ 
+ #define	bit_unlock(bit,l)						\
+ 	__asm__ volatile("	lock		\n			\
+diff --git a/osfmk/i386/pmap_x86_common.c b/osfmk/i386/pmap_x86_common.c
+--- a/osfmk/i386/pmap_x86_common.c
++++ b/osfmk/i386/pmap_x86_common.c
+@@ -35,6 +35,7 @@
+ #include <kern/ledger.h>
+ #include <kern/zalloc_internal.h>
+ #include <i386/pmap_internal.h>
++#include <i386/machine_cpu.h>
+ 
+ void            pmap_remove_range(
+ 	pmap_t          pmap,
+@@ -683,7 +684,7 @@
+ 	pt_entry_t pte;
+ plretry:
+ 	while ((pte = __c11_atomic_load((_Atomic pt_entry_t *)lpte, memory_order_relaxed)) & PTE_LOCK(0)) {
+-		__builtin_ia32_pause();
++		cpu_pause();
+ 	}
+ 	if (__c11_atomic_compare_exchange_strong((_Atomic pt_entry_t *)lpte, &pte, pte | PTE_LOCK(0), memory_order_acquire_smp, TRUE)) {
+ 		return;
+@@ -1756,7 +1757,7 @@
+ 			} else {
+ 				if (rdtsc64_nofence() > deadline) {
+ 					PMAP_UNLOCK_EXCLUSIVE(map);
+-					__builtin_ia32_pause();
++					cpu_pause();
+ 					PMAP_LOCK_EXCLUSIVE(map);
+ 					deadline = rdtsc64_nofence() + max_preemption_latency_tsc;
+ 				}
+@@ -2607,7 +2608,7 @@
+ 			} else {
+ 				if (rdtsc64() > deadline) {
+ 					PMAP_UNLOCK_EXCLUSIVE(pmap);
+-					__builtin_ia32_pause();
++					cpu_pause();
+ 					PMAP_LOCK_EXCLUSIVE(pmap);
+ 					deadline = rdtsc64() + max_preemption_latency_tsc;
+ 				}

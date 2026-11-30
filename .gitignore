@@ -16,3 +16,5 @@ Module.symvers
 modules.order
 *.symvers
 *.order
+__pycache__/
+*.pyc

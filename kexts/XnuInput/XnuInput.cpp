@@ -8,7 +8,9 @@
 // absolute X/Y (0..32767 across the screen) and the wheel to the tablet; SYN_REPORT ends a frame.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <kern/thread.h>
 
@@ -113,16 +115,109 @@ class XnuInput : public IOService {
   bool fFirstTablet = true;
   Event fEvents[64];
 
+  IOLock *fKeyLock = nullptr;
+  static constexpr uint32_t kKeyRingSize = 128;
+  uint64_t fKeyRing[kKeyRingSize] = {};
+  uint32_t fKeyHead = 0, fKeyTail = 0;
+
   XnuHIDDevice *makeDevice(Kind kind);
   void event(const Event &e);
   void report();
+  void pushKey(uint16_t code, uint32_t value);
   static void pollThread(void *self, wait_result_t);
 
 public:
   bool start(IOService *provider) override;
+  void free() override;
+  uint32_t popKeys(uint64_t *out, uint32_t maxCount);
+};
+
+class XnuInputUserClient : public IOUserClient {
+  OSDeclareDefaultStructors(XnuInputUserClient)
+  XnuInput *fProvider = nullptr;
+
+public:
+  bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
+  bool start(IOService *provider) override;
+  IOReturn clientClose() override;
+  IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
+                          IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
 };
 
 OSDefineMetaClassAndStructors(XnuInput, IOService)
+OSDefineMetaClassAndStructors(XnuInputUserClient, IOUserClient)
+
+bool XnuInputUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+{
+  if (!IOUserClient::initWithTask(owningTask, securityID, type))
+    return false;
+  return clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+}
+
+bool XnuInputUserClient::start(IOService *provider)
+{
+  if (!IOUserClient::start(provider))
+    return false;
+  fProvider = OSDynamicCast(XnuInput, provider);
+  return fProvider != nullptr;
+}
+
+IOReturn XnuInputUserClient::clientClose()
+{
+  terminate();
+  return kIOReturnSuccess;
+}
+
+IOReturn XnuInputUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
+                                            IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
+{
+  (void)dispatch;
+  (void)target;
+  (void)reference;
+  if (selector != 0 || !fProvider || !arguments || !arguments->scalarOutput)
+    return kIOReturnBadArgument;
+  uint32_t maxCount = arguments->scalarOutputCount;
+  if (maxCount > 16)
+    maxCount = 16;
+  arguments->scalarOutputCount = fProvider->popKeys(arguments->scalarOutput, maxCount);
+  return kIOReturnSuccess;
+}
+
+void XnuInput::free()
+{
+  if (fKeyLock) {
+    IOLockFree(fKeyLock);
+    fKeyLock = nullptr;
+  }
+  IOService::free();
+}
+
+void XnuInput::pushKey(uint16_t code, uint32_t value)
+{
+  if (!fKeyLock)
+    return;
+  IOLockLock(fKeyLock);
+  uint32_t next = (fKeyHead + 1) % kKeyRingSize;
+  if (next == fKeyTail)
+    fKeyTail = (fKeyTail + 1) % kKeyRingSize;
+  fKeyRing[fKeyHead] = (static_cast<uint64_t>(code) << 32) | (value ? 1ULL : 0ULL);
+  fKeyHead = next;
+  IOLockUnlock(fKeyLock);
+}
+
+uint32_t XnuInput::popKeys(uint64_t *out, uint32_t maxCount)
+{
+  if (!fKeyLock || !out || !maxCount)
+    return 0;
+  uint32_t n = 0;
+  IOLockLock(fKeyLock);
+  while (n < maxCount && fKeyTail != fKeyHead) {
+    out[n++] = fKeyRing[fKeyTail];
+    fKeyTail = (fKeyTail + 1) % kKeyRingSize;
+  }
+  IOLockUnlock(fKeyLock);
+  return n;
+}
 
 XnuHIDDevice *XnuInput::makeDevice(Kind kind)
 {
@@ -149,12 +244,14 @@ bool XnuInput::start(IOService *provider)
   for (unsigned usage = 0; usage < 256; usage++)
     if (hidToLinux[usage] && !linuxToHid[hidToLinux[usage]])
       linuxToHid[hidToLinux[usage]] = static_cast<uint8_t>(usage);
+  fKeyLock = IOLockAlloc();
   fKeyboard = makeDevice(Kind::keyboard);
   fTablet = makeDevice(Kind::tablet);
   if (!fKeyboard || !fTablet) {
     IOLog("XnuInput: cannot start the HID devices (keyboard %p, tablet %p)\n", fKeyboard, fTablet);
     return false;
   }
+  setProperty("IOUserClientClass", "XnuInputUserClient");
   registerService();
   thread_t thread;
   if (kernel_thread_start(pollThread, this, &thread) != KERN_SUCCESS)
@@ -174,6 +271,7 @@ void XnuInput::event(const Event &e)
   if (e.type == evKey && e.code < 0x100) {
     if (e.value == 2)   // autorepeat: the event system repeats on its own
       return;
+    pushKey(e.code, static_cast<uint32_t>(e.value));
     uint8_t usage = linuxToHid[e.code];
     if (usage >= 0xe0) {
       uint8_t mask = static_cast<uint8_t>(1 << (usage - 0xe0));

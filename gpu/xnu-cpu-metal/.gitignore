@@ -7,3 +7,4 @@ src/mesa/
 build/
 dist/
 src/xnu-m2v-bridge/target/
+src/xnu-m2v-bridge/Cargo.lock

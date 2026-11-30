@@ -67,6 +67,8 @@ DEFAULT_KEEP = [
     "com.apple.security.AppleImage4",
     "com.apple.driver.AppleMobileFileIntegrity",
     "com.apple.security.sandbox",
+    "com.apple.security.quarantine",
+    "com.apple.AppleSystemPolicy",
     "com.apple.iokit.IOStorageFamily",
     "com.apple.iokit.IONetworkingFamily",
     "com.apple.iokit.IOHIDFamily",
@@ -1133,6 +1135,9 @@ def main():
         for dep in sp.get("libraries", {}):
             if not dep.startswith("com.apple.kpi.") and dep not in by_id and dep in sys_by_id:
                 sys_stack.append(dep)
+                # WindowServer's CGXMappedDisplayStart requires AppleGPUWrangler alongside IOGraphicsFamily.
+                if dep == "com.apple.iokit.IOGraphicsFamily" and "com.apple.AppleGPUWrangler" in sys_by_id:
+                    sys_stack.append("com.apple.AppleGPUWrangler")
     if sys_stack and sys_kc is None:
         sys.exit("x86-kclink: --keep-sys requires --sys-kc")
     boot_extra_from_sys = []
@@ -1356,6 +1361,9 @@ def main():
                         if glvl == 0:
                             return remap_boot_va(KC_BASE_VA + gtgt, f"{bid}@0x{pc:x}")
                         return remap_sys_va(gtgt, f"{bid}@0x{pc:x}")
+                    for slo, shi, svd, _ in sys_va_map:
+                        if slo <= tgt < shi:
+                            return tgt + svd
                     sys.exit(f"x86-kclink: unexpected external code ref 0x{tgt:x} at 0x{pc:x} in {bid}")
                 return _resolve
 

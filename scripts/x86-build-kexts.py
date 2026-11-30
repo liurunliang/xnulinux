@@ -5,7 +5,7 @@
 Usage:
     scripts/x86-build-kexts.py [NAME ...]
 
-Without arguments, compiles XnuDisk, XnuEthernet, XnuInput, XnuFramebuffer, and XnuDrm into:
+Without arguments, compiles XnuDisk, XnuEthernet, XnuInput, XnuFramebuffer, XnuDrm, and XnuCpuMetal into:
     build/macos26-intel/native-kexts/<NAME>/<stem>.o
     build/macos26-intel/native-kexts/<NAME>/objects.json
 
@@ -33,6 +33,7 @@ DEFAULT_KEXTS = {
     "XnuInput": [ROOT / "kexts/XnuInput/XnuInput.cpp"],
     "XnuFramebuffer": [ROOT / "kexts/XnuFramebuffer/XnuFramebuffer.cpp"],
     "XnuDrm": [ROOT / "kexts/XnuDrm/XnuDrm.cpp"],
+    "XnuCpuMetal": [ROOT / "kexts/XnuCpuMetal/XnuCpuMetal.cpp"],
 }
 
 

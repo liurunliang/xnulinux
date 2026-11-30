@@ -28,14 +28,17 @@
 #   CPUS        (4)             hosted XNU SMP CPU count (1..32)
 #   FB_WIDTH    (1280)          XnuFramebuffer width (0 disables framebuffer)
 #   FB_HEIGHT   (800)           XnuFramebuffer height (0 disables framebuffer)
-#   FB_DUMP     (/var/tmp/xnu-x86-fb.raw)
-#   FB_DUMP_MS  (500)
+#   FB_DUMP     (/dev/shm/xnu-x86-fb.raw)  RAM-backed raw BGRA framebuffer + 8-byte seqlock
+#   FB_DUMP_MS  (33)            framebuffer flush interval in ms (~30 FPS)
 #   CONSOLE_IN  (/var/tmp/xnu-x86-console-in)
 #   INPUT_IN    (/var/tmp/xnu-x86-input)
 #   KEYSTORE    (/var/tmp/xnu-x86-keystore.bin)
 #   NET         (auto|off)      configure xnu0 + NAT/DHCP via scripts/vm-net-up.sh
-#   GPU         (off|remote)    GPU bridge mode; GPU=remote runs xm2v-relay (gpu/xnu-m2v-remote)
+#   GPU         (auto|local-vk|remote|off)  GPU bridge: local-vk runs host xm2v-server + xm2v-relay
+#   VK_ICD      (auto)          Vulkan ICD JSON for GPU=local-vk (auto-picks AMD/NVIDIA/Intel/Lavapipe)
+#   XM2V_PORT   (7001)          localhost TCP port for local xm2v-server <-> xm2v-relay
 #   GPU_REMOTE  (host:port)     remote xm2v-server address (required when GPU=remote)
+#   FSCK_AUTO   (1)             auto-check/repair HFS+ rootfs with fsck.hfsplus before boot
 #   MOK_KEY     (/var/lib/dkms/mok.key)  MOK private key for Secure Boot module signing
 #   MOK_CERT    (/var/lib/dkms/mok.pub)  MOK public certificate enrolled in UEFI Secure Boot
 #   BOOT_ARGS   (default serial/multi-user Intel boot args)
@@ -58,18 +61,21 @@ RAM_MB=${RAM_MB:-$CARVE_MB}
 CPUS=${CPUS:-4}
 FB_WIDTH=${FB_WIDTH:-1280}
 FB_HEIGHT=${FB_HEIGHT:-800}
-FB_DUMP=${FB_DUMP:-/var/tmp/xnu-x86-fb.raw}
-FB_DUMP_MS=${FB_DUMP_MS:-500}
+FB_DUMP=${FB_DUMP:-/dev/shm/xnu-x86-fb.raw}
+FB_DUMP_MS=${FB_DUMP_MS:-33}
 CONSOLE_IN=${CONSOLE_IN:-/var/tmp/xnu-x86-console-in}
 INPUT_IN=${INPUT_IN:-/var/tmp/xnu-x86-input}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-x86-keystore.bin}
 NET=${NET:-auto}
-GPU=${GPU:-off}
+GPU=${GPU:-auto}
+VK_ICD=${VK_ICD:-}
+XM2V_PORT=${XM2V_PORT:-7001}
 GPU_REMOTE=${GPU_REMOTE:-}
+FSCK_AUTO=${FSCK_AUTO:-1}
 MOK_KEY=${MOK_KEY:-/var/lib/dkms/mok.key}
 MOK_CERT=${MOK_CERT:-/var/lib/dkms/mok.pub}
 SIGN_MODULES=${SIGN_MODULES:-auto}
-BOOT_ARGS=${BOOT_ARGS:-"debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050"}
+BOOT_ARGS=${BOOT_ARGS:-"debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10"}
 XNU_ARGS=${XNU_ARGS:-}
 
 # Resolve relative paths against caller's working directory before cd $ROOT
@@ -95,6 +101,56 @@ cpuidle_back() {
   for f in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do
     [ -e "$f" ] && echo 0 | sudo tee "$f" >/dev/null 2>&1 || true
   done
+}
+
+gpu_stop() {
+  sudo systemctl stop xnudrmd xnudrm-server 2>/dev/null || true
+}
+
+pick_vk_icd() {
+  if [ -n "${VK_ICD:-}" ]; then
+    [ -r "$VK_ICD" ] && { echo "$VK_ICD"; return 0; }
+    return 1
+  fi
+  local d v has_amd=0 has_nv=0 has_intel=0
+  for d in /sys/class/drm/renderD*; do
+    [ -r "$d/device/vendor" ] || continue
+    v=$(cat "$d/device/vendor" 2>/dev/null || true)
+    case "$v" in
+      0x1002) has_amd=1 ;;
+      0x10de) has_nv=1 ;;
+      0x8086) has_intel=1 ;;
+    esac
+  done
+  if [ "$has_amd" = 1 ] && [ -r /usr/share/vulkan/icd.d/radeon_icd.json ]; then
+    echo /usr/share/vulkan/icd.d/radeon_icd.json; return 0
+  fi
+  if [ "$has_nv" = 1 ]; then
+    for f in /usr/share/vulkan/icd.d/nvidia_icd.json /etc/vulkan/icd.d/nvidia_icd.json /usr/share/vulkan/icd.d/nouveau_icd.json; do
+      [ -r "$f" ] && { echo "$f"; return 0; }
+    done
+  fi
+  if [ "$has_intel" = 1 ] && [ -r /usr/share/vulkan/icd.d/intel_icd.json ]; then
+    echo /usr/share/vulkan/icd.d/intel_icd.json; return 0
+  fi
+  if [ -r /usr/share/vulkan/icd.d/lvp_icd.json ]; then
+    echo /usr/share/vulkan/icd.d/lvp_icd.json; return 0
+  fi
+  return 1
+}
+
+resolve_gpu_mode() {
+  if [ "$GPU" = "auto" ]; then
+    if [ -n "$GPU_REMOTE" ]; then
+      echo "remote"
+    elif [ -x "$ROOT/gpu/xnu-m2v-remote/xm2v-server" ] && pick_vk_icd >/dev/null 2>&1; then
+      echo "local-vk"
+    else
+      echo "off"
+    fi
+  else
+    echo "$GPU"
+  fi
 }
 
 secure_boot_enabled() {
@@ -342,15 +398,26 @@ check_host() {
       ok=0
     fi
   fi
-  if [ "$GPU" = "remote" ]; then
+  local eff_gpu icd
+  eff_gpu=$(resolve_gpu_mode)
+  if [ "$eff_gpu" = "local-vk" ]; then
+    if [ -x "$ROOT/gpu/xnu-m2v-remote/xm2v-server" ] && icd=$(pick_vk_icd); then
+      echo "  [OK]   GPU=local-vk (xm2v-server + xm2v-relay on 127.0.0.1:$XM2V_PORT, ICD=$(basename "$icd"))"
+    else
+      echo "  [FAIL] GPU=local-vk requires gpu/xnu-m2v-remote/xm2v-server and a Vulkan ICD" >&2
+      ok=0
+    fi
+  elif [ "$eff_gpu" = "remote" ]; then
     if [[ "$GPU_REMOTE" == *:* ]] && [ -n "${GPU_REMOTE%:*}" ] && [ -n "${GPU_REMOTE##*:}" ]; then
       echo "  [OK]   GPU=remote ($GPU_REMOTE via xm2v-relay)"
     else
       echo "  [FAIL] GPU=remote requires GPU_REMOTE=host:port" >&2
       ok=0
     fi
-  elif [ "$GPU" != "off" ]; then
-    echo "  [FAIL] unsupported GPU=$GPU (use off or remote)" >&2
+  elif [ "$eff_gpu" = "off" ]; then
+    echo "  [OK]   GPU=off (framebuffer only; build gpu/xnu-m2v-remote/xm2v-server for Metal)"
+  else
+    echo "  [FAIL] unsupported GPU=$GPU (use auto, local-vk, remote, or off)" >&2
     ok=0
   fi
   [ "$ok" = 1 ] && echo "=== Host ready for scripts/x86-boot.sh ===" || return 1
@@ -378,7 +445,7 @@ fi
 
 if [ "${1:-}" = "stop" ]; then
   if [ ! -d /sys/module/xnu ]; then
-    sudo systemctl stop xnudrmd 2>/dev/null || true
+    gpu_stop
     cpuidle_back
     irqs_back
     echo "no hosted x86_64 system is running"
@@ -395,7 +462,7 @@ if [ "${1:-}" = "stop" ]; then
   if [ -d /sys/module/xnu ]; then
     e=$(sudo rmmod xnu 2>&1) || [ ! -d /sys/module/xnu ] || { echo "$e" >&2; exit 1; }
   fi
-  sudo systemctl stop xnudrmd 2>/dev/null || true
+  gpu_stop
   cpuidle_back
   irqs_back
   echo "hosted x86_64 system stopped"
@@ -461,11 +528,21 @@ if [ "$NET" != "off" ]; then
   bash scripts/vm-net-up.sh
 fi
 
-# Host communication files
-: > "$CONSOLE_IN"
-: > "$INPUT_IN"
-: > "$FB_DUMP"
-[ -f "$KEYSTORE" ] || truncate -s 1M "$KEYSTORE"
+# Host communication files (world-readable FB / writable input so unprivileged xnu-viewer.py works)
+sudo truncate -s 0 "$CONSOLE_IN" "$INPUT_IN" "$FB_DUMP"
+sudo chmod 0666 "$CONSOLE_IN" "$INPUT_IN"
+sudo chmod 0644 "$FB_DUMP"
+[ -f "$KEYSTORE" ] || sudo truncate -s 1M "$KEYSTORE"
+
+# Pre-flight HFS+ dirty-bit check so an abrupt reset never blocks macOS root mount
+if [ "$FSCK_AUTO" = "1" ]; then
+  FSCK_BIN=$(command -v fsck.hfsplus || true)
+  [ -n "$FSCK_BIN" ] || [ ! -x "$ROOT/build/tools/root/usr/sbin/fsck.hfsplus" ] || FSCK_BIN="$ROOT/build/tools/root/usr/sbin/fsck.hfsplus"
+  if [ -n "$FSCK_BIN" ] && ! "$FSCK_BIN" -n "$ROOTFS" >/dev/null 2>&1; then
+    echo "=== Repairing dirty HFS+ rootfs ($ROOTFS) with $(basename "$FSCK_BIN") -fy ==="
+    "$FSCK_BIN" -fy "$ROOTFS" >/dev/null 2>&1 || true
+  fi
+fi
 
 # Move Linux device IRQs off XNU's CPUs (0..CPUS-1) and disable deep C-states on them
 NCPU=$(nproc --all)
@@ -493,14 +570,53 @@ for c in $(seq 0 $((CPUS - 1))); do
   done
 done
 
-# Start xm2v-relay on /dev/xnu-hostcall BEFORE insmod xnu.ko when GPU=remote
-sudo systemctl stop xnudrmd 2>/dev/null || true
-sudo systemctl reset-failed xnudrmd 2>/dev/null || true
-if [ "$GPU" = "remote" ]; then
+# Start Metal/Vulkan GPU bridge BEFORE insmod xnu.ko when GPU=local-vk or GPU=remote
+gpu_stop
+sudo systemctl reset-failed xnudrmd xnudrm-server 2>/dev/null || true
+EFF_GPU=$(resolve_gpu_mode)
+RELAY_HOST=""
+RELAY_PORT=""
+if [ "$EFF_GPU" = "local-vk" ]; then
+  [ -x "$ROOT/gpu/xnu-m2v-remote/xm2v-server" ] || {
+    echo "gpu: missing $ROOT/gpu/xnu-m2v-remote/xm2v-server" >&2
+    cpuidle_back; irqs_back; exit 1
+  }
+  ICD=$(pick_vk_icd) || {
+    echo "gpu: no host Vulkan ICD found (set VK_ICD=... or GPU=off)" >&2
+    cpuidle_back; irqs_back; exit 1
+  }
+  sudo systemd-run -q --unit xnudrm-server --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
+    "$ROOT/gpu/xnu-m2v-remote/xm2v-server" "127.0.0.1:${XM2V_PORT}" libvulkan.so.1 "$ICD"
+  SRV_READY=0
+  SRV_INV=$(systemctl show -p InvocationID --value xnudrm-server 2>/dev/null || true)
+  for _ in $(seq 1 50); do
+    if [ -n "$SRV_INV" ] && sudo journalctl _SYSTEMD_INVOCATION_ID="$SRV_INV" -q --no-pager 2>/dev/null | grep -q "xm2v-server:"; then
+      SRV_READY=1
+      break
+    fi
+    SRV_STATE=$(systemctl show -p ActiveState --value xnudrm-server 2>/dev/null || true)
+    [ "$SRV_STATE" = "active" ] || [ "$SRV_STATE" = "activating" ] || break
+    sleep 0.1
+  done
+  if [ "$SRV_READY" != 1 ]; then
+    echo "gpu: xm2v-server did not start (journalctl -u xnudrm-server)" >&2
+    gpu_stop; cpuidle_back; irqs_back; exit 1
+  fi
+  RELAY_HOST="127.0.0.1"
+  RELAY_PORT="$XM2V_PORT"
+elif [ "$EFF_GPU" = "remote" ]; then
   : "${GPU_REMOTE:?GPU=remote needs GPU_REMOTE=host:port (the machine running xm2v-server)}"
-  bash gpu/xnu-m2v-remote/build.sh relay
+  RELAY_HOST="${GPU_REMOTE%:*}"
+  RELAY_PORT="${GPU_REMOTE##*:}"
+elif [ "$EFF_GPU" != "off" ]; then
+  echo "x86-boot: unsupported GPU=$GPU (use auto, local-vk, remote, or off)" >&2
+  cpuidle_back; irqs_back; exit 1
+fi
+
+if [ -n "$RELAY_HOST" ]; then
+  [ -x "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" ] || bash gpu/xnu-m2v-remote/build.sh relay
   sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
-    "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" "${GPU_REMOTE%:*}" "${GPU_REMOTE##*:}"
+    "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" "$RELAY_HOST" "$RELAY_PORT"
   DRM_READY=0
   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
   for _ in $(seq 1 50); do
@@ -514,18 +630,14 @@ if [ "$GPU" = "remote" ]; then
   done
   if [ "$DRM_READY" != 1 ]; then
     echo "gpu: xm2v-relay did not start (journalctl -u xnudrmd)" >&2
-    sudo systemctl stop xnudrmd 2>/dev/null || true
-    cpuidle_back
-    irqs_back
-    exit 1
+    gpu_stop; cpuidle_back; irqs_back; exit 1
   fi
-  echo "gpu: remote renderer $GPU_REMOTE (xm2v-relay: journalctl -u xnudrmd)"
+  if [ "$EFF_GPU" = "local-vk" ]; then
+    echo "gpu: local Vulkan Metal acceleration ready (ICD=$(basename "$ICD"), units: xnudrm-server + xnudrmd)"
+  else
+    echo "gpu: remote renderer $GPU_REMOTE (xm2v-relay: journalctl -u xnudrmd)"
+  fi
   BOOT_ARGS="$BOOT_ARGS xm2v-remote=1"
-elif [ "$GPU" != "off" ]; then
-  echo "x86-boot: unsupported GPU=$GPU (use off or remote)" >&2
-  cpuidle_back
-  irqs_back
-  exit 1
 fi
 
 DISK_ARG=""
@@ -550,13 +662,14 @@ sleep 3
 if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; then
   echo "xnu.ko failed to load: $(cat /var/tmp/xnu-x86-insmod.log)" >&2
   sudo dmesg | grep -a "fki:" | tail -10 >&2 || true
-  sudo systemctl stop xnudrmd 2>/dev/null || true
+  gpu_stop
   cpuidle_back
   irqs_back
   exit 1
 fi
 
-echo "hosted macOS 26.x (x86_64, $CPUS CPUs, ${RAM_MB} MiB) booting:"
+echo "hosted macOS 26.x (x86_64, $CPUS CPUs, ${RAM_MB} MiB, GPU=$EFF_GPU) booting:"
+echo "  live desktop:   python3 tools/hosted/xnu-viewer.py --fb $FB_DUMP --input $INPUT_IN --width $FB_WIDTH --height $FB_HEIGHT"
 echo "  console output: sudo journalctl -k -f -o cat | sed -un 's/^fki: xnu-cons] //p'"
 echo "  console input:  echo '<cmd>' >> $CONSOLE_IN"
 echo "  HID input:      python3 tools/hosted/xnu-input.py --file $INPUT_IN --screen ${FB_WIDTH}x${FB_HEIGHT} ..."
@@ -570,7 +683,7 @@ collect() {
   if [ -d /sys/module/xnu ]; then
     sudo rmmod xnu 2>/dev/null || [ ! -d /sys/module/xnu ] || echo "xnu.ko did not unload" >&2
   fi
-  sudo systemctl stop xnudrmd 2>/dev/null || true
+  gpu_stop
   cpuidle_back
   irqs_back
   sudo mkdir -p "$LOGDIR"
