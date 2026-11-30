@@ -449,10 +449,12 @@ fi
 sudo dmesg -n "${CONLEVEL:-2}"
 
 # Load or reload fki.ko with the reserved memmap= carve-out
-if [ "$(cat /sys/module/fki/srcversion 2>/dev/null || true)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ] || \
-   [ ! -d /sys/module/fki ]; then
+FKI_SHA=$(sha256sum fki-ko/fki.ko | awk '{print $1}')
+FKI_STAMP="$FKI_SHA:$CARVE_BASE:$CARVE_MB:${FKI_ARGS:-}"
+if [ ! -d /sys/module/fki ] || [ "$(cat /run/xnu-x86-fki.stamp 2>/dev/null || true)" != "$FKI_STAMP" ]; then
   [ ! -d /sys/module/fki ] || sudo rmmod fki
   sudo insmod fki-ko/fki.ko carve_base="$CARVE_BASE" carve_mb="$CARVE_MB" ${FKI_ARGS:-}
+  echo "$FKI_STAMP" | sudo tee /run/xnu-x86-fki.stamp >/dev/null
 fi
 
 if [ "$NET" != "off" ]; then
