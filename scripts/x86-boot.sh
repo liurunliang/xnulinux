@@ -9,10 +9,12 @@
 # natively in Ring 0 / Ring 3 with zero hypervisor.
 #
 # Usage:
-#   scripts/x86-boot.sh check    dry-run host & artifact check (no sudo needed)
-#   scripts/x86-boot.sh          build, load, and boot hosted macOS (detached)
-#   scripts/x86-boot.sh --wait   boot and wait until halt/stop/panic (logs to /var/log/xnulinux/)
-#   scripts/x86-boot.sh stop     sync, stop XNU cleanly via stop_run, and unload xnu.ko
+#   scripts/x86-boot.sh check        dry-run host & artifact check (no sudo needed)
+#   scripts/x86-boot.sh install-grub add a standalone GRUB entry + /etc/xnulinux-x86.conf (leaves default entry untouched)
+#   scripts/x86-boot.sh remove-grub  remove the standalone GRUB entry + /etc/xnulinux-x86.conf
+#   scripts/x86-boot.sh              build, sign (if Secure Boot), load, and boot hosted macOS (detached)
+#   scripts/x86-boot.sh --wait       boot and wait until halt/stop/panic (logs to /var/log/xnulinux/)
+#   scripts/x86-boot.sh stop         sync, stop XNU cleanly via stop_run, and unload xnu.ko
 #
 # Configuration (/etc/xnulinux-x86.conf, then environment overrides):
 #   KC          (build/macos26-intel/kc-x86_64.bin)    linked x86_64 MH_FILESET kernel collection
@@ -33,12 +35,16 @@
 #   NET         (auto|off)      configure xnu0 + NAT/DHCP via scripts/vm-net-up.sh
 #   GPU         (off|remote)    GPU bridge mode; GPU=remote runs xm2v-relay (gpu/xnu-m2v-remote)
 #   GPU_REMOTE  (host:port)     remote xm2v-server address (required when GPU=remote)
+#   MOK_KEY     (/var/lib/dkms/mok.key)  MOK private key for Secure Boot module signing
+#   MOK_CERT    (/var/lib/dkms/mok.pub)  MOK public certificate enrolled in UEFI Secure Boot
 #   BOOT_ARGS   (default serial/multi-user Intel boot args)
 #   XNU_ARGS    (extra xnu.ko module parameters)
 set -euo pipefail
 export PATH="/usr/sbin:/sbin:$PATH"
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+_ENV_CARVE_BASE=${CARVE_BASE:-}
+_ENV_CARVE_MB=${CARVE_MB:-}
 [ -f /etc/xnulinux-x86.conf ] && . /etc/xnulinux-x86.conf
 
 KC=${KC:-$ROOT/build/macos26-intel/kc-x86_64.bin}
@@ -59,6 +65,9 @@ KEYSTORE=${KEYSTORE:-/var/tmp/xnu-x86-keystore.bin}
 NET=${NET:-auto}
 GPU=${GPU:-off}
 GPU_REMOTE=${GPU_REMOTE:-}
+MOK_KEY=${MOK_KEY:-/var/lib/dkms/mok.key}
+MOK_CERT=${MOK_CERT:-/var/lib/dkms/mok.pub}
+SIGN_MODULES=${SIGN_MODULES:-auto}
 BOOT_ARGS=${BOOT_ARGS:-"debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050"}
 XNU_ARGS=${XNU_ARGS:-}
 
@@ -87,6 +96,159 @@ cpuidle_back() {
   done
 }
 
+secure_boot_enabled() {
+  local f=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+  [ -r "$f" ] && [ "$(od -An -j4 -N1 -t u1 "$f" 2>/dev/null | tr -d ' \n')" = "1" ]
+}
+
+sign_mod() {
+  local ko="$1"
+  local sf="$KDIR/scripts/sign-file"
+  [ -x "$sf" ] || { echo "x86-boot: Secure Boot enabled but missing $sf" >&2; exit 1; }
+  sudo test -r "$MOK_KEY" || { echo "x86-boot: Secure Boot enabled but missing MOK key $MOK_KEY (set MOK_KEY/MOK_CERT)" >&2; exit 1; }
+  [ -r "$MOK_CERT" ] || { echo "x86-boot: Secure Boot enabled but missing MOK cert $MOK_CERT" >&2; exit 1; }
+  sudo "$sf" sha256 "$MOK_KEY" "$MOK_CERT" "$ko"
+}
+
+pick_carve_base() {
+  local want_mb="$1" want_base="${2:-}"
+  sudo cat /proc/iomem | python3 -c "
+import re, sys
+
+want_mb = int(sys.argv[1])
+want_len = want_mb << 20
+want_base_s = sys.argv[2]
+ram = []
+other = []
+for line in sys.stdin:
+    if not line or line[0].isspace():
+        continue
+    m = re.match(r'^([0-9a-fA-F]+)-([0-9a-fA-F]+)\s*:\s*(.+?)\s*$', line)
+    if not m:
+        continue
+    lo = int(m.group(1), 16)
+    hi = int(m.group(2), 16) + 1
+    name = m.group(3)
+    if name == 'System RAM':
+        ram.append((lo, hi))
+    else:
+        other.append((lo, hi, name))
+
+def overlaps_other(b, e):
+    for lo, hi, name in other:
+        if b < hi and lo < e:
+            return name
+    return None
+
+if want_base_s:
+    b = int(want_base_s, 0)
+    e = b + want_len
+    if b & ((2 << 20) - 1):
+        sys.exit(f'CARVE_BASE {hex(b)} is not 2 MiB aligned')
+    in_ram = any(lo <= b and e <= hi for lo, hi in ram)
+    if not in_ram:
+        sys.exit(f'CARVE_BASE [{hex(b)}, {hex(e)}) is not fully inside a System RAM region in /proc/iomem')
+    ov = overlaps_other(b, e)
+    if ov:
+        sys.exit(f'CARVE_BASE [{hex(b)}, {hex(e)}) overlaps {ov}')
+    print(hex(b))
+    sys.exit(0)
+
+# Prefer the largest contiguous System RAM region at or above 4 GiB, 1 GiB aligned with safety margins.
+cands = sorted([r for r in ram if r[1] > (4 << 30)], key=lambda r: r[1] - r[0], reverse=True)
+for lo, hi in cands:
+    s_min = max(lo + (512 << 20), 4 << 30)
+    e_max = hi - (256 << 20)
+    for align in (1 << 30, 2 << 20):
+        b = (s_min + align - 1) & ~(align - 1)
+        if b + want_len <= e_max and not overlaps_other(b, b + want_len):
+            print(hex(b))
+            sys.exit(0)
+sys.exit(f'No suitable {want_mb} MiB contiguous System RAM range >= 4 GiB found in /proc/iomem')
+" "$want_mb" "$want_base"
+}
+
+install_grub() {
+  local kver root_uuid base mb grub_file=/etc/grub.d/42_xnulinux conf_file=/etc/xnulinux-x86.conf
+  [ "$(uname -m)" = "x86_64" ] || { echo "x86-boot: install-grub requires x86_64 Linux" >&2; exit 1; }
+  [ -d /etc/grub.d ] && command -v update-grub >/dev/null || { echo "x86-boot: GRUB2 (update-grub) not found" >&2; exit 1; }
+  kver=$(uname -r)
+  [ -r "/boot/vmlinuz-$kver" ] && [ -r "/boot/initrd.img-$kver" ] || {
+    echo "x86-boot: missing /boot/vmlinuz-$kver or /boot/initrd.img-$kver" >&2
+    exit 1
+  }
+  root_uuid=$(findmnt -no UUID /)
+  [ -n "$root_uuid" ] || { echo "x86-boot: could not determine root filesystem UUID" >&2; exit 1; }
+
+  mb=${_ENV_CARVE_MB:-$CARVE_MB}
+  echo "=== Inspecting /proc/iomem for a ${mb} MiB contiguous DRAM carve-out ==="
+  sudo grep -E '^[0-9a-fA-F]+-[0-9a-fA-F]+ : System RAM$' /proc/iomem | sed 's/^/  /'
+  base=$(pick_carve_base "$mb" "$_ENV_CARVE_BASE")
+  echo "  Selected carve-out: ${mb} MiB at ${base}"
+
+  sudo tee "$conf_file" >/dev/null <<EOF
+# Generated by scripts/x86-boot.sh install-grub (environment variables still override)
+CARVE_BASE=\${CARVE_BASE:-$base}
+CARVE_MB=\${CARVE_MB:-$mb}
+RAM_MB=\${RAM_MB:-\$CARVE_MB}
+CPUS=\${CPUS:-$CPUS}
+EOF
+  echo "Wrote $conf_file"
+
+  sudo tee "$grub_file" >/dev/null <<EOF
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Standalone GRUB menu entry for bare-metal xnulinux x86_64 (macOS 26.x).
+# Leaves the default Linux entry (GRUB_DEFAULT=0) untouched.
+set -e
+. /usr/share/grub/grub-mkconfig_lib
+
+KVER="$kver"
+ROOT_UUID="$root_uuid"
+CARVE_MB="$mb"
+CARVE_BASE="$base"
+BOOT_DEV="\$(\${grub_probe:-grub-probe} --target=device /boot)"
+VMLINUZ="\$(make_system_path_relative_to_its_root "/boot/vmlinuz-\${KVER}")"
+INITRD="\$(make_system_path_relative_to_its_root "/boot/initrd.img-\${KVER}")"
+
+cat <<ENTRY
+menuentry 'Debian GNU/Linux (xnulinux x86_64, Linux \${KVER})' --class debian --class gnu-linux --class gnu --class os \\\$menuentry_id_option 'xnulinux-x86_64-\${KVER}' {
+	load_video
+	insmod gzio
+\$(prepare_grub_to_access_device "\${BOOT_DEV}" | sed 's/^/\t/')
+	echo	'Loading Linux \${KVER} (xnulinux x86_64: nokaslr no5lvl ibt=off pti=off memmap=\${CARVE_MB}M\\\$\${CARVE_BASE}) ...'
+	linux	\${VMLINUZ} root=UUID=\${ROOT_UUID} ro quiet nokaslr no5lvl ibt=off pti=off nmi_watchdog=0 'memmap=\${CARVE_MB}M\\\$\${CARVE_BASE}'
+	echo	'Loading initial ramdisk ...'
+	initrd	\${INITRD}
+}
+ENTRY
+EOF
+  sudo chmod 0755 "$grub_file"
+  echo "Wrote $grub_file"
+
+  echo "=== Running update-grub ==="
+  sudo update-grub
+
+  echo "=== Verifying generated GRUB entry in /boot/grub/grub.cfg ==="
+  sudo awk "/'xnulinux-x86_64-$kver'/{flag=1} flag{print} /^\}/{if(flag){exit}}" /boot/grub/grub.cfg
+  if ! sudo grep -qF "'memmap=${mb}M\$${base}'" /boot/grub/grub.cfg; then
+    echo "x86-boot: ERROR: expected 'memmap=${mb}M\$${base}' not found in /boot/grub/grub.cfg" >&2
+    exit 1
+  fi
+  echo ""
+  echo "=== Standalone GRUB entry installed (default Debian entry untouched) ==="
+  echo "  1. Reboot and choose: Debian GNU/Linux (xnulinux x86_64, Linux $kver)"
+  echo "  2. After reboot, verify with: scripts/x86-boot.sh check"
+  echo "  3. Boot macOS 26.7.3 natively: scripts/x86-boot.sh"
+  echo "  4. To remove this entry later: scripts/x86-boot.sh remove-grub"
+}
+
+remove_grub() {
+  sudo rm -f /etc/grub.d/42_xnulinux /etc/xnulinux-x86.conf
+  sudo update-grub
+  echo "Removed /etc/grub.d/42_xnulinux and /etc/xnulinux-x86.conf"
+}
+
 check_host() {
   local ok=1 cmdline
   echo "=== xnulinux x86_64 host & artifact check ==="
@@ -109,6 +271,17 @@ check_host() {
     echo "  [FAIL] missing kernel headers: /lib/modules/$(uname -r)/build" >&2
     ok=0
   fi
+  if secure_boot_enabled; then
+    if [ -x "/lib/modules/$(uname -r)/build/scripts/sign-file" ] && [ -r "$MOK_CERT" ] && \
+       command -v mokutil >/dev/null && { mokutil --test-key "$MOK_CERT" 2>&1 || true; } | grep -q "is already enrolled"; then
+      echo "  [OK]   SecureBoot: enabled (enrolled MOK $MOK_CERT; fki.ko/xnu.ko will be signed)"
+    else
+      echo "  [FAIL] SecureBoot enabled, but MOK cert $MOK_CERT is not enrolled or sign-file is missing" >&2
+      ok=0
+    fi
+  else
+    echo "  [OK]   SecureBoot: disabled"
+  fi
 
   cmdline=$(cat /proc/cmdline)
   local missing_flags=()
@@ -120,16 +293,16 @@ check_host() {
       missing_flags+=("$opt")
     fi
   done
-  if grep -qE "memmap=${CARVE_MB}M\\\$(${CARVE_BASE}|0x[0-9a-fA-F]+)" <<< "$cmdline"; then
-    echo "  [OK]   kernel cmdline: memmap= carve-out present"
+  if grep -qiE "memmap=${CARVE_MB}M\\\$(${CARVE_BASE})" <<< "$cmdline"; then
+    echo "  [OK]   kernel cmdline: memmap=${CARVE_MB}M\$${CARVE_BASE} present"
   else
     echo "  [WARN] kernel cmdline missing: memmap=${CARVE_MB}M\$${CARVE_BASE}"
     missing_flags+=("memmap=${CARVE_MB}M\\\$${CARVE_BASE}")
   fi
   if [ "${#missing_flags[@]}" -gt 0 ]; then
     echo ""
-    echo "  To boot natively on bare-metal x86_64 Linux, add to GRUB_CMDLINE_LINUX_DEFAULT:"
-    echo "    nokaslr no5lvl ibt=off pti=off nmi_watchdog=0 memmap=${CARVE_MB}M\\\$${CARVE_BASE}"
+    echo "  To add a standalone bare-metal GRUB entry (without changing your default Linux entry), run:"
+    echo "    scripts/x86-boot.sh install-grub"
     echo "  (Or test without modifying host GRUB using scripts/x86-m1-vm.sh under QEMU/KVM.)"
     ok=0
   fi
@@ -167,6 +340,16 @@ check_host() {
 
 if [ "${1:-}" = "check" ]; then
   check_host
+  exit $?
+fi
+
+if [ "${1:-}" = "install-grub" ]; then
+  install_grub
+  exit $?
+fi
+
+if [ "${1:-}" = "remove-grub" ]; then
+  remove_grub
   exit $?
 fi
 
@@ -225,6 +408,11 @@ build_mod() {
 echo "=== Building fki.ko and xnu.ko for $(uname -r) ==="
 build_mod fki-ko
 build_mod xnu-ko "KBUILD_EXTRA_SYMBOLS=$ROOT/fki-ko/Module.symvers"
+if [ "$SIGN_MODULES" = "1" ] || { [ "$SIGN_MODULES" = "auto" ] && secure_boot_enabled; }; then
+  echo "=== Signing fki.ko and xnu.ko with MOK ($MOK_CERT) ==="
+  sign_mod "$ROOT/fki-ko/fki.ko"
+  sign_mod "$ROOT/xnu-ko/xnu.ko"
+fi
 
 # Install firmware files if changed
 sudo mkdir -p /lib/firmware/xnu
