@@ -855,6 +855,9 @@ static void xcmFillTextureDesc(MTLTextureDescriptor *desc, Xm2vTextureDesc &td) 
     }
     return (id<MTLTexture>)tex;
 }
+- (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow {
+    return [self newTextureWithDescriptor:desc offset:offset bytesPerRow:bytesPerRow];
+}
 - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage {
     if (!_handle || !desc) return nil;
     [self syncFromFallbackHostMemory];
@@ -2621,6 +2624,7 @@ static id xcmDev_newLibraryWithStitchedArchive(id self, SEL, MTLStitchedLibraryD
 static id xcmDev_newComputePSO(id self, SEL, id<MTLFunction>, NSError **) NS_RETURNS_RETAINED;
 static id xcmDev_newComputePSOOpts(id self, SEL, id<MTLFunction>, MTLPipelineOption, MTLComputePipelineReflection **, NSError **) NS_RETURNS_RETAINED;
 static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *, MTLPipelineOption, MTLComputePipelineReflection **, NSError **) NS_RETURNS_RETAINED;
+static id xcmDev_newComputePSODescSimple(id self, SEL, MTLComputePipelineDescriptor *, NSError **) NS_RETURNS_RETAINED;
 static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *, NSError **) NS_RETURNS_RETAINED;
 static id xcmDev_newRenderPSOOpts(id self, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLRenderPipelineReflection **, NSError **) NS_RETURNS_RETAINED;
 static id xcmDev_newSampler(id self, SEL, MTLSamplerDescriptor *) NS_RETURNS_RETAINED;
@@ -3200,10 +3204,25 @@ static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *d
     }
     return [[XcmComputePipeline alloc] initWithHandle:pso device:self];
 }
+static id xcmDev_newComputePSODescSimple(id self, SEL, MTLComputePipelineDescriptor *desc, NSError **error) {
+    return xcmDev_newComputePSODesc(self, nullptr, desc, 0, nullptr, error);
+}
 static void xcmDev_newComputePSOAsync(id self, SEL, id<MTLFunction> fn, void (^handler)(id<MTLComputePipelineState>, NSError *)) {
     NSError *err = nil;
     id pso = xcmDev_newComputePSO(self, nullptr, fn, &err);
     if (handler) handler(pso, err);
+}
+static void xcmDev_newComputePSODescAsync(id self, SEL, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts, void (^handler)(id<MTLComputePipelineState>, MTLComputePipelineReflection *, NSError *)) {
+    MTLComputePipelineReflection *refl = nil;
+    NSError *err = nil;
+    id pso = xcmDev_newComputePSODesc(self, nullptr, desc, opts, &refl, &err);
+    if (handler) handler(pso, refl, err);
+}
+static void xcmDev_newComputePSOOptsAsync(id self, SEL, id<MTLFunction> fn, MTLPipelineOption opts, void (^handler)(id<MTLComputePipelineState>, MTLComputePipelineReflection *, NSError *)) {
+    MTLComputePipelineReflection *refl = nil;
+    NSError *err = nil;
+    id pso = xcmDev_newComputePSOOpts(self, nullptr, fn, opts, &refl, &err);
+    if (handler) handler(pso, refl, err);
 }
 static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, NSError **error) {
     if (!gXm2vDevice || !desc || ![desc.vertexFunction isKindOfClass:[XcmFunction class]] || !((XcmFunction *)desc.vertexFunction)->_handle) {
@@ -3669,8 +3688,11 @@ static Class createBackendDeviceClass(void) {
             {"newLibraryWithStitchedDescriptor:completionHandler:", (IMP)xcmDev_newLibraryWithStitchedAsync, "v32@0:8@16@?24"},
             {"newComputePipelineStateWithFunction:error:", (IMP)xcmDev_newComputePSO, "@32@0:8@16^@24"},
             {"newComputePipelineStateWithFunction:options:reflection:error:", (IMP)xcmDev_newComputePSOOpts, "@48@0:8@16Q24^@32^@40"},
+            {"newComputePipelineStateWithDescriptor:error:", (IMP)xcmDev_newComputePSODescSimple, "@32@0:8@16^@24"},
             {"newComputePipelineStateWithDescriptor:options:reflection:error:", (IMP)xcmDev_newComputePSODesc, "@48@0:8@16Q24^@32^@40"},
             {"newComputePipelineStateWithFunction:completionHandler:", (IMP)xcmDev_newComputePSOAsync, "v32@0:8@16@?24"},
+            {"newComputePipelineStateWithFunction:options:completionHandler:", (IMP)xcmDev_newComputePSOOptsAsync, "v40@0:8@16Q24@?32"},
+            {"newComputePipelineStateWithDescriptor:options:completionHandler:", (IMP)xcmDev_newComputePSODescAsync, "v40@0:8@16Q24@?32"},
             {"newRenderPipelineStateWithDescriptor:error:", (IMP)xcmDev_newRenderPSO, "@32@0:8@16^@24"},
             {"newRenderPipelineStateWithDescriptor:options:reflection:error:", (IMP)xcmDev_newRenderPSOOpts, "@48@0:8@16Q24^@32^@40"},
             {"newSamplerStateWithDescriptor:", (IMP)xcmDev_newSampler, "@24@0:8@16"},

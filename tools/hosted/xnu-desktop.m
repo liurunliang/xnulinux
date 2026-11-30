@@ -1,42 +1,128 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Native macOS x86_64 Cocoa/AppKit desktop shell for zero-hypervisor xnulinux.
+// Native macOS x86_64 Aqua Desktop Host for zero-hypervisor xnulinux.
 //
 // Launched by /Library/LaunchDaemons/xnulinux.desktop.plist once WindowServer
-// brings up XnuFramebuffer. On genuine Intel Macs where loginwindow completes
-// login (kCGSessionLoginDoneKey = 1), this daemon exits immediately. On
-// non-Apple x86_64 PCs (where loginwindow's SG_PROTECTED_VERSION_1 __TEXT
-// cannot run without an Apple SMC), it provides an interactive native AppKit +
-// Metal desktop (wallpaper, menu bar, Dock launcher, draggable About Mac &
-// live /bin/sh Terminal windows) composited by WindowServer on the host Vulkan
-// GPU via XnuCpuMetal.bundle.
-//
-// Renders the entire desktop inside a single borderless opaque NSWindow with
-// zero subviews (a single flat backing surface) so CoreAnimation never creates
-// a FlattenNode, avoiding macOS 26 Tahoe's CompositorSW push_surface assertion
-// on IOFramebuffer displays without an Apple IOAccelDisplayPipe.
+// brings up XnuIntelFramebuffer + XnuAGDC + CompositorMetal. On genuine Intel
+// Macs where Apple's loginwindow completes login (kCGSessionLoginDoneKey = 1),
+// this daemon exits immediately. On non-Apple x86_64 PCs (where loginwindow's
+// and SystemUIServer's SG_PROTECTED_VERSION_1 __TEXT cannot run without an
+// Apple SMC), it hosts an authentic macOS desktop environment around Apple's
+// real unencrypted system applications:
+//   - Official macOS wallpaper from /System/Library/Desktop Pictures/ at
+//     kCGDesktopWindowLevel behind real Apple Finder.app desktop icons
+//   - Translucent NSVisualEffectView top menu bar at kCGMainMenuWindowLevel
+//   - Translucent NSVisualEffectView floating Dock with real Apple app icons
+//     (Finder, Terminal, TextEdit, Activity Monitor, Disk Utility, Preview,
+//      Stickies, Chess, Font Book, System Information, About This Mac)
+//   - XnuInput -> per-PID Unix datagram keyboard router delivering native
+//     keyDown/keyUp + modifier shortcuts to every focused Apple application.
 
 #import <Cocoa/Cocoa.h>
+#import <ImageIO/ImageIO.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Metal/Metal.h>
 #include <arpa/inet.h>
+#include <errno.h>
 #include <ifaddrs.h>
 #include <libproc.h>
-#include <math.h>
 #include <net/if.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
-static const CGFloat kMenuBarH = 28.0;
-static const CGFloat kTitleBarH = 30.0;
+extern char **environ;
 
-static pid_t current_windowserver_pid(void)
+static const CGFloat kMenuBarH = 26.0;
+static const CGFloat kDockIconSize = 44.0;
+static const CGFloat kDockHeight = 62.0;
+static const uint32_t kXnuKbdMagic = 0x584B4244U;
+static NSString *const kPreloginDylib = @"/Library/Application Support/xnulinux/libxnu_prelogin_win.dylib";
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint16_t macKeyCode;
+    uint8_t isDown;
+    uint8_t isRepeat;
+    uint32_t modifiers;
+    uint8_t ch;
+    uint8_t chNoMod;
+    uint16_t reserved;
+} XnuKbdPacket;
+
+typedef struct {
+    const char *title;
+    const char *appBundle;
+    const char *execPath;
+    const char *procName;
+    BOOL isFinder;
+    BOOL isAbout;
+} XnuDockItemSpec;
+
+static const XnuDockItemSpec kDockSpecs[] = {
+    { "Finder",             "/System/Library/CoreServices/Finder.app",
+      "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+      "Finder", YES, NO },
+    { "Terminal",           "/System/Applications/Utilities/Terminal.app",
+      "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+      "Terminal", NO, NO },
+    { "TextEdit",           "/System/Applications/TextEdit.app",
+      "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit",
+      "TextEdit", NO, NO },
+    { "Activity Monitor",   "/System/Applications/Utilities/Activity Monitor.app",
+      "/System/Applications/Utilities/Activity Monitor.app/Contents/MacOS/Activity Monitor",
+      "Activity Monitor", NO, NO },
+    { "Disk Utility",       "/System/Applications/Utilities/Disk Utility.app",
+      "/System/Applications/Utilities/Disk Utility.app/Contents/MacOS/Disk Utility",
+      "Disk Utility", NO, NO },
+    { "Preview",            "/System/Applications/Preview.app",
+      "/System/Applications/Preview.app/Contents/MacOS/Preview",
+      "Preview", NO, NO },
+    { "Stickies",           "/System/Applications/Stickies.app",
+      "/System/Applications/Stickies.app/Contents/MacOS/Stickies",
+      "Stickies", NO, NO },
+    { "Chess",              "/System/Applications/Chess.app",
+      "/System/Applications/Chess.app/Contents/MacOS/Chess",
+      "Chess", NO, NO },
+    { "Font Book",          "/System/Applications/Font Book.app",
+      "/System/Applications/Font Book.app/Contents/MacOS/Font Book",
+      "Font Book", NO, NO },
+    { "System Information", "/System/Applications/Utilities/System Information.app",
+      "/System/Applications/Utilities/System Information.app/Contents/MacOS/System Information",
+      "System Information", NO, NO },
+    { "About This Mac",     NULL, NULL, NULL, NO, YES },
+};
+static const size_t kDockSpecCount = sizeof(kDockSpecs) / sizeof(kDockSpecs[0]);
+
+static NSArray<NSString *> *kDefaultWallpapers(void)
 {
+    return @[
+        @"/System/Library/Desktop Pictures/Radial Sky Blue.heic",
+        @"/System/Library/Desktop Pictures/iMac Blue.heic",
+        @"/System/Library/Desktop Pictures/Sonoma.heic",
+        @"/System/Library/Desktop Pictures/Mac Blue.heic",
+        @"/System/Library/Desktop Pictures/iMac Purple.heic",
+        @"/System/Library/Desktop Pictures/Mac Pink.heic",
+        @"/System/Library/Desktop Pictures/iMac Green.heic",
+        @"/System/Library/Desktop Pictures/iMac Silver.heic",
+    ];
+}
+
+// ---------------------------------------------------------------------------
+// Process / session / system info helpers
+// ---------------------------------------------------------------------------
+
+static pid_t find_process_by_name(const char *target)
+{
+    if (!target || !target[0])
+        return 0;
     int nbytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
     if (nbytes <= 0)
         return 0;
@@ -54,7 +140,7 @@ static pid_t current_windowserver_pid(void)
             char name[PROC_PIDPATHINFO_MAXSIZE];
             name[0] = '\0';
             if (proc_name(pids[i], name, (uint32_t)sizeof(name)) > 0 &&
-                strcmp(name, "WindowServer") == 0) {
+                strcmp(name, target) == 0) {
                 found = pids[i];
                 break;
             }
@@ -62,6 +148,17 @@ static pid_t current_windowserver_pid(void)
     }
     free(pids);
     return found;
+}
+
+static NSString *process_name_for_pid(pid_t pid)
+{
+    if (pid <= 1)
+        return nil;
+    char name[PROC_PIDPATHINFO_MAXSIZE];
+    name[0] = '\0';
+    if (proc_name(pid, name, (uint32_t)sizeof(name)) > 0 && name[0])
+        return [NSString stringWithUTF8String:name];
+    return nil;
 }
 
 static BOOL is_login_done(void)
@@ -98,7 +195,7 @@ static uint64_t sysctl_u64(const char *name)
 static NSString *en0_ipv4(void)
 {
     struct ifaddrs *ifas = NULL;
-    NSString *res = @"no-ip";
+    NSString *res = @"";
     if (getifaddrs(&ifas) != 0)
         return res;
     for (struct ifaddrs *p = ifas; p; p = p->ifa_next) {
@@ -117,1273 +214,888 @@ static NSString *en0_ipv4(void)
     return res;
 }
 
-typedef NS_ENUM(NSInteger, XnuWinId) {
-    XnuWinNone = 0,
-    XnuWinInfo = 1,
-    XnuWinTerm = 2,
-    XnuWinCalc = 3,
-    XnuWinNotes = 4,
+// ---------------------------------------------------------------------------
+// Linux evdev keycode -> macOS virtual keyCode + ASCII translation
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint16_t evdev;
+    uint16_t mac;
+    uint8_t norm;
+    uint8_t shift;
+} XnuKeyMap;
+
+static const XnuKeyMap kEvdevKeyMap[] = {
+    { 1,   53,  0x1b, 0x1b }, // ESC
+    { 2,   18,  '1',  '!'  }, { 3,   19,  '2',  '@'  }, { 4,   20,  '3',  '#'  },
+    { 5,   21,  '4',  '$'  }, { 6,   23,  '5',  '%'  }, { 7,   22,  '6',  '^'  },
+    { 8,   26,  '7',  '&'  }, { 9,   28,  '8',  '*'  }, { 10,  25,  '9',  '('  },
+    { 11,  29,  '0',  ')'  }, { 12,  27,  '-',  '_'  }, { 13,  24,  '=',  '+'  },
+    { 14,  51,  0x7f, 0x7f }, // BACKSPACE
+    { 15,  48,  '\t', '\t' }, // TAB
+    { 16,  12,  'q',  'Q'  }, { 17,  13,  'w',  'W'  }, { 18,  14,  'e',  'E'  },
+    { 19,  15,  'r',  'R'  }, { 20,  17,  't',  'T'  }, { 21,  16,  'y',  'Y'  },
+    { 22,  32,  'u',  'U'  }, { 23,  34,  'i',  'I'  }, { 24,  31,  'o',  'O'  },
+    { 25,  35,  'p',  'P'  }, { 26,  33,  '[',  '{'  }, { 27,  30,  ']',  '}'  },
+    { 28,  36,  '\r', '\r' }, // ENTER
+    { 30,  0,   'a',  'A'  }, { 31,  1,   's',  'S'  }, { 32,  2,   'd',  'D'  },
+    { 33,  3,   'f',  'F'  }, { 34,  5,   'g',  'G'  }, { 35,  4,   'h',  'H'  },
+    { 36,  38,  'j',  'J'  }, { 37,  40,  'k',  'K'  }, { 38,  37,  'l',  'L'  },
+    { 39,  41,  ';',  ':'  }, { 40,  39,  '\'', '"'  }, { 41,  50,  '`',  '~'  },
+    { 43,  42,  '\\', '|'  },
+    { 44,  6,   'z',  'Z'  }, { 45,  7,   'x',  'X'  }, { 46,  8,   'c',  'C'  },
+    { 47,  9,   'v',  'V'  }, { 48,  11,  'b',  'B'  }, { 49,  45,  'n',  'N'  },
+    { 50,  46,  'm',  'M'  }, { 51,  43,  ',',  '<'  }, { 52,  47,  '.',  '>'  },
+    { 53,  44,  '/',  '?'  }, { 57,  49,  ' ',  ' '  },
+    { 96,  76,  '\r', '\r' }, // KPENTER
+    { 102, 115, 0,    0    }, // HOME
+    { 103, 126, 0,    0    }, // UP
+    { 104, 116, 0,    0    }, // PAGEUP
+    { 105, 123, 0,    0    }, // LEFT
+    { 106, 124, 0,    0    }, // RIGHT
+    { 107, 119, 0,    0    }, // END
+    { 108, 125, 0,    0    }, // DOWN
+    { 109, 121, 0,    0    }, // PAGEDOWN
+    { 111, 117, 0,    0    }, // DELETE
 };
 
-typedef NS_ENUM(NSInteger, XnuBtnId) {
-    XnuBtnNone = 0,
-    XnuBtnMetalTest,
-    XnuBtnTermRun,
-    XnuBtnNotesSave,
-    XnuBtnNotesClear,
-    XnuBtnDockTerminal,
-    XnuBtnDockAbout,
-    XnuBtnDockMetal,
-    XnuBtnDockCalc,
-    XnuBtnDockNotes,
-    XnuBtnDockShutdown,
-    XnuBtnCalcBase = 100, // 100..118 for 19 calculator keys
-};
+static const XnuKeyMap *lookup_evdev_key(uint16_t code)
+{
+    for (size_t i = 0; i < sizeof(kEvdevKeyMap) / sizeof(kEvdevKeyMap[0]); i++) {
+        if (kEvdevKeyMap[i].evdev == code)
+            return &kEvdevKeyMap[i];
+    }
+    return NULL;
+}
 
-@class XnuDesktopApp;
+static void send_kbd_packet_to_pid(int sockfd, pid_t pid, const XnuKbdPacket *pkt)
+{
+    if (sockfd < 0 || pid <= 1 || !pkt)
+        return;
+    struct sockaddr_un sun = {};
+    sun.sun_family = AF_UNIX;
+    snprintf(sun.sun_path, sizeof(sun.sun_path), "/tmp/xnu-kbd-%d.sock", (int)pid);
+    (void)sendto(sockfd, pkt, sizeof(*pkt), 0, (struct sockaddr *)&sun, sizeof(sun));
+}
 
-@interface XnuDesktopWindow : NSWindow
+static pid_t read_focused_pid(void)
+{
+    FILE *f = fopen("/tmp/xnu-focus-pid", "r");
+    if (!f)
+        return 0;
+    int pid = 0;
+    if (fscanf(f, "%d", &pid) != 1)
+        pid = 0;
+    fclose(f);
+    if (pid > 1 && kill((pid_t)pid, 0) == 0)
+        return (pid_t)pid;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Custom views: Wallpaper, MenuBar, Dock
+// ---------------------------------------------------------------------------
+
+@interface XnuWallpaperView : NSView
+@property (strong) NSImage *wallpaperImage;
 @end
 
-@implementation XnuDesktopWindow
+@implementation XnuWallpaperView
+- (void)drawRect:(NSRect)dirtyRect
+{
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    if (self.wallpaperImage && self.wallpaperImage.size.width > 0 && self.wallpaperImage.size.height > 0) {
+        NSSize imgSz = self.wallpaperImage.size;
+        CGFloat sx = b.size.width / imgSz.width;
+        CGFloat sy = b.size.height / imgSz.height;
+        CGFloat s = MAX(sx, sy);
+        CGFloat dw = imgSz.width * s;
+        CGFloat dh = imgSz.height * s;
+        NSRect dst = NSMakeRect((b.size.width - dw) * 0.5, (b.size.height - dh) * 0.5, dw, dh);
+        [self.wallpaperImage drawInRect:dst fromRect:NSZeroRect
+                              operation:NSCompositingOperationCopy fraction:1.0];
+    } else {
+        NSGradient *g = [[NSGradient alloc] initWithColors:@[
+            [NSColor colorWithSRGBRed:0.06 green:0.16 blue:0.32 alpha:1.0],
+            [NSColor colorWithSRGBRed:0.13 green:0.32 blue:0.56 alpha:1.0],
+            [NSColor colorWithSRGBRed:0.22 green:0.48 blue:0.72 alpha:1.0],
+        ]];
+        [g drawInRect:b angle:60.0];
+    }
+}
+@end
+
+@interface XnuPanelWindow : NSWindow
+@end
+
+@implementation XnuPanelWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
 
-@interface XnuDesktopCanvasView : NSView
-@property (weak) XnuDesktopApp *app;
+@class XnuDesktopHost;
+
+@interface XnuDockItemButton : NSButton
+@property NSInteger specIndex;
+@property BOOL appRunning;
+@property (weak) XnuDesktopHost *host;
 @end
 
-@interface XnuDesktopApp : NSObject <NSApplicationDelegate>
-@property (strong) XnuDesktopWindow *desktopWin;
-@property (strong) XnuDesktopCanvasView *canvas;
-@property (strong) id<MTLDevice> metalDevice;
+@implementation XnuDockItemButton
+- (void)drawRect:(NSRect)dirtyRect
+{
+    [super drawRect:dirtyRect];
+    if (self.appRunning) {
+        NSRect b = self.bounds;
+        // NSButton uses a flipped coordinate system (y=0 at top, y=height at bottom).
+        CGFloat dotY = self.isFlipped ? (b.size.height - 5.0) : 1.5;
+        NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:
+                             NSMakeRect((b.size.width - 4.0) * 0.5, dotY, 4.0, 4.0)];
+        [[NSColor colorWithWhite:1.0 alpha:0.95] setFill];
+        [dot fill];
+    }
+}
+@end
 
-@property (copy) NSString *gpuName;
-@property (copy) NSString *specsText;
-@property (copy) NSString *clockText;
-@property (copy) NSString *metalStatusText;
+// ---------------------------------------------------------------------------
+// Main Desktop Host Controller
+// ---------------------------------------------------------------------------
+
+@interface XnuDesktopHost : NSObject <NSApplicationDelegate>
+@property (strong) NSWindow *wallpaperWin;
+@property (strong) XnuWallpaperView *wallpaperView;
+@property (strong) XnuPanelWindow *menuBarWin;
+@property (strong) XnuPanelWindow *dockWin;
+@property (strong) NSWindow *aboutWin;
+
+@property (strong) NSButton *activeAppBtn;
+@property (strong) NSTextField *statusLabel;
+@property (strong) NSTextField *clockLabel;
+@property (strong) NSTextField *aboutMetalStatus;
+@property (strong) NSMutableArray<XnuDockItemButton *> *dockButtons;
+
+@property (strong) id<MTLDevice> metalDevice;
+@property (copy) NSString *gpuShortName;
+@property (copy) NSString *gpuFullName;
+@property (copy) NSString *currentWallpaperPath;
 @property int metalRunCount;
 
-@property NSRect infoRect;
-@property NSRect termRect;
-@property NSRect calcRect;
-@property NSRect notesRect;
-@property NSRect dockRect;
-@property BOOL infoVisible;
-@property BOOL termVisible;
-@property BOOL calcVisible;
-@property BOOL notesVisible;
-@property (strong) NSMutableArray<NSNumber *> *winOrder;
-@property XnuWinId frontWin;
-@property XnuWinId dragWin;
-@property NSPoint dragStartPt;
-@property NSPoint dragStartOrigin;
-@property XnuBtnId pressedBtn;
-
-@property (strong) NSMutableString *calcDisplay;
-@property (copy) NSString *calcExpr;
-@property double calcAccum;
-@property char calcPendingOp;
-@property BOOL calcFreshEntry;
-
-@property (strong) NSMutableString *notesBuf;
-@property (copy) NSString *notesStatus;
-
-@property (strong) NSMutableArray<NSString *> *termLines;
-@property NSInteger scrollLinesFromBottom;
-@property (strong) NSMutableString *inputBuf;
-@property (strong) NSMutableArray<NSString *> *cmdHistory;
-@property NSInteger historyIdx;
-@property BOOL cursorBlinkOn;
-
-@property (strong) NSTask *shellTask;
-@property (strong) NSPipe *shellInPipe;
-@property (strong) NSPipe *shellOutPipe;
 @property io_connect_t inputConn;
-@property IOPMAssertionID displaySleepAssertion;
-@property pid_t wsPid;
-@property int noDisplayTicks;
+@property int kbdOutSock;
 @property BOOL kbdShiftL;
 @property BOOL kbdShiftR;
 @property BOOL kbdCtrlL;
 @property BOOL kbdCtrlR;
+@property BOOL kbdAltL;
+@property BOOL kbdAltR;
+@property BOOL kbdMetaL;
+@property BOOL kbdMetaR;
 @property BOOL kbdCapsLock;
+
+@property IOPMAssertionID displaySleepAssertion;
+@property pid_t wsPid;
+@property int noDisplayTicks;
 @property int exitAfterSec;
-
-- (NSRect)rectForButton:(XnuBtnId)btn;
-- (void)drawDesktopInRect:(NSRect)bounds;
-- (void)handleMouseDown:(NSPoint)pt;
-- (void)handleMouseDragged:(NSPoint)pt;
-- (void)handleMouseUp:(NSPoint)pt;
-- (void)handleScrollDeltaY:(CGFloat)dy;
-- (void)handleText:(NSString *)chars keyCode:(uint16_t)kc;
-- (void)handleKeyEvent:(NSEvent *)ev;
 @end
 
-@implementation XnuDesktopCanvasView
-- (BOOL)isOpaque { return YES; }
-- (BOOL)acceptsFirstResponder { return YES; }
+@implementation XnuDesktopHost
 
-- (void)drawRect:(NSRect)dirty
+- (NSString *)shortGpuName:(NSString *)full
 {
-    (void)dirty;
-    [self.app drawDesktopInRect:self.bounds];
+    if (!full || !full.length)
+        return @"Metal";
+    if ([full containsString:@"RX 580"])
+        return @"RX 580 Metal";
+    if ([full containsString:@"Radeon"])
+        return @"Radeon Metal";
+    if ([full containsString:@"NVIDIA"] || [full containsString:@"GeForce"])
+        return @"GPU Metal";
+    if (full.length > 22)
+        return [[full substringToIndex:22] stringByAppendingString:@"..."];
+    return full;
 }
 
-- (void)mouseDown:(NSEvent *)event
+- (NSImage *)fastLoadImageAtPath:(NSString *)path maxPixel:(int)maxPx
 {
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    [self.app handleMouseDown:pt];
-}
-
-- (void)mouseDragged:(NSEvent *)event
-{
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    [self.app handleMouseDragged:pt];
-}
-
-- (void)mouseUp:(NSEvent *)event
-{
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    [self.app handleMouseUp:pt];
-}
-
-- (void)scrollWheel:(NSEvent *)event
-{
-    [self.app handleScrollDeltaY:event.scrollingDeltaY];
-}
-
-- (void)keyDown:(NSEvent *)event
-{
-    [self.app handleKeyEvent:event];
-}
-
-- (BOOL)performKeyEquivalent:(NSEvent *)event
-{
-    if (event.type == NSEventTypeKeyDown) {
-        [self.app handleKeyEvent:event];
-        return YES;
-    }
-    return [super performKeyEquivalent:event];
-}
-@end
-
-static void draw_rounded_button(NSRect r, NSString *title, BOOL pressed, BOOL accent)
-{
-    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r, 0.5, 0.5) xRadius:8.0 yRadius:8.0];
-    if (pressed) {
-        [[NSColor colorWithSRGBRed:0.25 green:0.52 blue:0.86 alpha:1.0] setFill];
-    } else if (accent) {
-        [[NSColor colorWithSRGBRed:0.17 green:0.42 blue:0.74 alpha:1.0] setFill];
-    } else {
-        [[NSColor colorWithSRGBRed:0.20 green:0.24 blue:0.33 alpha:1.0] setFill];
-    }
-    [p fill];
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:(pressed ? 0.45 : 0.22)] setStroke];
-    p.lineWidth = 1.0;
-    [p stroke];
-
-    NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
-    ps.alignment = NSTextAlignmentCenter;
-    ps.lineBreakMode = NSLineBreakByTruncatingTail;
-    NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName: [NSColor whiteColor],
-        NSParagraphStyleAttributeName: ps,
+    if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path])
+        return nil;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!src)
+        return nil;
+    NSDictionary *opts = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @(maxPx),
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (id)kCGImageSourceShouldCacheImmediately: @YES,
     };
-    NSRect tr = NSMakeRect(r.origin.x + 4.0, r.origin.y + (r.size.height - 17.0) / 2.0, r.size.width - 8.0, 18.0);
-    [title drawInRect:tr withAttributes:attrs];
+    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!cg)
+        return nil;
+    NSImage *img = [[NSImage alloc] initWithCGImage:cg size:NSMakeSize(CGImageGetWidth(cg), CGImageGetHeight(cg))];
+    CGImageRelease(cg);
+    return img;
 }
 
-static void draw_window_frame(NSRect r, NSString *title, BOOL active)
+- (void)loadWallpaperAtPath:(NSString *)path
 {
-    // Soft drop shadow
-    NSBezierPath *shadow = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(r.origin.x + 4.0, r.origin.y - 6.0, r.size.width, r.size.height)
-                                                           xRadius:12.0 yRadius:12.0];
-    [[NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.38] setFill];
-    [shadow fill];
-
-    // Main window card
-    NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:r xRadius:12.0 yRadius:12.0];
-    [[NSColor colorWithSRGBRed:0.11 green:0.13 blue:0.18 alpha:0.98] setFill];
-    [card fill];
-
-    // Titlebar band clipped to card
-    [NSGraphicsContext saveGraphicsState];
-    [card addClip];
-    NSRect tb = NSMakeRect(r.origin.x, NSMaxY(r) - kTitleBarH, r.size.width, kTitleBarH);
-    if (active)
-        [[NSColor colorWithSRGBRed:0.16 green:0.20 blue:0.28 alpha:1.0] setFill];
-    else
-        [[NSColor colorWithSRGBRed:0.13 green:0.16 blue:0.22 alpha:1.0] setFill];
-    NSRectFill(tb);
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.12] setFill];
-    NSRectFill(NSMakeRect(r.origin.x, NSMaxY(r) - kTitleBarH, r.size.width, 1.0));
-    [NSGraphicsContext restoreGraphicsState];
-
-    // Traffic lights
-    CGFloat cy = NSMaxY(r) - kTitleBarH / 2.0 - 6.0;
-    NSColor *dots[3] = {
-        [NSColor colorWithSRGBRed:1.00 green:0.37 blue:0.34 alpha:1.0],
-        [NSColor colorWithSRGBRed:1.00 green:0.74 blue:0.18 alpha:1.0],
-        [NSColor colorWithSRGBRed:0.15 green:0.79 blue:0.25 alpha:1.0],
-    };
-    for (int i = 0; i < 3; i++) {
-        NSRect dr = NSMakeRect(r.origin.x + 14.0 + i * 20.0, cy, 12.0, 12.0);
-        [dots[i] setFill];
-        [[NSBezierPath bezierPathWithOvalInRect:dr] fill];
-    }
-
-    // Centered window title
-    NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
-    ps.alignment = NSTextAlignmentCenter;
-    ps.lineBreakMode = NSLineBreakByTruncatingTail;
-    NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.92 green:0.95 blue:1.0 alpha:0.95],
-        NSParagraphStyleAttributeName: ps,
-    };
-    NSRect tr = NSMakeRect(r.origin.x + 76.0, NSMaxY(r) - kTitleBarH + 6.0, r.size.width - 152.0, 18.0);
-    [title drawInRect:tr withAttributes:attrs];
-
-    // Outer border
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:(active ? 0.24 : 0.14)] setStroke];
-    card.lineWidth = 1.0;
-    [card stroke];
-}
-
-@implementation XnuDesktopApp
-
-- (void)redraw
-{
-    [self.canvas setNeedsDisplay:YES];
-}
-
-- (void)appendTerminalText:(NSString *)text
-{
-    if (!text.length)
+    NSImage *img = [self fastLoadImageAtPath:path maxPixel:1600];
+    if (img && img.size.width > 0) {
+        self.currentWallpaperPath = path;
+        self.wallpaperView.wallpaperImage = img;
+        [self.wallpaperView setNeedsDisplay:YES];
         return;
-    NSString *clean = [text stringByReplacingOccurrencesOfString:@"\r" withString:@""];
-    NSArray<NSString *> *parts = [clean componentsSeparatedByString:@"\n"];
-    if (parts.count > 0) {
-        NSUInteger last = self.termLines.count - 1;
-        self.termLines[last] = [self.termLines[last] stringByAppendingString:parts[0]];
-        for (NSUInteger i = 1; i < parts.count; i++)
-            [self.termLines addObject:parts[i]];
-        while (self.termLines.count > 600)
-            [self.termLines removeObjectAtIndex:0];
     }
-    self.scrollLinesFromBottom = 0;
-    [self redraw];
-}
-
-- (void)startTerminalShell
-{
-    self.shellInPipe = [NSPipe pipe];
-    self.shellOutPipe = [NSPipe pipe];
-
-    NSTask *task = [NSTask new];
-    task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
-    task.arguments = @[@"-s"];
-    task.currentDirectoryURL = [NSURL fileURLWithPath:@"/Users/xnu"];
-    task.environment = @{
-        @"HOME": @"/Users/xnu",
-        @"USER": @"xnu",
-        @"TERM": @"dumb",
-        @"PATH": @"/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-    };
-    task.standardInput = self.shellInPipe;
-    task.standardOutput = self.shellOutPipe;
-    task.standardError = self.shellOutPipe;
-
-    __weak XnuDesktopApp *weakSelf = self;
-    self.shellOutPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *fh) {
-        NSData *data = fh.availableData;
-        if (!data.length) {
-            fh.readabilityHandler = nil;
+    for (NSString *cand in kDefaultWallpapers()) {
+        img = [self fastLoadImageAtPath:cand maxPixel:1600];
+        if (img && img.size.width > 0) {
+            self.currentWallpaperPath = cand;
+            self.wallpaperView.wallpaperImage = img;
+            [self.wallpaperView setNeedsDisplay:YES];
             return;
         }
-        NSString *chunk = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        if (!chunk)
-            chunk = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf appendTerminalText:chunk];
-        });
-    };
-
-    NSError *err = nil;
-    if (![task launchAndReturnError:&err]) {
-        [self appendTerminalText:[NSString stringWithFormat:@"[xnu-desktop] shell launch failed: %@\n", err]];
-        return;
     }
-    self.shellTask = task;
-
-    [self appendTerminalText:@"Last login: xnulinux zero-hypervisor x86_64 desktop\n"];
-    [self sendCommandToShell:@"sw_vers; uname -srm; echo \"User: $(id -un)  Host: $(hostname)\""];
+    self.wallpaperView.wallpaperImage = nil;
+    [self.wallpaperView setNeedsDisplay:YES];
 }
 
-- (void)sendCommandToShell:(NSString *)cmd
+- (pid_t)spawnNativeApp:(const char *)execPath
 {
-    if (!self.shellInPipe || !cmd)
+    if (!execPath || access(execPath, X_OK) != 0)
+        return 0;
+
+    // Build clean child environment with public canBecomeVisibleWithoutLogin
+    // helper + user home/shell environment so Terminal/Finder/TextEdit work.
+    NSMutableArray<NSString *> *envArr = [NSMutableArray new];
+    for (char **ep = environ; ep && *ep; ep++) {
+        NSString *s = [NSString stringWithUTF8String:*ep];
+        if (!s) continue;
+        if ([s hasPrefix:@"DYLD_INSERT_LIBRARIES="] ||
+            [s hasPrefix:@"HOME="] ||
+            [s hasPrefix:@"USER="] ||
+            [s hasPrefix:@"LOGNAME="] ||
+            [s hasPrefix:@"SHELL="] ||
+            [s hasPrefix:@"TMPDIR="] ||
+            [s hasPrefix:@"XPC_SERVICE_NAME="])
+            continue;
+        [envArr addObject:s];
+    }
+    [envArr addObject:[NSString stringWithFormat:@"DYLD_INSERT_LIBRARIES=%@", kPreloginDylib]];
+    [envArr addObject:@"HOME=/Users/xnu"];
+    [envArr addObject:@"USER=xnu"];
+    [envArr addObject:@"LOGNAME=xnu"];
+    [envArr addObject:@"SHELL=/bin/zsh"];
+    [envArr addObject:@"TMPDIR=/tmp"];
+
+    char **envp = (char **)calloc(envArr.count + 1, sizeof(char *));
+    for (NSUInteger i = 0; i < envArr.count; i++)
+        envp[i] = strdup(envArr[i].UTF8String);
+    char *argv[] = { (char *)execPath, NULL };
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+
+    pid_t child = 0;
+    int rc = posix_spawn(&child, execPath, NULL, &attr, argv, envp);
+    posix_spawnattr_destroy(&attr);
+    for (NSUInteger i = 0; i < envArr.count; i++)
+        free(envp[i]);
+    free(envp);
+
+    if (rc != 0) {
+        fprintf(stderr, "xnu-desktop: posix_spawn(%s) failed: %d\n", execPath, rc);
+        return 0;
+    }
+    return child;
+}
+
+- (void)openNewFinderWindow
+{
+    pid_t fpid = find_process_by_name("Finder");
+    if (fpid <= 0) {
+        [self spawnNativeApp:"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"];
         return;
-    printf("xnu-desktop: shell exec: %s\n", cmd.UTF8String);
-    fflush(stdout);
-    [self appendTerminalText:[NSString stringWithFormat:@"xnu@macos %% %@\n", cmd]];
-    NSString *line = [cmd stringByAppendingString:@"\n"];
-    NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
-    if (d.length > 0) {
-        @try {
-            [self.shellInPipe.fileHandleForWriting writeData:d];
-        } @catch (NSException *ex) {
-            (void)ex;
+    }
+    // Send Cmd+N to running Finder.app via our prelogin keyboard channel
+    XnuKbdPacket pkt = {};
+    pkt.magic = kXnuKbdMagic;
+    pkt.macKeyCode = 45; // kVK_ANSI_N
+    pkt.isDown = 1;
+    pkt.modifiers = (uint32_t)NSEventModifierFlagCommand;
+    pkt.ch = 'n';
+    pkt.chNoMod = 'n';
+    send_kbd_packet_to_pid(self.kbdOutSock, fpid, &pkt);
+}
+
+- (void)ensureFinderRunning
+{
+    if (find_process_by_name("Finder") <= 0)
+        [self spawnNativeApp:"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"];
+}
+
+- (void)launchDockSpecIndex:(NSInteger)idx
+{
+    if (idx < 0 || (size_t)idx >= kDockSpecCount)
+        return;
+    const XnuDockItemSpec *sp = &kDockSpecs[idx];
+    if (sp->isAbout) {
+        [self showAboutThisMac:nil];
+        return;
+    }
+    if (sp->isFinder) {
+        [self openNewFinderWindow];
+        return;
+    }
+    if (sp->execPath) {
+        // If Terminal or TextEdit is already running, spawn a fresh instance or send Cmd+N
+        pid_t existing = sp->procName ? find_process_by_name(sp->procName) : 0;
+        if (existing > 0 && sp->procName &&
+            (strcmp(sp->procName, "Terminal") == 0 || strcmp(sp->procName, "TextEdit") == 0)) {
+            XnuKbdPacket pkt = {};
+            pkt.magic = kXnuKbdMagic;
+            pkt.macKeyCode = 45; // Cmd+N -> new window/document
+            pkt.isDown = 1;
+            pkt.modifiers = (uint32_t)NSEventModifierFlagCommand;
+            pkt.ch = 'n';
+            pkt.chNoMod = 'n';
+            send_kbd_packet_to_pid(self.kbdOutSock, existing, &pkt);
+            return;
+        }
+        [self spawnNativeApp:sp->execPath];
+    }
+}
+
+- (void)dockButtonClicked:(XnuDockItemButton *)sender
+{
+    [self launchDockSpecIndex:sender.specIndex];
+}
+
+// ---------------------------------------------------------------------------
+// Menu Bar construction & popup menus
+// ---------------------------------------------------------------------------
+
+- (void)showPopupMenu:(NSMenu *)menu underButton:(NSButton *)btn
+{
+    if (!menu || !btn)
+        return;
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:btn];
+}
+
+- (void)appleMenuClicked:(NSButton *)sender
+{
+    NSMenu *m = [[NSMenu alloc] initWithTitle:@"Apple"];
+    [[m addItemWithTitle:@"About This Mac" action:@selector(showAboutThisMac:) keyEquivalent:@""] setTarget:self];
+    [[m addItemWithTitle:@"System Information..." action:@selector(menuLaunchSysInfo:) keyEquivalent:@""] setTarget:self];
+    [m addItem:[NSMenuItem separatorItem]];
+    [[m addItemWithTitle:@"Activity Monitor" action:@selector(menuLaunchActivityMonitor:) keyEquivalent:@""] setTarget:self];
+    [[m addItemWithTitle:@"Relaunch Finder" action:@selector(menuRelaunchFinder:) keyEquivalent:@""] setTarget:self];
+    [m addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *wpItem = [m addItemWithTitle:@"Wallpaper" action:nil keyEquivalent:@""];
+    NSMenu *wpMenu = [[NSMenu alloc] initWithTitle:@"Wallpaper"];
+    for (NSString *path in kDefaultWallpapers()) {
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path])
+            continue;
+        NSString *label = [[path lastPathComponent] stringByDeletingPathExtension];
+        NSMenuItem *it = [wpMenu addItemWithTitle:label action:@selector(menuPickWallpaper:) keyEquivalent:@""];
+        it.target = self;
+        it.representedObject = path;
+        if ([path isEqualToString:self.currentWallpaperPath])
+            it.state = NSControlStateValueOn;
+    }
+    wpItem.submenu = wpMenu;
+
+    [m addItem:[NSMenuItem separatorItem]];
+    [[m addItemWithTitle:@"Shut Down..." action:@selector(menuShutDown:) keyEquivalent:@""] setTarget:self];
+    [self showPopupMenu:m underButton:sender];
+}
+
+- (void)fileMenuClicked:(NSButton *)sender
+{
+    NSMenu *m = [[NSMenu alloc] initWithTitle:@"File"];
+    [[m addItemWithTitle:@"New Finder Window" action:@selector(menuNewFinderWindow:) keyEquivalent:@""] setTarget:self];
+    [[m addItemWithTitle:@"New Terminal Window" action:@selector(menuLaunchTerminal:) keyEquivalent:@""] setTarget:self];
+    [[m addItemWithTitle:@"New TextEdit Document" action:@selector(menuLaunchTextEdit:) keyEquivalent:@""] setTarget:self];
+    [m addItem:[NSMenuItem separatorItem]];
+    [[m addItemWithTitle:@"Open Preview" action:@selector(menuLaunchPreview:) keyEquivalent:@""] setTarget:self];
+    [self showPopupMenu:m underButton:sender];
+}
+
+- (void)appsMenuClicked:(NSButton *)sender
+{
+    NSMenu *m = [[NSMenu alloc] initWithTitle:@"Applications"];
+    for (size_t i = 0; i < kDockSpecCount; i++) {
+        if (kDockSpecs[i].isAbout) continue;
+        NSString *t = [NSString stringWithUTF8String:kDockSpecs[i].title];
+        NSMenuItem *it = [m addItemWithTitle:t action:@selector(menuLaunchAppByTag:) keyEquivalent:@""];
+        it.target = self;
+        it.tag = (NSInteger)i;
+    }
+    [self showPopupMenu:m underButton:sender];
+}
+
+- (void)menuPickWallpaper:(NSMenuItem *)sender
+{
+    NSString *path = sender.representedObject;
+    if ([path isKindOfClass:[NSString class]])
+        [self loadWallpaperAtPath:path];
+}
+
+- (void)menuLaunchAppByTag:(NSMenuItem *)sender { [self launchDockSpecIndex:sender.tag]; }
+- (void)menuNewFinderWindow:(id)s { (void)s; [self openNewFinderWindow]; }
+- (void)menuLaunchTerminal:(id)s { (void)s; [self launchDockSpecIndex:1]; }
+- (void)menuLaunchTextEdit:(id)s { (void)s; [self launchDockSpecIndex:2]; }
+- (void)menuLaunchActivityMonitor:(id)s { (void)s; [self launchDockSpecIndex:3]; }
+- (void)menuLaunchPreview:(id)s { (void)s; [self launchDockSpecIndex:5]; }
+- (void)menuLaunchSysInfo:(id)s { (void)s; [self launchDockSpecIndex:9]; }
+- (void)menuRelaunchFinder:(id)s {
+    (void)s;
+    pid_t fp = find_process_by_name("Finder");
+    if (fp > 0) kill(fp, SIGTERM);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [self ensureFinderRunning]; });
+}
+- (void)menuShutDown:(id)s { (void)s; system("halt -n -q"); }
+
+- (NSButton *)makeMenuBarButton:(NSString *)title frame:(NSRect)f bold:(BOOL)bold action:(SEL)act
+{
+    NSButton *b = [[NSButton alloc] initWithFrame:f];
+    b.title = title;
+    b.bordered = NO;
+    b.bezelStyle = NSBezelStyleRecessed;
+    b.font = bold ? [NSFont boldSystemFontOfSize:13.0] : [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+    b.contentTintColor = [NSColor whiteColor];
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:title attributes:@{
+        NSFontAttributeName: b.font,
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.96],
+    }];
+    b.attributedTitle = attr;
+    b.target = self;
+    b.action = act;
+    return b;
+}
+
+- (void)buildMenuBarForScreen:(NSRect)scr
+{
+    NSRect barFrame = NSMakeRect(0, scr.size.height - kMenuBarH, scr.size.width, kMenuBarH);
+    self.menuBarWin = [[XnuPanelWindow alloc] initWithContentRect:barFrame
+                                                        styleMask:NSWindowStyleMaskBorderless
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO];
+    self.menuBarWin.canBecomeVisibleWithoutLogin = YES;
+    self.menuBarWin.level = kCGMainMenuWindowLevel;
+    self.menuBarWin.opaque = NO;
+    self.menuBarWin.hasShadow = NO;
+    self.menuBarWin.backgroundColor = [NSColor clearColor];
+
+    NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, scr.size.width, kMenuBarH)];
+    ve.material = NSVisualEffectMaterialMenu;
+    ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    ve.state = NSVisualEffectStateActive;
+    ve.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    self.menuBarWin.contentView = ve;
+
+    // Subtle top bar tint + bottom hairline
+    NSView *hair = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, scr.size.width, 1.0)];
+    hair.wantsLayer = YES;
+    hair.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.14].CGColor;
+    hair.autoresizingMask = NSViewWidthSizable;
+    [ve addSubview:hair];
+
+    NSButton *appleBtn = [self makeMenuBarButton:@"\uF8FF" frame:NSMakeRect(10, 2, 28, 22)
+                                            bold:YES action:@selector(appleMenuClicked:)];
+    [ve addSubview:appleBtn];
+
+    self.activeAppBtn = [self makeMenuBarButton:@"Finder" frame:NSMakeRect(42, 2, 70, 22)
+                                           bold:YES action:@selector(appsMenuClicked:)];
+    self.activeAppBtn.alignment = NSTextAlignmentLeft;
+    [ve addSubview:self.activeAppBtn];
+
+    NSButton *fileBtn = [self makeMenuBarButton:@"File" frame:NSMakeRect(114, 2, 40, 22)
+                                           bold:NO action:@selector(fileMenuClicked:)];
+    [ve addSubview:fileBtn];
+
+    NSButton *appsBtn = [self makeMenuBarButton:@"Applications" frame:NSMakeRect(156, 2, 92, 22)
+                                           bold:NO action:@selector(appsMenuClicked:)];
+    [ve addSubview:appsBtn];
+
+    self.clockLabel = [NSTextField labelWithString:@""];
+    self.clockLabel.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+    self.clockLabel.textColor = [NSColor colorWithWhite:1.0 alpha:0.96];
+    self.clockLabel.alignment = NSTextAlignmentRight;
+    self.clockLabel.frame = NSMakeRect(scr.size.width - 175, 4, 163, 18);
+    self.clockLabel.autoresizingMask = NSViewMinXMargin;
+    [ve addSubview:self.clockLabel];
+
+    self.statusLabel = [NSTextField labelWithString:@""];
+    self.statusLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+    self.statusLabel.textColor = [NSColor colorWithWhite:1.0 alpha:0.78];
+    self.statusLabel.alignment = NSTextAlignmentRight;
+    self.statusLabel.frame = NSMakeRect(scr.size.width - 445, 5, 260, 16);
+    self.statusLabel.autoresizingMask = NSViewMinXMargin;
+    [ve addSubview:self.statusLabel];
+
+    [self.menuBarWin orderFrontRegardless];
+}
+
+// ---------------------------------------------------------------------------
+// Floating Glass Dock with authentic Apple .icns icons
+// ---------------------------------------------------------------------------
+
+- (NSImage *)iconForDockSpec:(const XnuDockItemSpec *)sp
+{
+    if (sp->appBundle) {
+        NSString *p = [NSString stringWithUTF8String:sp->appBundle];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
+            NSImage *img = [[NSWorkspace sharedWorkspace] iconForFile:p];
+            if (img)
+                return img;
         }
     }
-}
-
-- (void)runCurrentCommand
-{
-    NSString *cmd = [self.inputBuf copy];
-    [self.inputBuf setString:@""];
-    if (cmd.length > 0) {
-        [self.cmdHistory addObject:cmd];
-        self.historyIdx = (NSInteger)self.cmdHistory.count;
-        [self sendCommandToShell:cmd];
+    if (sp->isAbout) {
+        NSString *imac = @"/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/com.apple.imac-2020.icns";
+        if ([[NSFileManager defaultManager] fileExistsAtPath:imac]) {
+            NSImage *img = [[NSImage alloc] initWithContentsOfFile:imac];
+            if (img) return img;
+        }
+        return [NSImage imageNamed:NSImageNameComputer];
     }
-    [self redraw];
+    return [NSImage imageNamed:NSImageNameApplicationIcon];
 }
 
-- (void)runMetalBenchmark
+- (void)buildDockForScreen:(NSRect)scr
 {
-    id<MTLDevice> dev = self.metalDevice ?: MTLCreateSystemDefaultDevice();
-    if (!dev) {
-        self.metalStatusText = @"Metal GPU: unavailable";
-        [self redraw];
+    CGFloat slotW = 52.0;
+    CGFloat padX = 14.0;
+    CGFloat sepW = 14.0;
+    CGFloat dockW = padX * 2.0 + (CGFloat)kDockSpecCount * slotW + sepW;
+    NSRect dockFrame = NSMakeRect(floor((scr.size.width - dockW) * 0.5), 10.0, dockW, kDockHeight);
+
+    self.dockWin = [[XnuPanelWindow alloc] initWithContentRect:dockFrame
+                                                     styleMask:NSWindowStyleMaskBorderless
+                                                       backing:NSBackingStoreBuffered
+                                                         defer:NO];
+    self.dockWin.canBecomeVisibleWithoutLogin = YES;
+    self.dockWin.level = kCGDockWindowLevel;
+    self.dockWin.opaque = NO;
+    self.dockWin.hasShadow = YES;
+    self.dockWin.backgroundColor = [NSColor clearColor];
+
+    NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, dockW, kDockHeight)];
+    ve.material = NSVisualEffectMaterialPopover;
+    ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    ve.state = NSVisualEffectStateActive;
+    ve.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    ve.wantsLayer = YES;
+    ve.layer.cornerRadius = 18.0;
+    ve.layer.masksToBounds = YES;
+    ve.layer.borderWidth = 1.0;
+    ve.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.24].CGColor;
+    self.dockWin.contentView = ve;
+
+    self.dockButtons = [NSMutableArray new];
+    CGFloat x = padX;
+    for (size_t i = 0; i < kDockSpecCount; i++) {
+        const XnuDockItemSpec *sp = &kDockSpecs[i];
+        if (sp->isAbout) {
+            NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(x + 5.0, 14.0, 1.0, kDockHeight - 28.0)];
+            sep.wantsLayer = YES;
+            sep.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.28].CGColor;
+            [ve addSubview:sep];
+            x += sepW;
+        }
+        XnuDockItemButton *btn = [[XnuDockItemButton alloc] initWithFrame:NSMakeRect(x, 4.0, slotW, kDockHeight - 6.0)];
+        btn.specIndex = (NSInteger)i;
+        btn.host = self;
+        btn.bordered = NO;
+        btn.imagePosition = NSImageOnly;
+        btn.imageScaling = NSImageScaleProportionallyUpOrDown;
+        NSImage *ic = [self iconForDockSpec:sp];
+        ic.size = NSMakeSize(kDockIconSize, kDockIconSize);
+        btn.image = ic;
+        btn.toolTip = [NSString stringWithUTF8String:sp->title];
+        btn.target = self;
+        btn.action = @selector(dockButtonClicked:);
+        [ve addSubview:btn];
+        [self.dockButtons addObject:btn];
+        x += slotW;
+    }
+
+    [self.dockWin orderFrontRegardless];
+}
+
+// ---------------------------------------------------------------------------
+// Native Titled "About This Mac" Window (on-demand only)
+// ---------------------------------------------------------------------------
+
+- (void)runMetalBenchmark:(id)sender
+{
+    (void)sender;
+    if (!self.metalDevice) {
+        self.aboutMetalStatus.stringValue = @"Metal device unavailable";
         return;
     }
-    self.metalDevice = dev;
-    id<MTLCommandQueue> q = [dev newCommandQueue];
-    id<MTLBuffer> buf = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
-    id<MTLCommandBuffer> cb = [q commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    [blit fillBuffer:buf range:NSMakeRange(0, 65536) value:0x5A];
-    [blit endEncoding];
+    self.metalRunCount++;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    id<MTLCommandQueue> q = [self.metalDevice newCommandQueue];
+    id<MTLBuffer> src = [self.metalDevice newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [self.metalDevice newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+    uint32_t *p = (uint32_t *)src.contents;
+    for (uint32_t i = 0; i < 65536 / 4; i++)
+        p[i] = 0x584E5500u ^ i ^ (uint32_t)self.metalRunCount;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:65536];
+    [bl endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
     double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
-    uint32_t *p = (uint32_t *)buf.contents;
-    BOOL ok = (cb.status == MTLCommandBufferStatusCompleted && p[0] == 0x5A5A5A5Au && p[16383] == 0x5A5A5A5Au);
-    self.metalRunCount++;
-    self.metalStatusText = [NSString stringWithFormat:@"Metal Blit 64 KiB #%d: %@ (%.2f ms, status=%lu)",
-                            self.metalRunCount, ok ? @"PASS" : @"FAIL", ms, (unsigned long)cb.status];
-    printf("xnu-desktop: Metal blit test #%d %s (%.2f ms)\n", self.metalRunCount, ok ? "PASS" : "FAIL", ms);
-    fflush(stdout);
-    [self redraw];
+    BOOL ok = (cb.status == MTLCommandBufferStatusCompleted &&
+               memcmp(src.contents, dst.contents, 65536) == 0);
+    self.aboutMetalStatus.stringValue = [NSString stringWithFormat:
+        @"Metal Blit 64 KiB #%d: %@ (%.2f ms)",
+        self.metalRunCount, ok ? @"PASS" : @"FAIL", ms];
 }
 
-static const char *const kCalcKeys[19] = {
-    "C", "+/-", "%", "/",
-    "7", "8",   "9", "*",
-    "4", "5",   "6", "-",
-    "1", "2",   "3", "+",
-    "0", ".",   "=",
-};
-
-- (BOOL)isWindowVisible:(XnuWinId)wid
+- (void)showAboutThisMac:(id)sender
 {
-    switch (wid) {
-        case XnuWinInfo:  return self.infoVisible;
-        case XnuWinTerm:  return self.termVisible;
-        case XnuWinCalc:  return self.calcVisible;
-        case XnuWinNotes: return self.notesVisible;
-        default:          return NO;
-    }
-}
-
-- (void)setWindow:(XnuWinId)wid visible:(BOOL)vis
-{
-    switch (wid) {
-        case XnuWinInfo:  self.infoVisible = vis; break;
-        case XnuWinTerm:  self.termVisible = vis; break;
-        case XnuWinCalc:  self.calcVisible = vis; break;
-        case XnuWinNotes: self.notesVisible = vis; break;
-        default:          break;
-    }
-}
-
-- (NSRect)rectForWindow:(XnuWinId)wid
-{
-    switch (wid) {
-        case XnuWinInfo:  return self.infoRect;
-        case XnuWinTerm:  return self.termRect;
-        case XnuWinCalc:  return self.calcRect;
-        case XnuWinNotes: return self.notesRect;
-        default:          return NSZeroRect;
-    }
-}
-
-- (void)setRect:(NSRect)r forWindow:(XnuWinId)wid
-{
-    switch (wid) {
-        case XnuWinInfo:  self.infoRect = r; break;
-        case XnuWinTerm:  self.termRect = r; break;
-        case XnuWinCalc:  self.calcRect = r; break;
-        case XnuWinNotes: self.notesRect = r; break;
-        default:          break;
-    }
-}
-
-- (void)bringWindowToFront:(XnuWinId)wid
-{
-    NSNumber *num = @(wid);
-    [self.winOrder removeObject:num];
-    [self.winOrder addObject:num];
-    self.frontWin = wid;
-}
-
-- (void)syncFrontWindow
-{
-    for (NSInteger i = (NSInteger)self.winOrder.count - 1; i >= 0; i--) {
-        XnuWinId wid = (XnuWinId)self.winOrder[(NSUInteger)i].integerValue;
-        if ([self isWindowVisible:wid]) {
-            self.frontWin = wid;
-            return;
-        }
-    }
-    self.frontWin = XnuWinNone;
-}
-
-static NSString *format_calc_num(double v)
-{
-    if (!isfinite(v))
-        return @"Error";
-    if (fabs(v) < 1e-12)
-        v = 0.0;
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%.10g", v);
-    return [NSString stringWithUTF8String:buf];
-}
-
-- (void)calcPressKey:(const char *)k
-{
-    if (!k || !k[0])
-        return;
-    if (strcmp(k, "C") == 0) {
-        [self.calcDisplay setString:@"0"];
-        self.calcExpr = @"";
-        self.calcAccum = 0.0;
-        self.calcPendingOp = 0;
-        self.calcFreshEntry = YES;
-        [self redraw];
+    (void)sender;
+    if (self.aboutWin && self.aboutWin.isVisible) {
+        [self.aboutWin makeKeyAndOrderFront:nil];
+        [self.aboutWin orderFrontRegardless];
         return;
     }
-    if ((k[0] >= '0' && k[0] <= '9' && k[1] == '\0') || strcmp(k, ".") == 0) {
-        if (self.calcFreshEntry) {
-            [self.calcDisplay setString:(k[0] == '.' ? @"0." : [NSString stringWithUTF8String:k])];
-            self.calcFreshEntry = NO;
-        } else {
-            if (k[0] == '.' && [self.calcDisplay rangeOfString:@"."].location != NSNotFound)
-                return;
-            if ([self.calcDisplay isEqualToString:@"0"] && k[0] != '.')
-                [self.calcDisplay setString:[NSString stringWithUTF8String:k]];
-            else if (self.calcDisplay.length < 16)
-                [self.calcDisplay appendString:[NSString stringWithUTF8String:k]];
-        }
-        [self redraw];
-        return;
-    }
-    double cur = strtod(self.calcDisplay.UTF8String, NULL);
-    if (strcmp(k, "+/-") == 0) {
-        [self.calcDisplay setString:format_calc_num(-cur)];
-        [self redraw];
-        return;
-    }
-    if (strcmp(k, "%") == 0) {
-        [self.calcDisplay setString:format_calc_num(cur / 100.0)];
-        self.calcFreshEntry = YES;
-        [self redraw];
-        return;
-    }
-    char op = k[0];
-    if (op == '+' || op == '-' || op == '*' || op == '/' || op == '=') {
-        if (self.calcPendingOp && !self.calcFreshEntry) {
-            double res = self.calcAccum;
-            if (self.calcPendingOp == '+') res += cur;
-            else if (self.calcPendingOp == '-') res -= cur;
-            else if (self.calcPendingOp == '*') res *= cur;
-            else if (self.calcPendingOp == '/') res = (cur == 0.0) ? NAN : (res / cur);
-            self.calcAccum = res;
-            [self.calcDisplay setString:format_calc_num(res)];
-        } else if (op != '=') {
-            self.calcAccum = cur;
-        }
-        if (op == '=') {
-            self.calcExpr = @"";
-            self.calcPendingOp = 0;
-        } else {
-            self.calcPendingOp = op;
-            const char *sym = (op == '*') ? "×" : (op == '/') ? "÷" : (op == '-') ? "−" : "+";
-            self.calcExpr = [NSString stringWithFormat:@"%@ %s", format_calc_num(self.calcAccum), sym];
-        }
-        self.calcFreshEntry = YES;
-        [self redraw];
-    }
+    NSRect scr = NSScreen.mainScreen ? NSScreen.mainScreen.frame : NSMakeRect(0, 0, 1280, 800);
+    CGFloat w = 420.0, h = 340.0;
+    NSRect f = NSMakeRect((scr.size.width - w) * 0.5, (scr.size.height - h) * 0.5 + 20.0, w, h);
+
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:f
+                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    win.title = @"About This Mac";
+    win.canBecomeVisibleWithoutLogin = YES;
+    win.level = NSNormalWindowLevel + 2;
+    win.releasedWhenClosed = NO;
+
+    NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    ve.material = NSVisualEffectMaterialWindowBackground;
+    ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    ve.state = NSVisualEffectStateActive;
+    win.contentView = ve;
+
+    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect((w - 76) * 0.5, h - 102, 76, 76)];
+    iv.image = [self iconForDockSpec:&kDockSpecs[kDockSpecCount - 1]];
+    [ve addSubview:iv];
+
+    NSTextField *title = [NSTextField labelWithString:@"macOS 26.7.3 Tahoe"];
+    title.font = [NSFont boldSystemFontOfSize:19.0];
+    title.alignment = NSTextAlignmentCenter;
+    title.frame = NSMakeRect(20, h - 134, w - 40, 26);
+    [ve addSubview:title];
+
+    struct utsname uts = {};
+    uname(&uts);
+    uint64_t memGB = (sysctl_u64("hw.memsize") + (512ULL << 20)) >> 30;
+    uint64_t ncpu = sysctl_u64("hw.ncpu");
+    NSString *cpu = sysctl_str("machdep.cpu.brand_string");
+    NSString *osBuild = sysctl_str("kern.osversion");
+    NSString *specs = [NSString stringWithFormat:
+        @"Build %@  •  Darwin %s (%s)\n"
+        @"Processor:  %@ (%llu cores)\n"
+        @"Memory:  %llu GB\n"
+        @"Graphics:  %@\n"
+        @"Compositor:  CompositorMetal + IOAccelDisplayPipe",
+        osBuild, uts.release, uts.machine, cpu, (unsigned long long)ncpu,
+        (unsigned long long)memGB, self.gpuFullName ?: @"Metal"];
+    NSTextField *info = [NSTextField wrappingLabelWithString:specs];
+    info.font = [NSFont systemFontOfSize:12.0];
+    info.textColor = [NSColor secondaryLabelColor];
+    info.alignment = NSTextAlignmentCenter;
+    info.frame = NSMakeRect(24, 92, w - 48, 108);
+    [ve addSubview:info];
+
+    self.aboutMetalStatus = [NSTextField labelWithString:@"Click below to verify Metal GPU compute/blit"];
+    self.aboutMetalStatus.font = [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+    self.aboutMetalStatus.textColor = [NSColor systemGreenColor];
+    self.aboutMetalStatus.alignment = NSTextAlignmentCenter;
+    self.aboutMetalStatus.frame = NSMakeRect(20, 62, w - 40, 20);
+    [ve addSubview:self.aboutMetalStatus];
+
+    NSButton *testBtn = [NSButton buttonWithTitle:@"Run Metal GPU Test" target:self action:@selector(runMetalBenchmark:)];
+    testBtn.bezelStyle = NSBezelStyleRounded;
+    testBtn.frame = NSMakeRect((w - 170) * 0.5, 22, 170, 30);
+    [ve addSubview:testBtn];
+
+    self.aboutWin = win;
+    [self runMetalBenchmark:nil];
+    [win makeKeyAndOrderFront:nil];
+    [win orderFrontRegardless];
 }
 
-- (void)loadNotesFile
-{
-    NSString *path = @"/Users/xnu/Desktop/Notes.txt";
-    NSError *err = nil;
-    NSString *s = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&err];
-    if (s) {
-        [self.notesBuf setString:s];
-        self.notesStatus = @"Loaded ~/Desktop/Notes.txt";
-    } else {
-        [self.notesBuf setString:@"xnulinux macOS 26.7.3 Notes\n\nType here when this window is active.\nClick Save (or Ctrl+S) to write ~/Desktop/Notes.txt.\n"];
-        self.notesStatus = @"Unsaved scratchpad";
-    }
-}
-
-- (void)saveNotesFile
-{
-    NSString *dir = @"/Users/xnu/Desktop";
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                              withIntermediateDirectories:YES
-                                               attributes:nil
-                                                    error:nil];
-    NSString *path = [dir stringByAppendingPathComponent:@"Notes.txt"];
-    NSError *err = nil;
-    if ([self.notesBuf writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err]) {
-        self.notesStatus = [NSString stringWithFormat:@"Saved %lu chars -> ~/Desktop/Notes.txt",
-                            (unsigned long)self.notesBuf.length];
-    } else {
-        self.notesStatus = [NSString stringWithFormat:@"Save error: %@", err.localizedDescription ?: @"failed"];
-    }
-    [self redraw];
-}
-
-- (void)updateClock
-{
-    NSDateFormatter *df = [NSDateFormatter new];
-    df.dateFormat = @"EEE HH:mm:ss";
-    self.clockText = [NSString stringWithFormat:@"en0: %@   |   %@", en0_ipv4(), [df stringFromDate:[NSDate date]]];
-    self.cursorBlinkOn = !self.cursorBlinkOn;
-    [self redraw];
-}
-
-- (NSRect)rectForButton:(XnuBtnId)btn
-{
-    if (btn >= XnuBtnCalcBase && btn < XnuBtnCalcBase + 19) {
-        int idx = (int)(btn - XnuBtnCalcBase);
-        NSRect r = self.calcRect;
-        CGFloat pad = 14.0, gap = 8.0;
-        CGFloat cellW = (r.size.width - pad * 2.0 - gap * 3.0) / 4.0;
-        CGFloat cellH = 44.0;
-        int row = idx / 4;
-        int col = idx % 4;
-        CGFloat baseY = r.origin.y + pad + (4 - row) * (cellH + gap);
-        if (idx == 16) { // wide '0'
-            return NSMakeRect(r.origin.x + pad, baseY, cellW * 2.0 + gap, cellH);
-        }
-        if (idx == 17) col = 2; // '.'
-        if (idx == 18) col = 3; // '='
-        return NSMakeRect(r.origin.x + pad + col * (cellW + gap), baseY, cellW, cellH);
-    }
-    switch (btn) {
-        case XnuBtnMetalTest:
-            return NSMakeRect(self.infoRect.origin.x + 22.0, self.infoRect.origin.y + 46.0, 210.0, 38.0);
-        case XnuBtnTermRun:
-            return NSMakeRect(NSMaxX(self.termRect) - 96.0, self.termRect.origin.y + 12.0, 84.0, 32.0);
-        case XnuBtnNotesSave:
-            return NSMakeRect(NSMaxX(self.notesRect) - 180.0, self.notesRect.origin.y + 12.0, 78.0, 30.0);
-        case XnuBtnNotesClear:
-            return NSMakeRect(NSMaxX(self.notesRect) - 94.0, self.notesRect.origin.y + 12.0, 80.0, 30.0);
-        case XnuBtnDockTerminal:
-        case XnuBtnDockAbout:
-        case XnuBtnDockMetal:
-        case XnuBtnDockCalc:
-        case XnuBtnDockNotes:
-        case XnuBtnDockShutdown: {
-            NSInteger idx = (NSInteger)(btn - XnuBtnDockTerminal);
-            return NSMakeRect(self.dockRect.origin.x + 18.0 + idx * 110.0,
-                              self.dockRect.origin.y + 11.0, 102.0, 36.0);
-        }
-        default:
-            return NSZeroRect;
-    }
-}
-
-- (void)drawInfoWindow
-{
-    NSRect r = self.infoRect;
-    draw_window_frame(r, @"About xnulinux macOS", self.frontWin == XnuWinInfo);
-
-    NSDictionary *heroAttrs = @{
-        NSFontAttributeName: [NSFont boldSystemFontOfSize:21.0],
-        NSForegroundColorAttributeName: [NSColor whiteColor],
-    };
-    [@"macOS 26.7.3 (25G342)\nZero-Hypervisor x86_64 Linux"
-        drawInRect:NSMakeRect(r.origin.x + 22.0, NSMaxY(r) - kTitleBarH - 84.0, r.size.width - 44.0, 62.0)
-        withAttributes:heroAttrs];
-
-    NSDictionary *specAttrs = @{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.78 green:0.86 blue:0.96 alpha:1.0],
-    };
-    [self.specsText
-        drawInRect:NSMakeRect(r.origin.x + 22.0, NSMaxY(r) - kTitleBarH - 294.0, r.size.width - 44.0, 195.0)
-        withAttributes:specAttrs];
-
-    NSDictionary *metalAttrs = @{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.35 green:0.95 blue:0.65 alpha:1.0],
-    };
-    [self.metalStatusText
-        drawInRect:NSMakeRect(r.origin.x + 22.0, r.origin.y + 104.0, r.size.width - 44.0, 44.0)
-        withAttributes:metalAttrs];
-
-    draw_rounded_button([self rectForButton:XnuBtnMetalTest], @"Run Metal GPU Test",
-                        self.pressedBtn == XnuBtnMetalTest, YES);
-}
-
-- (void)drawTermWindow
-{
-    NSRect r = self.termRect;
-    draw_window_frame(r, @"Terminal — xnu@macos (/bin/sh)", self.frontWin == XnuWinTerm);
-
-    CGFloat tw = r.size.width;
-    CGFloat th = r.size.height - kTitleBarH;
-    NSRect tv = NSMakeRect(r.origin.x + 12.0, r.origin.y + 54.0, tw - 24.0, th - 66.0);
-
-    // Console output pane
-    [[NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.11 alpha:1.0] setFill];
-    NSRectFill(tv);
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.10] setStroke];
-    [NSBezierPath strokeRect:NSInsetRect(tv, 0.5, 0.5)];
-
-    [NSGraphicsContext saveGraphicsState];
-    [NSBezierPath clipRect:NSInsetRect(tv, 4.0, 4.0)];
-    NSDictionary *termAttrs = @{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.86 green:0.94 blue:0.89 alpha:1.0],
-    };
-    CGFloat lineH = 17.0;
-    CGFloat padX = 10.0, padY = 8.0;
-    NSInteger visible = MAX(1, (NSInteger)((tv.size.height - padY * 2.0) / lineH));
-    NSInteger total = (NSInteger)self.termLines.count;
-    if (total > 1 && self.termLines[(NSUInteger)(total - 1)].length == 0)
-        total--;
-    NSInteger endIdx = MAX(0, total - self.scrollLinesFromBottom);
-    NSInteger startIdx = MAX(0, endIdx - visible);
-
-    CGFloat y = NSMaxY(tv) - padY - lineH;
-    for (NSInteger i = startIdx; i < endIdx && y >= tv.origin.y + padY - 2.0; i++) {
-        [self.termLines[(NSUInteger)i] drawAtPoint:NSMakePoint(tv.origin.x + padX, y) withAttributes:termAttrs];
-        y -= lineH;
-    }
-    [NSGraphicsContext restoreGraphicsState];
-
-    // Command input bar
-    NSRect inBox = NSMakeRect(r.origin.x + 12.0, r.origin.y + 13.0, tw - 116.0, 30.0);
-    NSBezierPath *inPath = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(inBox, 0.5, 0.5) xRadius:6.0 yRadius:6.0];
-    [[NSColor colorWithSRGBRed:0.09 green:0.11 blue:0.16 alpha:1.0] setFill];
-    [inPath fill];
-    [[NSColor colorWithSRGBRed:0.35 green:0.75 blue:0.98 alpha:0.60] setStroke];
-    inPath.lineWidth = 1.0;
-    [inPath stroke];
-
-    NSString *prompt = [NSString stringWithFormat:@"xnu@macos %% %@%s",
-                        self.inputBuf, self.cursorBlinkOn ? "_" : " "];
-    NSDictionary *inAttrs = @{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:12.5 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: (self.inputBuf.length > 0
-            ? [NSColor colorWithSRGBRed:0.95 green:0.98 blue:1.0 alpha:1.0]
-            : [NSColor colorWithSRGBRed:0.65 green:0.78 blue:0.90 alpha:1.0]),
-    };
-    [NSGraphicsContext saveGraphicsState];
-    [NSBezierPath clipRect:NSInsetRect(inBox, 6.0, 2.0)];
-    [prompt drawAtPoint:NSMakePoint(inBox.origin.x + 8.0, inBox.origin.y + 7.0) withAttributes:inAttrs];
-    [NSGraphicsContext restoreGraphicsState];
-
-    draw_rounded_button([self rectForButton:XnuBtnTermRun], @"Run",
-                        self.pressedBtn == XnuBtnTermRun, NO);
-}
-
-- (void)drawCalcWindow
-{
-    NSRect r = self.calcRect;
-    draw_window_frame(r, @"Calculator", self.frontWin == XnuWinCalc);
-
-    // Numeric display panel
-    NSRect disp = NSMakeRect(r.origin.x + 14.0, NSMaxY(r) - kTitleBarH - 96.0, r.size.width - 28.0, 82.0);
-    NSBezierPath *dp = [NSBezierPath bezierPathWithRoundedRect:disp xRadius:8.0 yRadius:8.0];
-    [[NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.11 alpha:1.0] setFill];
-    [dp fill];
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.12] setStroke];
-    dp.lineWidth = 1.0;
-    [dp stroke];
-
-    NSMutableParagraphStyle *rps = [NSMutableParagraphStyle new];
-    rps.alignment = NSTextAlignmentRight;
-    rps.lineBreakMode = NSLineBreakByTruncatingHead;
-    if (self.calcExpr.length > 0) {
-        [self.calcExpr drawInRect:NSMakeRect(disp.origin.x + 10.0, NSMaxY(disp) - 24.0, disp.size.width - 20.0, 18.0)
-                   withAttributes:@{
-                       NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightRegular],
-                       NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.65 green:0.75 blue:0.88 alpha:0.9],
-                       NSParagraphStyleAttributeName: rps,
-                   }];
-    }
-    [self.calcDisplay drawInRect:NSMakeRect(disp.origin.x + 10.0, disp.origin.y + 10.0, disp.size.width - 20.0, 40.0)
-                  withAttributes:@{
-                      NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:30.0 weight:NSFontWeightSemibold],
-                      NSForegroundColorAttributeName: [NSColor whiteColor],
-                      NSParagraphStyleAttributeName: rps,
-                  }];
-
-    static NSString *const kCalcLabels[19] = {
-        @"C", @"±", @"%", @"÷",
-        @"7", @"8", @"9", @"×",
-        @"4", @"5", @"6", @"−",
-        @"1", @"2", @"3", @"+",
-        @"0", @".", @"=",
-    };
-    for (int i = 0; i < 19; i++) {
-        XnuBtnId bid = (XnuBtnId)(XnuBtnCalcBase + i);
-        BOOL isOp = (i == 3 || i == 7 || i == 11 || i == 15 || i == 18);
-        draw_rounded_button([self rectForButton:bid], kCalcLabels[i],
-                            self.pressedBtn == bid, isOp);
-    }
-}
-
-- (void)drawNotesWindow
-{
-    NSRect r = self.notesRect;
-    draw_window_frame(r, @"Notes — ~/Desktop/Notes.txt", self.frontWin == XnuWinNotes);
-
-    NSRect body = NSMakeRect(r.origin.x + 12.0, r.origin.y + 52.0, r.size.width - 24.0, r.size.height - kTitleBarH - 64.0);
-    [[NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.13 alpha:1.0] setFill];
-    NSRectFill(body);
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.12] setStroke];
-    [NSBezierPath strokeRect:NSInsetRect(body, 0.5, 0.5)];
-
-    [NSGraphicsContext saveGraphicsState];
-    [NSBezierPath clipRect:NSInsetRect(body, 6.0, 6.0)];
-    NSString *shown = (self.frontWin == XnuWinNotes && self.cursorBlinkOn)
-        ? [self.notesBuf stringByAppendingString:@"_"]
-        : self.notesBuf;
-    NSDictionary *attrs = @{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.93 green:0.95 blue:0.99 alpha:1.0],
-    };
-    [shown drawInRect:NSInsetRect(body, 10.0, 10.0) withAttributes:attrs];
-    [NSGraphicsContext restoreGraphicsState];
-
-    [self.notesStatus drawInRect:NSMakeRect(r.origin.x + 14.0, r.origin.y + 18.0, r.size.width - 204.0, 18.0)
-                  withAttributes:@{
-                      NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
-                      NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.65 green:0.75 blue:0.88 alpha:0.95],
-                  }];
-
-    draw_rounded_button([self rectForButton:XnuBtnNotesSave], @"Save",
-                        self.pressedBtn == XnuBtnNotesSave, YES);
-    draw_rounded_button([self rectForButton:XnuBtnNotesClear], @"Clear",
-                        self.pressedBtn == XnuBtnNotesClear, NO);
-}
-
-- (void)drawDesktopInRect:(NSRect)bounds
-{
-    CGFloat W = bounds.size.width, H = bounds.size.height;
-
-    // 1. Wallpaper gradient
-    NSGradient *grad = [[NSGradient alloc] initWithColors:@[
-        [NSColor colorWithSRGBRed:0.04 green:0.08 blue:0.17 alpha:1.0],
-        [NSColor colorWithSRGBRed:0.08 green:0.18 blue:0.34 alpha:1.0],
-        [NSColor colorWithSRGBRed:0.16 green:0.10 blue:0.28 alpha:1.0],
-    ]];
-    [grad drawInRect:bounds angle:32.0];
-
-    // 2. Top macOS menu bar
-    NSRect mb = NSMakeRect(0, H - kMenuBarH, W, kMenuBarH);
-    [[NSColor colorWithSRGBRed:0.07 green:0.09 blue:0.14 alpha:0.96] setFill];
-    NSRectFill(mb);
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.12] setFill];
-    NSRectFill(NSMakeRect(0, H - kMenuBarH, W, 1.0));
-
-    [@"macOS 26.7.3 Tahoe   |   xnulinux x86_64 (Zero Hypervisor)"
-        drawAtPoint:NSMakePoint(14.0, H - kMenuBarH + 6.0)
-        withAttributes:@{
-            NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
-            NSForegroundColorAttributeName: [NSColor whiteColor],
-        }];
-
-    [[NSString stringWithFormat:@"Metal: %@", self.gpuName]
-        drawAtPoint:NSMakePoint(440.0, H - kMenuBarH + 7.0)
-        withAttributes:@{
-            NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightMedium],
-            NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.40 green:0.95 blue:0.68 alpha:1.0],
-        }];
-
-    NSMutableParagraphStyle *rps = [NSMutableParagraphStyle new];
-    rps.alignment = NSTextAlignmentRight;
-    [self.clockText
-        drawInRect:NSMakeRect(W - 340.0, H - kMenuBarH + 5.0, 326.0, 18.0)
-        withAttributes:@{
-            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:12.5 weight:NSFontWeightMedium],
-            NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.90 green:0.93 blue:0.98 alpha:1.0],
-            NSParagraphStyleAttributeName: rps,
-        }];
-
-    // 3. Windows in Z-order (back first, front on top)
-    for (NSNumber *num in self.winOrder) {
-        XnuWinId wid = (XnuWinId)num.integerValue;
-        if (![self isWindowVisible:wid])
-            continue;
-        switch (wid) {
-            case XnuWinInfo:  [self drawInfoWindow]; break;
-            case XnuWinTerm:  [self drawTermWindow]; break;
-            case XnuWinCalc:  [self drawCalcWindow]; break;
-            case XnuWinNotes: [self drawNotesWindow]; break;
-            default: break;
-        }
-    }
-
-    // 4. Floating Dock pill (bottom center)
-    NSBezierPath *dkShadow = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(self.dockRect.origin.x + 2.0, self.dockRect.origin.y - 4.0, self.dockRect.size.width, self.dockRect.size.height)
-                                                             xRadius:14.0 yRadius:14.0];
-    [[NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.35] setFill];
-    [dkShadow fill];
-
-    NSBezierPath *dk = [NSBezierPath bezierPathWithRoundedRect:self.dockRect xRadius:14.0 yRadius:14.0];
-    [[NSColor colorWithSRGBRed:0.10 green:0.13 blue:0.20 alpha:0.96] setFill];
-    [dk fill];
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.20] setStroke];
-    dk.lineWidth = 1.0;
-    [dk stroke];
-
-    NSArray<NSString *> *dockTitles = @[@"Terminal", @"About Mac", @"Metal Test", @"Calculator", @"Notes", @"Shut Down"];
-    for (NSInteger i = 0; i < 6; i++) {
-        XnuBtnId bid = (XnuBtnId)(XnuBtnDockTerminal + i);
-        draw_rounded_button([self rectForButton:bid], dockTitles[(NSUInteger)i],
-                            self.pressedBtn == bid, NO);
-    }
-}
-
-- (XnuBtnId)hitTestButton:(NSPoint)pt
-{
-    for (int i = 0; i < 6; i++) {
-        XnuBtnId bid = (XnuBtnId)(XnuBtnDockTerminal + i);
-        if (NSPointInRect(pt, [self rectForButton:bid]))
-            return bid;
-    }
-    for (NSInteger i = (NSInteger)self.winOrder.count - 1; i >= 0; i--) {
-        XnuWinId wid = (XnuWinId)self.winOrder[(NSUInteger)i].integerValue;
-        if (![self isWindowVisible:wid] || !NSPointInRect(pt, [self rectForWindow:wid]))
-            continue;
-        if (wid == XnuWinInfo) {
-            return NSPointInRect(pt, [self rectForButton:XnuBtnMetalTest]) ? XnuBtnMetalTest : XnuBtnNone;
-        }
-        if (wid == XnuWinTerm) {
-            return NSPointInRect(pt, [self rectForButton:XnuBtnTermRun]) ? XnuBtnTermRun : XnuBtnNone;
-        }
-        if (wid == XnuWinCalc) {
-            for (int k = 0; k < 19; k++) {
-                XnuBtnId bid = (XnuBtnId)(XnuBtnCalcBase + k);
-                if (NSPointInRect(pt, [self rectForButton:bid]))
-                    return bid;
-            }
-            return XnuBtnNone;
-        }
-        if (wid == XnuWinNotes) {
-            if (NSPointInRect(pt, [self rectForButton:XnuBtnNotesSave]))
-                return XnuBtnNotesSave;
-            if (NSPointInRect(pt, [self rectForButton:XnuBtnNotesClear]))
-                return XnuBtnNotesClear;
-            return XnuBtnNone;
-        }
-        return XnuBtnNone;
-    }
-    return XnuBtnNone;
-}
-
-- (void)activateButton:(XnuBtnId)btn
-{
-    if (btn >= XnuBtnCalcBase && btn < XnuBtnCalcBase + 19) {
-        [self bringWindowToFront:XnuWinCalc];
-        [self calcPressKey:kCalcKeys[btn - XnuBtnCalcBase]];
-        return;
-    }
-    switch (btn) {
-        case XnuBtnMetalTest:
-        case XnuBtnDockMetal:
-            [self runMetalBenchmark];
-            break;
-        case XnuBtnTermRun:
-            [self runCurrentCommand];
-            break;
-        case XnuBtnNotesSave:
-            [self saveNotesFile];
-            break;
-        case XnuBtnNotesClear:
-            [self.notesBuf setString:@""];
-            self.notesStatus = @"Cleared";
-            [self redraw];
-            break;
-        case XnuBtnDockTerminal:
-            self.termVisible = !self.termVisible;
-            if (self.termVisible) [self bringWindowToFront:XnuWinTerm];
-            else [self syncFrontWindow];
-            [self redraw];
-            break;
-        case XnuBtnDockAbout:
-            self.infoVisible = !self.infoVisible;
-            if (self.infoVisible) [self bringWindowToFront:XnuWinInfo];
-            else [self syncFrontWindow];
-            [self redraw];
-            break;
-        case XnuBtnDockCalc:
-            self.calcVisible = !self.calcVisible;
-            if (self.calcVisible) [self bringWindowToFront:XnuWinCalc];
-            else [self syncFrontWindow];
-            [self redraw];
-            break;
-        case XnuBtnDockNotes:
-            self.notesVisible = !self.notesVisible;
-            if (self.notesVisible) [self bringWindowToFront:XnuWinNotes];
-            else [self syncFrontWindow];
-            [self redraw];
-            break;
-        case XnuBtnDockShutdown:
-            system("sync; halt -q &");
-            break;
-        default:
-            break;
-    }
-}
-
-- (void)handleMouseDown:(NSPoint)pt
-{
-    printf("xnu-desktop: mouseDown (%.0f,%.0f) active=%d key=%d\n",
-           pt.x, pt.y, [NSApp isActive] ? 1 : 0, self.desktopWin.isKeyWindow ? 1 : 0);
-    fflush(stdout);
-    [NSApp activateIgnoringOtherApps:YES];
-    [self.desktopWin makeKeyWindow];
-    [self.desktopWin makeFirstResponder:self.canvas];
-    self.dragWin = XnuWinNone;
-    self.pressedBtn = XnuBtnNone;
-
-    XnuBtnId btn = [self hitTestButton:pt];
-    if (btn != XnuBtnNone) {
-        self.pressedBtn = btn;
-        [self redraw];
-        return;
-    }
-
-    for (NSInteger i = (NSInteger)self.winOrder.count - 1; i >= 0; i--) {
-        XnuWinId wid = (XnuWinId)self.winOrder[(NSUInteger)i].integerValue;
-        NSRect r = [self rectForWindow:wid];
-        if (![self isWindowVisible:wid] || !NSPointInRect(pt, r))
-            continue;
-        [self bringWindowToFront:wid];
-        if (pt.y >= NSMaxY(r) - kTitleBarH) {
-            if (pt.x >= r.origin.x + 8.0 && pt.x <= r.origin.x + 30.0) {
-                [self setWindow:wid visible:NO];
-                [self syncFrontWindow];
-                [self redraw];
-                return;
-            }
-            self.dragWin = wid;
-            self.dragStartPt = pt;
-            self.dragStartOrigin = r.origin;
-        }
-        [self redraw];
-        return;
-    }
-}
-
-- (void)handleMouseDragged:(NSPoint)pt
-{
-    if (self.dragWin == XnuWinNone)
-        return;
-    NSRect scr = self.canvas.bounds;
-    CGFloat nx = self.dragStartOrigin.x + (pt.x - self.dragStartPt.x);
-    CGFloat ny = self.dragStartOrigin.y + (pt.y - self.dragStartPt.y);
-    NSRect r = [self rectForWindow:self.dragWin];
-    r.origin.x = MAX(0.0, MIN(scr.size.width - r.size.width, nx));
-    r.origin.y = MAX(90.0, MIN(scr.size.height - kMenuBarH - r.size.height, ny));
-    [self setRect:r forWindow:self.dragWin];
-    [self redraw];
-}
-
-- (void)handleMouseUp:(NSPoint)pt
-{
-    self.dragWin = XnuWinNone;
-    XnuBtnId btn = self.pressedBtn;
-    self.pressedBtn = XnuBtnNone;
-    if (btn != XnuBtnNone && [self hitTestButton:pt] == btn) {
-        [self activateButton:btn];
-    } else if (btn != XnuBtnNone) {
-        [self redraw];
-    }
-}
-
-- (void)handleScrollDeltaY:(CGFloat)dy
-{
-    if (!self.termVisible || dy == 0.0)
-        return;
-    NSInteger delta = (dy > 0.0) ? 3 : -3;
-    NSInteger next = self.scrollLinesFromBottom + delta;
-    NSInteger maxScroll = MAX(0, (NSInteger)self.termLines.count - 10);
-    if (next < 0) next = 0;
-    if (next > maxScroll) next = maxScroll;
-    if (next != self.scrollLinesFromBottom) {
-        self.scrollLinesFromBottom = next;
-        [self redraw];
-    }
-}
-
-static char evdev_code_to_ascii(uint16_t code, BOOL shift, BOOL caps)
-{
-    static const char *const kRow1  = "1234567890-=";
-    static const char *const kRow1S = "!@#$%^&*()_+";
-    if (code >= 2 && code <= 13)
-        return shift ? kRow1S[code - 2] : kRow1[code - 2];
-
-    static const char *const kRow2  = "qwertyuiop[]";
-    static const char *const kRow2S = "QWERTYUIOP{}";
-    if (code >= 16 && code <= 27) {
-        BOOL alpha = (code <= 25);
-        BOOL up = alpha ? (shift ^ caps) : shift;
-        return up ? kRow2S[code - 16] : kRow2[code - 16];
-    }
-
-    static const char *const kRow3  = "asdfghjkl;'`";
-    static const char *const kRow3S = "ASDFGHJKL:\"~";
-    if (code >= 30 && code <= 41) {
-        BOOL alpha = (code <= 38);
-        BOOL up = alpha ? (shift ^ caps) : shift;
-        return up ? kRow3S[code - 30] : kRow3[code - 30];
-    }
-    if (code == 43)
-        return shift ? '|' : '\\';
-
-    static const char *const kRow4  = "zxcvbnm,./";
-    static const char *const kRow4S = "ZXCVBNM<>?";
-    if (code >= 44 && code <= 53) {
-        BOOL alpha = (code <= 50);
-        BOOL up = alpha ? (shift ^ caps) : shift;
-        return up ? kRow4S[code - 44] : kRow4[code - 44];
-    }
-    if (code == 57)
-        return ' ';
-    return 0;
-}
+// ---------------------------------------------------------------------------
+// XnuInput -> focused Apple app keyboard router
+// ---------------------------------------------------------------------------
 
 - (void)connectXnuInput
 {
+    self.kbdOutSock = socket(AF_UNIX, SOCK_DGRAM, 0);
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuInput"));
     if (!svc)
         return;
-    io_connect_t conn = IO_OBJECT_NULL;
+    io_connect_t conn = 0;
     kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
     IOObjectRelease(svc);
-    if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
-        printf("xnu-desktop: XnuInput user client open kr=0x%x\n", kr);
-        fflush(stdout);
+    if (kr != KERN_SUCCESS || !conn)
         return;
-    }
-    // Drain any keys queued before desktop startup
-    uint64_t tmp[16];
-    for (int i = 0; i < 16; i++) {
+    // Drain stale key events
+    for (int i = 0; i < 64; i++) {
+        uint64_t tmp[16];
         uint32_t cnt = 16;
         if (IOConnectCallScalarMethod(conn, 0, NULL, 0, tmp, &cnt) != KERN_SUCCESS || cnt == 0)
             break;
     }
     self.inputConn = conn;
-    printf("xnu-desktop: XnuInput keyboard channel connected\n");
-    fflush(stdout);
 }
 
 - (void)pollXnuInputKeys
 {
     if (!self.inputConn)
         return;
-    uint64_t evs[16];
-    uint32_t cnt = 16;
-    if (IOConnectCallScalarMethod(self.inputConn, 0, NULL, 0, evs, &cnt) != KERN_SUCCESS || cnt == 0)
-        return;
-    for (uint32_t i = 0; i < cnt; i++) {
-        uint16_t code = (uint16_t)(evs[i] >> 32);
-        uint32_t val = (uint32_t)(evs[i] & 0xffffffffu);
-        if (code == 42) { self.kbdShiftL = (val != 0); continue; }
-        if (code == 54) { self.kbdShiftR = (val != 0); continue; }
-        if (code == 29) { self.kbdCtrlL = (val != 0); continue; }
-        if (code == 97) { self.kbdCtrlR = (val != 0); continue; }
-        if (code == 58) { if (val) self.kbdCapsLock = !self.kbdCapsLock; continue; }
-        if (val == 0)
-            continue;
 
-        BOOL shift = self.kbdShiftL || self.kbdShiftR;
-        BOOL ctrl = self.kbdCtrlL || self.kbdCtrlR;
-        if (code == 28 || code == 96) {
-            [self handleText:@"\n" keyCode:36];
-        } else if (code == 14) {
-            [self handleText:@"" keyCode:51];
-        } else if (code == 103) {
-            [self handleText:@"" keyCode:126];
-        } else if (code == 108) {
-            [self handleText:@"" keyCode:125];
-        } else if (ctrl && code == 46) {
-            if (self.frontWin == XnuWinTerm) {
-                [self.inputBuf setString:@""];
-                [self redraw];
+    pid_t targetPid = read_focused_pid();
+    if (targetPid <= 0)
+        targetPid = find_process_by_name("Terminal");
+    if (targetPid <= 0)
+        targetPid = find_process_by_name("TextEdit");
+    if (targetPid <= 0)
+        targetPid = find_process_by_name("Finder");
+
+    for (int batch = 0; batch < 16; batch++) {
+        uint64_t evs[16];
+        uint32_t cnt = 16;
+        if (IOConnectCallScalarMethod(self.inputConn, 0, NULL, 0, evs, &cnt) != KERN_SUCCESS || cnt == 0)
+            break;
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint16_t code = (uint16_t)(evs[i] >> 32);
+            uint32_t val = (uint32_t)(evs[i] & 0xffffffffu);
+            if (code == 42)  { self.kbdShiftL = (val != 0); continue; }
+            if (code == 54)  { self.kbdShiftR = (val != 0); continue; }
+            if (code == 29)  { self.kbdCtrlL  = (val != 0); continue; }
+            if (code == 97)  { self.kbdCtrlR  = (val != 0); continue; }
+            if (code == 56)  { self.kbdAltL   = (val != 0); continue; }
+            if (code == 100) { self.kbdAltR   = (val != 0); continue; }
+            if (code == 125) { self.kbdMetaL  = (val != 0); continue; }
+            if (code == 126) { self.kbdMetaR  = (val != 0); continue; }
+            if (code == 58)  { if (val) self.kbdCapsLock = !self.kbdCapsLock; continue; }
+
+            const XnuKeyMap *km = lookup_evdev_key(code);
+            if (!km || targetPid <= 0)
+                continue;
+
+            BOOL shift = self.kbdShiftL || self.kbdShiftR;
+            BOOL ctrl  = self.kbdCtrlL  || self.kbdCtrlR;
+            BOOL alt   = self.kbdAltL   || self.kbdAltR;
+            BOOL cmd   = self.kbdMetaL  || self.kbdMetaR;
+
+            uint32_t mods = 0;
+            if (shift) mods |= (uint32_t)NSEventModifierFlagShift;
+            if (ctrl)  mods |= (uint32_t)NSEventModifierFlagControl;
+            if (alt)   mods |= (uint32_t)NSEventModifierFlagOption;
+            if (cmd)   mods |= (uint32_t)NSEventModifierFlagCommand;
+            if (self.kbdCapsLock) mods |= (uint32_t)NSEventModifierFlagCapsLock;
+
+            uint8_t ch = km->norm;
+            if (ch >= 'a' && ch <= 'z') {
+                if (ctrl)
+                    ch = (uint8_t)(ch - 'a' + 1);
+                else if (shift ^ self.kbdCapsLock)
+                    ch = km->shift;
+            } else if (shift && km->shift) {
+                ch = km->shift;
             }
-        } else if (ctrl && code == 31 && self.frontWin == XnuWinNotes && self.notesVisible) {
-            [self saveNotesFile];
-        } else {
-            char ch = evdev_code_to_ascii(code, shift, self.kbdCapsLock);
-            if (ch != 0)
-                [self handleText:[NSString stringWithFormat:@"%c", ch] keyCode:0];
+
+            XnuKbdPacket pkt = {};
+            pkt.magic = kXnuKbdMagic;
+            pkt.macKeyCode = km->mac;
+            pkt.isDown = (val != 0) ? 1 : 0;
+            pkt.isRepeat = (val == 2) ? 1 : 0;
+            pkt.modifiers = mods;
+            pkt.ch = ch;
+            pkt.chNoMod = km->norm;
+            send_kbd_packet_to_pid(self.kbdOutSock, targetPid, &pkt);
         }
+        if (cnt < 16)
+            break;
     }
 }
 
-- (void)handleText:(NSString *)chars keyCode:(uint16_t)kc
+// ---------------------------------------------------------------------------
+// Periodic status & running-dot updates
+// ---------------------------------------------------------------------------
+
+- (void)updateClockAndStatus
 {
-    // Route keyboard input to Calculator or Notes when frontmost
-    if (self.frontWin == XnuWinCalc && self.calcVisible) {
-        if (kc == 36 || kc == 76) { [self calcPressKey:"="]; return; }
-        if (kc == 51) {
-            if (!self.calcFreshEntry && self.calcDisplay.length > 1) {
-                [self.calcDisplay deleteCharactersInRange:NSMakeRange(self.calcDisplay.length - 1, 1)];
-            } else {
-                [self.calcDisplay setString:@"0"];
-                self.calcFreshEntry = YES;
-            }
-            [self redraw];
-            return;
-        }
-        if (chars.length > 0) {
-            unichar ch = [chars characterAtIndex:0];
-            if (ch == '\r' || ch == '\n' || ch == '=') { [self calcPressKey:"="]; return; }
-            if (ch == 'c' || ch == 'C') { [self calcPressKey:"C"]; return; }
-            if ((ch >= '0' && ch <= '9') || ch == '.' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%') {
-                char s[2] = {(char)ch, 0};
-                [self calcPressKey:s];
-            }
-        }
-        return;
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"EEE MMM d  h:mm a";
+    self.clockLabel.stringValue = [fmt stringFromDate:[NSDate date]];
+
+    NSString *ip = en0_ipv4();
+    if (ip.length > 0)
+        self.statusLabel.stringValue = [NSString stringWithFormat:@"%@  •  %@", self.gpuShortName, ip];
+    else
+        self.statusLabel.stringValue = self.gpuShortName;
+
+    pid_t fp = read_focused_pid();
+    NSString *appName = process_name_for_pid(fp) ?: @"Finder";
+    if (![self.activeAppBtn.title isEqualToString:appName]) {
+        self.activeAppBtn.title = appName;
+        NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:appName attributes:@{
+            NSFontAttributeName: [NSFont boldSystemFontOfSize:13.0],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.96],
+        }];
+        self.activeAppBtn.attributedTitle = attr;
     }
 
-    if (self.frontWin == XnuWinNotes && self.notesVisible) {
-        if (kc == 36 || kc == 76) {
-            [self.notesBuf appendString:@"\n"];
-            self.notesStatus = @"Modified (unsaved)";
-            [self redraw];
-            return;
+    for (XnuDockItemButton *btn in self.dockButtons) {
+        const XnuDockItemSpec *sp = &kDockSpecs[btn.specIndex];
+        BOOL running = NO;
+        if (sp->isAbout)
+            running = (self.aboutWin && self.aboutWin.isVisible);
+        else if (sp->procName)
+            running = (find_process_by_name(sp->procName) > 0);
+        if (btn.appRunning != running) {
+            btn.appRunning = running;
+            [btn setNeedsDisplay:YES];
         }
-        if (kc == 51) {
-            if (self.notesBuf.length > 0) {
-                [self.notesBuf deleteCharactersInRange:NSMakeRange(self.notesBuf.length - 1, 1)];
-                self.notesStatus = @"Modified (unsaved)";
-                [self redraw];
-            }
-            return;
-        }
-        if (!chars.length)
-            return;
-        unichar ch = [chars characterAtIndex:0];
-        if (ch == '\r' || ch == '\n') {
-            [self.notesBuf appendString:@"\n"];
-            self.notesStatus = @"Modified (unsaved)";
-            [self redraw];
-        } else if (ch == 0x7f || ch == 0x08) {
-            if (self.notesBuf.length > 0) {
-                [self.notesBuf deleteCharactersInRange:NSMakeRange(self.notesBuf.length - 1, 1)];
-                self.notesStatus = @"Modified (unsaved)";
-                [self redraw];
-            }
-        } else if (ch >= 0x20 && ch != 0x7f) {
-            [self.notesBuf appendString:chars];
-            self.notesStatus = @"Modified (unsaved)";
-            [self redraw];
-        }
-        return;
     }
-
-    if (!self.termVisible)
-        return;
-    if (kc == 36 || kc == 76) {
-        [self runCurrentCommand];
-        return;
-    }
-    if (kc == 51) {
-        if (self.inputBuf.length > 0) {
-            [self.inputBuf deleteCharactersInRange:NSMakeRange(self.inputBuf.length - 1, 1)];
-            [self redraw];
-        }
-        return;
-    }
-    if (kc == 126 && self.cmdHistory.count > 0) {
-        if (self.historyIdx > 0) self.historyIdx--;
-        [self.inputBuf setString:self.cmdHistory[(NSUInteger)self.historyIdx]];
-        [self redraw];
-        return;
-    }
-    if (kc == 125 && self.cmdHistory.count > 0) {
-        if (self.historyIdx + 1 < (NSInteger)self.cmdHistory.count) {
-            self.historyIdx++;
-            [self.inputBuf setString:self.cmdHistory[(NSUInteger)self.historyIdx]];
-        } else {
-            self.historyIdx = (NSInteger)self.cmdHistory.count;
-            [self.inputBuf setString:@""];
-        }
-        [self redraw];
-        return;
-    }
-    if (!chars.length)
-        return;
-    unichar ch = [chars characterAtIndex:0];
-    if (ch == '\r' || ch == '\n') {
-        [self runCurrentCommand];
-    } else if (ch == 0x7f || ch == 0x08) {
-        if (self.inputBuf.length > 0) {
-            [self.inputBuf deleteCharactersInRange:NSMakeRange(self.inputBuf.length - 1, 1)];
-            [self redraw];
-        }
-    } else if (ch >= 0x20 && ch != 0x7f) {
-        [self.inputBuf appendString:chars];
-        [self redraw];
-    }
-}
-
-- (void)handleKeyEvent:(NSEvent *)ev
-{
-    if (!ev)
-        return;
-    if (self.inputConn)
-        return; // Avoid duplicate input when XnuInput keyboard channel is active
-    [self handleText:(ev.characters ?: @"") keyCode:ev.keyCode];
 }
 
 - (void)applicationDidChangeScreenParameters:(NSNotification *)n
 {
     (void)n;
-    if (!NSScreen.mainScreen || !self.desktopWin)
+    if (!NSScreen.mainScreen)
         return;
     NSRect scr = NSScreen.mainScreen.frame;
-    [self.desktopWin setFrame:scr display:YES];
-    self.canvas.frame = NSMakeRect(0, 0, scr.size.width, scr.size.height);
-    CGFloat dockW = 690.0, dockH = 58.0;
-    self.dockRect = NSMakeRect((scr.size.width - dockW) / 2.0, 22.0, dockW, dockH);
-    [self.desktopWin orderFrontRegardless];
-    [self redraw];
+    [self.wallpaperWin setFrame:scr display:YES];
+    self.wallpaperView.frame = NSMakeRect(0, 0, scr.size.width, scr.size.height);
+    [self.menuBarWin setFrame:NSMakeRect(0, scr.size.height - kMenuBarH, scr.size.width, kMenuBarH) display:YES];
+    NSRect df = self.dockWin.frame;
+    df.origin.x = floor((scr.size.width - df.size.width) * 0.5);
+    df.origin.y = 10.0;
+    [self.dockWin setFrame:df display:YES];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)n
 {
     (void)n;
+    if (self.kbdOutSock >= 0) {
+        close(self.kbdOutSock);
+        self.kbdOutSock = -1;
+    }
     if (self.displaySleepAssertion != 0) {
         IOPMAssertionRelease(self.displaySleepAssertion);
         self.displaySleepAssertion = 0;
@@ -1394,101 +1106,50 @@ static char evdev_code_to_ascii(uint16_t code, BOOL shift, BOOL caps)
 {
     (void)n;
     NSRect scr = NSScreen.mainScreen ? NSScreen.mainScreen.frame : NSMakeRect(0, 0, 1280, 800);
-    CGFloat W = scr.size.width, H = scr.size.height;
-    [NSApp setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
+    [NSApp setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameAqua]];
 
-    // Prevent macOS pre-login idle display sleep from blanking the framebuffer
     IOPMAssertionID aid = 0;
     if (IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep,
                                     kIOPMAssertionLevelOn,
-                                    CFSTR("xnulinux hosted desktop active"),
+                                    CFSTR("xnulinux macOS desktop active"),
                                     &aid) == kIOReturnSuccess) {
         self.displaySleepAssertion = aid;
     }
 
-    self.termLines = [NSMutableArray arrayWithObject:@""];
-    self.inputBuf = [NSMutableString new];
-    self.cmdHistory = [NSMutableArray new];
-    self.historyIdx = 0;
-    self.cursorBlinkOn = YES;
-
-    self.calcDisplay = [NSMutableString stringWithString:@"0"];
-    self.calcExpr = @"";
-    self.calcAccum = 0.0;
-    self.calcPendingOp = 0;
-    self.calcFreshEntry = YES;
-
-    self.notesBuf = [NSMutableString new];
-    [self loadNotesFile];
-
     self.metalDevice = MTLCreateSystemDefaultDevice();
-    self.gpuName = self.metalDevice ? self.metalDevice.name : @"Software Framebuffer";
+    self.gpuFullName = self.metalDevice ? self.metalDevice.name : @"Metal";
+    self.gpuShortName = [self shortGpuName:self.gpuFullName];
 
-    struct utsname uts = {};
-    uname(&uts);
-    uint64_t memMB = sysctl_u64("hw.memsize") / (1024ULL * 1024ULL);
-    uint64_t ncpu = sysctl_u64("hw.ncpu");
-    NSString *cpuBrand = sysctl_str("machdep.cpu.brand_string");
-    NSString *osVer = sysctl_str("kern.osversion");
-    self.specsText = [NSString stringWithFormat:
-                      @"Kernel:   %s %s (%s)\n"
-                      @"Build:    %@\n"
-                      @"CPU:      %@\n"
-                      @"Cores:    %llu SMP host threads (0 hypervisor)\n"
-                      @"Memory:   %llu MiB contiguous DRAM\n"
-                      @"Display:  %.0f x %.0f (XnuFramebuffer)\n"
-                      @"GPU:      %@\n"
-                      @"Stack:    WindowServer + AppleGPUWrangler\n"
-                      @"          XnuCpuMetal -> XnuDrm -> Vulkan",
-                      uts.sysname, uts.release, uts.machine,
-                      osVer, cpuBrand, (unsigned long long)ncpu,
-                      (unsigned long long)memMB, W, H, self.gpuName];
-    self.metalStatusText = @"Running initial Metal GPU test...";
+    // 1. Official macOS Wallpaper at kCGDesktopWindowLevel (behind Finder desktop icons)
+    self.wallpaperWin = [[NSWindow alloc] initWithContentRect:scr
+                                                    styleMask:NSWindowStyleMaskBorderless
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+    self.wallpaperWin.canBecomeVisibleWithoutLogin = YES;
+    self.wallpaperWin.level = kCGDesktopWindowLevel;
+    self.wallpaperWin.opaque = YES;
+    self.wallpaperWin.hasShadow = NO;
+    self.wallpaperWin.ignoresMouseEvents = YES;
+    self.wallpaperView = [[XnuWallpaperView alloc] initWithFrame:NSMakeRect(0, 0, scr.size.width, scr.size.height)];
+    self.wallpaperWin.contentView = self.wallpaperView;
+    [self loadWallpaperAtPath:nil];
+    [self.wallpaperWin orderFrontRegardless];
 
-    self.infoRect = NSMakeRect(28.0, 114.0, 512.0, H - 172.0);
-    self.termRect = NSMakeRect(560.0, 114.0, W - 588.0, H - 172.0);
-    self.calcRect = NSMakeRect(190.0, MAX(114.0, (H - 396.0) / 2.0), 292.0, 396.0);
-    self.notesRect = NSMakeRect(530.0, MAX(114.0, (H - 400.0) / 2.0), 480.0, 400.0);
-    CGFloat dockW = 690.0, dockH = 58.0;
-    self.dockRect = NSMakeRect((W - dockW) / 2.0, 22.0, dockW, dockH);
-    self.infoVisible = YES;
-    self.termVisible = YES;
-    self.calcVisible = NO;
-    self.notesVisible = NO;
-    self.winOrder = [NSMutableArray arrayWithObjects:@(XnuWinInfo), @(XnuWinCalc), @(XnuWinNotes), @(XnuWinTerm), nil];
-    self.frontWin = XnuWinTerm;
-
-    // Single flat borderless opaque window with 0 subviews -> never flattened by QuartzCore
-    self.desktopWin = [[XnuDesktopWindow alloc] initWithContentRect:scr
-                                                          styleMask:NSWindowStyleMaskBorderless
-                                                            backing:NSBackingStoreBuffered
-                                                              defer:NO];
-    self.desktopWin.canBecomeVisibleWithoutLogin = YES;
-    self.desktopWin.hasShadow = NO;
-    self.desktopWin.opaque = YES;
-    self.desktopWin.level = NSNormalWindowLevel;
-    self.desktopWin.backgroundColor = [NSColor blackColor];
-
-    self.canvas = [[XnuDesktopCanvasView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
-    self.canvas.app = self;
-    self.desktopWin.contentView = self.canvas;
-
-    [self updateClock];
-    [self.desktopWin makeKeyAndOrderFront:nil];
-    [self.desktopWin orderFrontRegardless];
-    [self.desktopWin makeFirstResponder:self.canvas];
-    [NSApp activateIgnoringOtherApps:YES];
-
-    [self runMetalBenchmark];
-    [self startTerminalShell];
+    // 2. Translucent macOS Menu Bar + Floating Glass Dock with real Apple icons
+    [self buildMenuBarForScreen:scr];
+    [self buildDockForScreen:scr];
     [self connectXnuInput];
+    [self updateClockAndStatus];
 
-    [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *t) {
+    // 3. Auto-launch real native Apple Finder.app so real macOS desktop icons appear
+    [self ensureFinderRunning];
+
+    [NSTimer scheduledTimerWithTimeInterval:0.016 repeats:YES block:^(NSTimer *t) {
         (void)t;
         [self pollXnuInputKeys];
     }];
 
-    [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+    [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
         (void)t;
         if (is_login_done()) {
             [NSApp terminate:nil];
@@ -1505,11 +1166,12 @@ static char evdev_code_to_ascii(uint16_t code, BOOL shift, BOOL caps)
             return;
         }
         self.noDisplayTicks = 0;
-        [self updateClock];
+        [self ensureFinderRunning];
+        [self updateClockAndStatus];
     }];
 
-    printf("xnu-desktop: ready (display=%.0fx%.0f gpu=%s wsPid=%d assertion=%u)\n",
-           W, H, self.gpuName.UTF8String, (int)self.wsPid, (unsigned)self.displaySleepAssertion);
+    printf("xnu-desktop: native macOS desktop ready (%.0fx%.0f gpu=%s wsPid=%d)\n",
+           scr.size.width, scr.size.height, self.gpuFullName.UTF8String, (int)self.wsPid);
     fflush(stdout);
 
     if (self.exitAfterSec > 0) {
@@ -1533,11 +1195,9 @@ int main(int argc, char **argv)
             exitAfter = atoi(argv[i + 1]);
     }
     @autoreleasepool {
-        // Wait for WindowServer process BEFORE touching CoreGraphics so SkyLight
-        // never caches a failed Mach bootstrap connection on early boot/restart.
         pid_t wsPid = 0;
         for (int i = 0; i < 60; i++) {
-            wsPid = current_windowserver_pid();
+            wsPid = find_process_by_name("WindowServer");
             if (wsPid > 0)
                 break;
             usleep(250000);
@@ -1548,14 +1208,11 @@ int main(int argc, char **argv)
             return 1;
         }
 
-        // Brief wait for WindowServer to bring XnuFramebuffer online. Never fall
-        // through into [NSApp run] without an online display (otherwise AppKit
-        // stalls forever on a dead connection and leaves the screen black).
         BOOL haveDisplay = NO;
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 10; i++) {
             if (is_login_done())
                 return 0;
-            if (current_windowserver_pid() != wsPid) {
+            if (find_process_by_name("WindowServer") != wsPid) {
                 printf("xnu-desktop: WindowServer restarted during startup, retrying\n");
                 fflush(stdout);
                 return 1;
@@ -1578,9 +1235,6 @@ int main(int argc, char **argv)
 
         system("pkill -9 -f 'Installer Progress' 2>/dev/null || true");
 
-        // Monitor WindowServer PID on a background GCD queue so even if AppKit/HIToolbox
-        // blocks before or after launch on a dead WindowServer Mach port, we exit cleanly
-        // and launchd (KeepAlive + ThrottleInterval=2) respawns us on the new WindowServer.
         static dispatch_source_t sWsWatch = nil;
         sWsWatch = dispatch_source_create(
             DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
@@ -1588,7 +1242,7 @@ int main(int argc, char **argv)
         dispatch_source_set_timer(sWsWatch, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
                                   NSEC_PER_SEC, NSEC_PER_SEC / 4);
         dispatch_source_set_event_handler(sWsWatch, ^{
-            pid_t curWs = current_windowserver_pid();
+            pid_t curWs = find_process_by_name("WindowServer");
             if (curWs != wsPid) {
                 printf("xnu-desktop: WindowServer PID changed (%d -> %d), exiting for clean reconnect\n",
                        (int)wsPid, (int)curWs);
@@ -1598,13 +1252,14 @@ int main(int argc, char **argv)
         });
         dispatch_resume(sWsWatch);
 
-        [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        XnuDesktopApp *app = [XnuDesktopApp new];
-        app.exitAfterSec = exitAfter;
-        app.wsPid = wsPid;
-        [NSApp setDelegate:app];
-        [NSApp run];
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        XnuDesktopHost *host = [XnuDesktopHost new];
+        host.wsPid = wsPid;
+        host.exitAfterSec = exitAfter;
+        host.kbdOutSock = -1;
+        app.delegate = host;
+        [app run];
     }
     return 0;
 }

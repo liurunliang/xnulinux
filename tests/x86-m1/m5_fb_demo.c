@@ -263,7 +263,7 @@ int main(int argc, char **argv)
 		hold_sec = 1;
 
 	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
-						       IOServiceMatching("XnuFramebuffer"));
+						       IOServiceMatching("XnuIntelFramebuffer"));
 	if (!svc) {
 		fprintf(stderr, "m5_fb_demo: XnuFramebuffer service not found\n");
 		return 1;

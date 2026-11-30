@@ -5,6 +5,7 @@
 // XnuCpuMetalDevice runs its work in the calling process (Metal -> metal2vulkan -> Mesa), so the service is only a registry
 // entry. It sits on the device tree's sgx node: System Information describes the GPU from that node's first child.
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOLib.h>
 #include <mach/kmod.h>
 
@@ -17,15 +18,58 @@ class XnuCpuMetalAccelerator : public IOAccelerator {
 	OSDeclareDefaultStructors(XnuCpuMetalAccelerator)
 public:
 	bool start(IOService *provider) override;
+#ifdef __x86_64__
+	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
+#endif
 };
 
 OSDefineMetaClassAndStructors(XnuCpuMetalAccelerator, IOAccelerator)
+
+#ifdef __x86_64__
+static constexpr UInt32 kIOAccelDisplayPipeUserClientType = 4;
+
+IOReturn XnuCpuMetalAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler)
+{
+	if (type == kIOAccelDisplayPipeUserClientType) {
+		OSObject *obj = OSMetaClass::allocClassWithName("IOAccelDisplayPipeUserClient2");
+		IOUserClient *uc = OSDynamicCast(IOUserClient, obj);
+		if (!uc) {
+			if (obj) obj->release();
+			return kIOReturnNoMemory;
+		}
+		if (!uc->initWithTask(owningTask, securityID, type) || !uc->attach(this)) {
+			uc->release();
+			return kIOReturnUnsupported;
+		}
+		if (!uc->start(this)) {
+			uc->detach(this);
+			uc->release();
+			return kIOReturnUnsupported;
+		}
+		*handler = uc;
+		return kIOReturnSuccess;
+	}
+	return IOService::newUserClient(owningTask, securityID, type, handler);
+}
+#endif
 
 bool XnuCpuMetalAccelerator::start(IOService *provider)
 {
 	if (!IOService::start(provider)) return false;
 	setProperty("MetalPluginName", "XnuCpuMetal");
 	setProperty("MetalPluginClassName", "XnuCpuMetalDevice");
+#ifdef __x86_64__
+	setProperty("IOAccelRevision", static_cast<uint64_t>(2), 32);
+	if (OSDictionary *caps = OSDictionary::withCapacity(2)) {
+		if (OSNumber *one = OSNumber::withNumber(1ULL, 32)) {
+			caps->setObject("DisplayPipeSupported", one);
+			caps->setObject("TransactionsSupported", one);
+			one->release();
+		}
+		setProperty("IOAccelDisplayPipeCapabilities", caps);
+		caps->release();
+	}
+#endif
 	// No "Removable" / "SafeEjectRequested": Metal (-[MTLIOAccelService initWithAcceleratorPort:deviceClass:]) skips
 	// a service on which either is present at all, whatever the value.
 	{

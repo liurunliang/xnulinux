@@ -6,7 +6,9 @@
   "start": "_native_kext_start",
   "stop": "_native_kext_stop",
   "libraries": {
+    "com.apple.AppleGraphicsDeviceControl": "3.0.0",
     "com.apple.iokit.IOGraphicsFamily": "600",
+    "com.apple.iokit.IOSurface": "1.0.0",
     "com.apple.kpi.bsd": "18.0.0",
     "com.apple.kpi.iokit": "18.0.0",
     "com.apple.kpi.libkern": "18.0.0",
@@ -21,15 +23,15 @@
       "IOResourceMatch": "IOKit",
       "IOMatchCategory": "XnuFramebuffer"
     },
-    "XnuFramebuffer": {
+    "XnuIntelFramebuffer": {
       "CFBundleIdentifier": "org.xnulinux.driver.XnuFramebuffer",
-      "IOClass": "XnuFramebuffer",
-      "IOProviderClass": "XnuDisplayNub",
+      "IOClass": "XnuIntelFramebuffer",
+      "IOProviderClass": "XnuAGDC",
       "IOMatchCategory": "IOFramebuffer"
     }
   },
   "vtable": {
-    "class": "XnuFramebuffer",
+    "class": "XnuIntelFramebuffer",
     "base": "IOFramebuffer",
     "base_kext": "com.apple.iokit.IOGraphicsFamily",
     "slots": 352,

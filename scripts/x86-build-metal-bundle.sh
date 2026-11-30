@@ -50,7 +50,7 @@ file "$OUT/Contents/MacOS/XnuCpuMetal" "$OUT/Contents/Frameworks/libxnu_m2v.dyli
 OUT_DIR="$(dirname "$OUT")"
 if [ -f "$ROOT/tools/hosted/xnu-desktop.m" ] && [ -f "$ROOT/tools/hosted/xnu-prelogin-win.m" ]; then
   clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -fobjc-arc -Wall -Wextra -Werror \
-    -isysroot "$SDK" -framework Cocoa -framework Metal -framework IOKit -lutil \
+    -isysroot "$SDK" -framework Cocoa -framework ImageIO -framework Metal -framework IOKit -lutil \
     "$ROOT/tools/hosted/xnu-desktop.m" -o "$OUT_DIR/xnu-desktop"
   clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -fobjc-arc -dynamiclib -Wall -Wextra -Werror \
     -isysroot "$SDK" -framework Cocoa \
