@@ -547,7 +547,7 @@ sleep 3
 
 if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; then
   echo "xnu.ko failed to load: $(cat /var/tmp/xnu-x86-insmod.log)" >&2
-  sudo dmesg | grep -a "fki: xnu:" | tail -5 >&2 || true
+  sudo dmesg | grep -a "fki:" | tail -10 >&2 || true
   sudo systemctl stop xnudrmd 2>/dev/null || true
   cpuidle_back
   irqs_back

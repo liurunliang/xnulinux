@@ -331,15 +331,23 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 		pr_err("fki: carve-out [%#lx, %#lx) overflows physical address space\n", base, end);
 		return -EINVAL;
 	}
-	if (p_efi_mem_type && p_efi_mem_type(base) != -ENOTSUPP) {
+	if (p_efi_mem_type) {
 		unsigned long a;
 
 		for (a = base; a < end; a += SZ_2M) {
 			int t = p_efi_mem_type(a);
 
-			if (t != EFI_LOADER_CODE && t != EFI_LOADER_DATA && t != EFI_BOOT_SERVICES_CODE &&
-			    t != EFI_BOOT_SERVICES_DATA && t != EFI_CONVENTIONAL_MEMORY) {
-				pr_err("fki: carve-out [%#lx, %#lx) is not all RAM (EFI type %d at %#lx)\n",
+			/*
+			 * On x86_64 UEFI Linux, efi_free_boot_services() prunes efi.memmap to
+			 * runtime/MMIO descriptors only, so efi_mem_type() returns -EINVAL (or
+			 * -ENOTSUPP on BIOS) for conventional RAM. Reject any address covered
+			 * by a live non-RAM EFI descriptor (runtime services, ACPI, MMIO, etc.).
+			 */
+			if (t >= 0 &&
+			    t != EFI_LOADER_CODE && t != EFI_LOADER_DATA &&
+			    t != EFI_BOOT_SERVICES_CODE && t != EFI_BOOT_SERVICES_DATA &&
+			    t != EFI_CONVENTIONAL_MEMORY) {
+				pr_err("fki: carve-out [%#lx, %#lx) overlaps non-RAM EFI descriptor (type %d at %#lx)\n",
 				       base, end, t, a);
 				return -EINVAL;
 			}
