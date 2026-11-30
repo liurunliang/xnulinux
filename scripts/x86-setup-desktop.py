@@ -49,6 +49,11 @@ DISABLED_DESKTOP_DAEMONS = [
     "com.apple.AirPlayXPCHelper",
     "com.apple.security.cryptexd",
     "com.apple.security.xprotectd",
+    # All hosted kexts are prelinked in kc-x86_64.bin; running kernelmanagerd
+    # publishes IOUserResources and tries to match absent DriverKit dexts
+    # (driverkit.serial), leaving IOUserResources permanently busy=1 and
+    # stalling WindowServer's IOKitWaitQuiet() for 240s on start/restart.
+    "com.apple.kernelmanagerd",
 ]
 
 
@@ -236,6 +241,7 @@ def build_desktop_overlay(out_tar: Path, share_dir: Path, bundle_dir: Path, user
         "Label": "xnulinux.desktop",
         "RunAtLoad": True,
         "ProcessType": "Interactive",
+        "ThrottleInterval": 2,
         "KeepAlive": {"SuccessfulExit": False},
         "ProgramArguments": ["/Library/Application Support/xnulinux/xnu-desktop"],
         "StandardOutPath": "/var/log/xnulinux-desktop.log",

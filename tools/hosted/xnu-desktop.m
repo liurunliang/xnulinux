@@ -17,9 +17,12 @@
 
 #import <Cocoa/Cocoa.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <Metal/Metal.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <libproc.h>
+#include <math.h>
 #include <net/if.h>
 #include <signal.h>
 #include <stdio.h>
@@ -29,9 +32,37 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
-static const char *kPreloginDylib = "/Library/Application Support/xnulinux/libxnu_prelogin_win.dylib";
 static const CGFloat kMenuBarH = 28.0;
 static const CGFloat kTitleBarH = 30.0;
+
+static pid_t current_windowserver_pid(void)
+{
+    int nbytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (nbytes <= 0)
+        return 0;
+    size_t count = (size_t)nbytes / sizeof(pid_t) + 32;
+    pid_t *pids = (pid_t *)calloc(count, sizeof(pid_t));
+    if (!pids)
+        return 0;
+    int got = proc_listpids(PROC_ALL_PIDS, 0, pids, (int)(count * sizeof(pid_t)));
+    pid_t found = 0;
+    if (got > 0) {
+        size_t n = (size_t)got / sizeof(pid_t);
+        for (size_t i = 0; i < n; i++) {
+            if (pids[i] <= 1)
+                continue;
+            char name[PROC_PIDPATHINFO_MAXSIZE];
+            name[0] = '\0';
+            if (proc_name(pids[i], name, (uint32_t)sizeof(name)) > 0 &&
+                strcmp(name, "WindowServer") == 0) {
+                found = pids[i];
+                break;
+            }
+        }
+    }
+    free(pids);
+    return found;
+}
 
 static BOOL is_login_done(void)
 {
@@ -90,18 +121,23 @@ typedef NS_ENUM(NSInteger, XnuWinId) {
     XnuWinNone = 0,
     XnuWinInfo = 1,
     XnuWinTerm = 2,
+    XnuWinCalc = 3,
+    XnuWinNotes = 4,
 };
 
 typedef NS_ENUM(NSInteger, XnuBtnId) {
     XnuBtnNone = 0,
     XnuBtnMetalTest,
     XnuBtnTermRun,
+    XnuBtnNotesSave,
+    XnuBtnNotesClear,
     XnuBtnDockTerminal,
     XnuBtnDockAbout,
     XnuBtnDockMetal,
     XnuBtnDockCalc,
-    XnuBtnDockTextEdit,
+    XnuBtnDockNotes,
     XnuBtnDockShutdown,
+    XnuBtnCalcBase = 100, // 100..118 for 19 calculator keys
 };
 
 @class XnuDesktopApp;
@@ -131,14 +167,28 @@ typedef NS_ENUM(NSInteger, XnuBtnId) {
 
 @property NSRect infoRect;
 @property NSRect termRect;
+@property NSRect calcRect;
+@property NSRect notesRect;
 @property NSRect dockRect;
 @property BOOL infoVisible;
 @property BOOL termVisible;
+@property BOOL calcVisible;
+@property BOOL notesVisible;
+@property (strong) NSMutableArray<NSNumber *> *winOrder;
 @property XnuWinId frontWin;
 @property XnuWinId dragWin;
 @property NSPoint dragStartPt;
 @property NSPoint dragStartOrigin;
 @property XnuBtnId pressedBtn;
+
+@property (strong) NSMutableString *calcDisplay;
+@property (copy) NSString *calcExpr;
+@property double calcAccum;
+@property char calcPendingOp;
+@property BOOL calcFreshEntry;
+
+@property (strong) NSMutableString *notesBuf;
+@property (copy) NSString *notesStatus;
 
 @property (strong) NSMutableArray<NSString *> *termLines;
 @property NSInteger scrollLinesFromBottom;
@@ -151,6 +201,9 @@ typedef NS_ENUM(NSInteger, XnuBtnId) {
 @property (strong) NSPipe *shellInPipe;
 @property (strong) NSPipe *shellOutPipe;
 @property io_connect_t inputConn;
+@property IOPMAssertionID displaySleepAssertion;
+@property pid_t wsPid;
+@property int noDisplayTicks;
 @property BOOL kbdShiftL;
 @property BOOL kbdShiftR;
 @property BOOL kbdCtrlL;
@@ -429,21 +482,185 @@ static void draw_window_frame(NSRect r, NSString *title, BOOL active)
     [self redraw];
 }
 
-- (void)launchAppleApp:(NSString *)binaryPath
+static const char *const kCalcKeys[19] = {
+    "C", "+/-", "%", "/",
+    "7", "8",   "9", "*",
+    "4", "5",   "6", "-",
+    "1", "2",   "3", "+",
+    "0", ".",   "=",
+};
+
+- (BOOL)isWindowVisible:(XnuWinId)wid
 {
-    if (![[NSFileManager defaultManager] isExecutableFileAtPath:binaryPath])
+    switch (wid) {
+        case XnuWinInfo:  return self.infoVisible;
+        case XnuWinTerm:  return self.termVisible;
+        case XnuWinCalc:  return self.calcVisible;
+        case XnuWinNotes: return self.notesVisible;
+        default:          return NO;
+    }
+}
+
+- (void)setWindow:(XnuWinId)wid visible:(BOOL)vis
+{
+    switch (wid) {
+        case XnuWinInfo:  self.infoVisible = vis; break;
+        case XnuWinTerm:  self.termVisible = vis; break;
+        case XnuWinCalc:  self.calcVisible = vis; break;
+        case XnuWinNotes: self.notesVisible = vis; break;
+        default:          break;
+    }
+}
+
+- (NSRect)rectForWindow:(XnuWinId)wid
+{
+    switch (wid) {
+        case XnuWinInfo:  return self.infoRect;
+        case XnuWinTerm:  return self.termRect;
+        case XnuWinCalc:  return self.calcRect;
+        case XnuWinNotes: return self.notesRect;
+        default:          return NSZeroRect;
+    }
+}
+
+- (void)setRect:(NSRect)r forWindow:(XnuWinId)wid
+{
+    switch (wid) {
+        case XnuWinInfo:  self.infoRect = r; break;
+        case XnuWinTerm:  self.termRect = r; break;
+        case XnuWinCalc:  self.calcRect = r; break;
+        case XnuWinNotes: self.notesRect = r; break;
+        default:          break;
+    }
+}
+
+- (void)bringWindowToFront:(XnuWinId)wid
+{
+    NSNumber *num = @(wid);
+    [self.winOrder removeObject:num];
+    [self.winOrder addObject:num];
+    self.frontWin = wid;
+}
+
+- (void)syncFrontWindow
+{
+    for (NSInteger i = (NSInteger)self.winOrder.count - 1; i >= 0; i--) {
+        XnuWinId wid = (XnuWinId)self.winOrder[(NSUInteger)i].integerValue;
+        if ([self isWindowVisible:wid]) {
+            self.frontWin = wid;
+            return;
+        }
+    }
+    self.frontWin = XnuWinNone;
+}
+
+static NSString *format_calc_num(double v)
+{
+    if (!isfinite(v))
+        return @"Error";
+    if (fabs(v) < 1e-12)
+        v = 0.0;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.10g", v);
+    return [NSString stringWithUTF8String:buf];
+}
+
+- (void)calcPressKey:(const char *)k
+{
+    if (!k || !k[0])
         return;
-    printf("xnu-desktop: launching %s\n", binaryPath.UTF8String);
-    fflush(stdout);
-    NSTask *task = [NSTask new];
-    task.executableURL = [NSURL fileURLWithPath:binaryPath];
-    NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
-    env[@"HOME"] = @"/Users/xnu";
-    if (access(kPreloginDylib, R_OK) == 0)
-        env[@"DYLD_INSERT_LIBRARIES"] = [NSString stringWithUTF8String:kPreloginDylib];
-    task.environment = env;
+    if (strcmp(k, "C") == 0) {
+        [self.calcDisplay setString:@"0"];
+        self.calcExpr = @"";
+        self.calcAccum = 0.0;
+        self.calcPendingOp = 0;
+        self.calcFreshEntry = YES;
+        [self redraw];
+        return;
+    }
+    if ((k[0] >= '0' && k[0] <= '9' && k[1] == '\0') || strcmp(k, ".") == 0) {
+        if (self.calcFreshEntry) {
+            [self.calcDisplay setString:(k[0] == '.' ? @"0." : [NSString stringWithUTF8String:k])];
+            self.calcFreshEntry = NO;
+        } else {
+            if (k[0] == '.' && [self.calcDisplay rangeOfString:@"."].location != NSNotFound)
+                return;
+            if ([self.calcDisplay isEqualToString:@"0"] && k[0] != '.')
+                [self.calcDisplay setString:[NSString stringWithUTF8String:k]];
+            else if (self.calcDisplay.length < 16)
+                [self.calcDisplay appendString:[NSString stringWithUTF8String:k]];
+        }
+        [self redraw];
+        return;
+    }
+    double cur = strtod(self.calcDisplay.UTF8String, NULL);
+    if (strcmp(k, "+/-") == 0) {
+        [self.calcDisplay setString:format_calc_num(-cur)];
+        [self redraw];
+        return;
+    }
+    if (strcmp(k, "%") == 0) {
+        [self.calcDisplay setString:format_calc_num(cur / 100.0)];
+        self.calcFreshEntry = YES;
+        [self redraw];
+        return;
+    }
+    char op = k[0];
+    if (op == '+' || op == '-' || op == '*' || op == '/' || op == '=') {
+        if (self.calcPendingOp && !self.calcFreshEntry) {
+            double res = self.calcAccum;
+            if (self.calcPendingOp == '+') res += cur;
+            else if (self.calcPendingOp == '-') res -= cur;
+            else if (self.calcPendingOp == '*') res *= cur;
+            else if (self.calcPendingOp == '/') res = (cur == 0.0) ? NAN : (res / cur);
+            self.calcAccum = res;
+            [self.calcDisplay setString:format_calc_num(res)];
+        } else if (op != '=') {
+            self.calcAccum = cur;
+        }
+        if (op == '=') {
+            self.calcExpr = @"";
+            self.calcPendingOp = 0;
+        } else {
+            self.calcPendingOp = op;
+            const char *sym = (op == '*') ? "×" : (op == '/') ? "÷" : (op == '-') ? "−" : "+";
+            self.calcExpr = [NSString stringWithFormat:@"%@ %s", format_calc_num(self.calcAccum), sym];
+        }
+        self.calcFreshEntry = YES;
+        [self redraw];
+    }
+}
+
+- (void)loadNotesFile
+{
+    NSString *path = @"/Users/xnu/Desktop/Notes.txt";
     NSError *err = nil;
-    (void)[task launchAndReturnError:&err];
+    NSString *s = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&err];
+    if (s) {
+        [self.notesBuf setString:s];
+        self.notesStatus = @"Loaded ~/Desktop/Notes.txt";
+    } else {
+        [self.notesBuf setString:@"xnulinux macOS 26.7.3 Notes\n\nType here when this window is active.\nClick Save (or Ctrl+S) to write ~/Desktop/Notes.txt.\n"];
+        self.notesStatus = @"Unsaved scratchpad";
+    }
+}
+
+- (void)saveNotesFile
+{
+    NSString *dir = @"/Users/xnu/Desktop";
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    NSString *path = [dir stringByAppendingPathComponent:@"Notes.txt"];
+    NSError *err = nil;
+    if ([self.notesBuf writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err]) {
+        self.notesStatus = [NSString stringWithFormat:@"Saved %lu chars -> ~/Desktop/Notes.txt",
+                            (unsigned long)self.notesBuf.length];
+    } else {
+        self.notesStatus = [NSString stringWithFormat:@"Save error: %@", err.localizedDescription ?: @"failed"];
+    }
+    [self redraw];
 }
 
 - (void)updateClock
@@ -457,16 +674,36 @@ static void draw_window_frame(NSRect r, NSString *title, BOOL active)
 
 - (NSRect)rectForButton:(XnuBtnId)btn
 {
+    if (btn >= XnuBtnCalcBase && btn < XnuBtnCalcBase + 19) {
+        int idx = (int)(btn - XnuBtnCalcBase);
+        NSRect r = self.calcRect;
+        CGFloat pad = 14.0, gap = 8.0;
+        CGFloat cellW = (r.size.width - pad * 2.0 - gap * 3.0) / 4.0;
+        CGFloat cellH = 44.0;
+        int row = idx / 4;
+        int col = idx % 4;
+        CGFloat baseY = r.origin.y + pad + (4 - row) * (cellH + gap);
+        if (idx == 16) { // wide '0'
+            return NSMakeRect(r.origin.x + pad, baseY, cellW * 2.0 + gap, cellH);
+        }
+        if (idx == 17) col = 2; // '.'
+        if (idx == 18) col = 3; // '='
+        return NSMakeRect(r.origin.x + pad + col * (cellW + gap), baseY, cellW, cellH);
+    }
     switch (btn) {
         case XnuBtnMetalTest:
             return NSMakeRect(self.infoRect.origin.x + 22.0, self.infoRect.origin.y + 46.0, 210.0, 38.0);
         case XnuBtnTermRun:
             return NSMakeRect(NSMaxX(self.termRect) - 96.0, self.termRect.origin.y + 12.0, 84.0, 32.0);
+        case XnuBtnNotesSave:
+            return NSMakeRect(NSMaxX(self.notesRect) - 180.0, self.notesRect.origin.y + 12.0, 78.0, 30.0);
+        case XnuBtnNotesClear:
+            return NSMakeRect(NSMaxX(self.notesRect) - 94.0, self.notesRect.origin.y + 12.0, 80.0, 30.0);
         case XnuBtnDockTerminal:
         case XnuBtnDockAbout:
         case XnuBtnDockMetal:
         case XnuBtnDockCalc:
-        case XnuBtnDockTextEdit:
+        case XnuBtnDockNotes:
         case XnuBtnDockShutdown: {
             NSInteger idx = (NSInteger)(btn - XnuBtnDockTerminal);
             return NSMakeRect(self.dockRect.origin.x + 18.0 + idx * 110.0,
@@ -573,6 +810,88 @@ static void draw_window_frame(NSRect r, NSString *title, BOOL active)
                         self.pressedBtn == XnuBtnTermRun, NO);
 }
 
+- (void)drawCalcWindow
+{
+    NSRect r = self.calcRect;
+    draw_window_frame(r, @"Calculator", self.frontWin == XnuWinCalc);
+
+    // Numeric display panel
+    NSRect disp = NSMakeRect(r.origin.x + 14.0, NSMaxY(r) - kTitleBarH - 96.0, r.size.width - 28.0, 82.0);
+    NSBezierPath *dp = [NSBezierPath bezierPathWithRoundedRect:disp xRadius:8.0 yRadius:8.0];
+    [[NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.11 alpha:1.0] setFill];
+    [dp fill];
+    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.12] setStroke];
+    dp.lineWidth = 1.0;
+    [dp stroke];
+
+    NSMutableParagraphStyle *rps = [NSMutableParagraphStyle new];
+    rps.alignment = NSTextAlignmentRight;
+    rps.lineBreakMode = NSLineBreakByTruncatingHead;
+    if (self.calcExpr.length > 0) {
+        [self.calcExpr drawInRect:NSMakeRect(disp.origin.x + 10.0, NSMaxY(disp) - 24.0, disp.size.width - 20.0, 18.0)
+                   withAttributes:@{
+                       NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightRegular],
+                       NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.65 green:0.75 blue:0.88 alpha:0.9],
+                       NSParagraphStyleAttributeName: rps,
+                   }];
+    }
+    [self.calcDisplay drawInRect:NSMakeRect(disp.origin.x + 10.0, disp.origin.y + 10.0, disp.size.width - 20.0, 40.0)
+                  withAttributes:@{
+                      NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:30.0 weight:NSFontWeightSemibold],
+                      NSForegroundColorAttributeName: [NSColor whiteColor],
+                      NSParagraphStyleAttributeName: rps,
+                  }];
+
+    static NSString *const kCalcLabels[19] = {
+        @"C", @"±", @"%", @"÷",
+        @"7", @"8", @"9", @"×",
+        @"4", @"5", @"6", @"−",
+        @"1", @"2", @"3", @"+",
+        @"0", @".", @"=",
+    };
+    for (int i = 0; i < 19; i++) {
+        XnuBtnId bid = (XnuBtnId)(XnuBtnCalcBase + i);
+        BOOL isOp = (i == 3 || i == 7 || i == 11 || i == 15 || i == 18);
+        draw_rounded_button([self rectForButton:bid], kCalcLabels[i],
+                            self.pressedBtn == bid, isOp);
+    }
+}
+
+- (void)drawNotesWindow
+{
+    NSRect r = self.notesRect;
+    draw_window_frame(r, @"Notes — ~/Desktop/Notes.txt", self.frontWin == XnuWinNotes);
+
+    NSRect body = NSMakeRect(r.origin.x + 12.0, r.origin.y + 52.0, r.size.width - 24.0, r.size.height - kTitleBarH - 64.0);
+    [[NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.13 alpha:1.0] setFill];
+    NSRectFill(body);
+    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.12] setStroke];
+    [NSBezierPath strokeRect:NSInsetRect(body, 0.5, 0.5)];
+
+    [NSGraphicsContext saveGraphicsState];
+    [NSBezierPath clipRect:NSInsetRect(body, 6.0, 6.0)];
+    NSString *shown = (self.frontWin == XnuWinNotes && self.cursorBlinkOn)
+        ? [self.notesBuf stringByAppendingString:@"_"]
+        : self.notesBuf;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:13.0 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.93 green:0.95 blue:0.99 alpha:1.0],
+    };
+    [shown drawInRect:NSInsetRect(body, 10.0, 10.0) withAttributes:attrs];
+    [NSGraphicsContext restoreGraphicsState];
+
+    [self.notesStatus drawInRect:NSMakeRect(r.origin.x + 14.0, r.origin.y + 18.0, r.size.width - 204.0, 18.0)
+                  withAttributes:@{
+                      NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
+                      NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.65 green:0.75 blue:0.88 alpha:0.95],
+                  }];
+
+    draw_rounded_button([self rectForButton:XnuBtnNotesSave], @"Save",
+                        self.pressedBtn == XnuBtnNotesSave, YES);
+    draw_rounded_button([self rectForButton:XnuBtnNotesClear], @"Clear",
+                        self.pressedBtn == XnuBtnNotesClear, NO);
+}
+
 - (void)drawDesktopInRect:(NSRect)bounds
 {
     CGFloat W = bounds.size.width, H = bounds.size.height;
@@ -617,12 +936,17 @@ static void draw_window_frame(NSRect r, NSString *title, BOOL active)
         }];
 
     // 3. Windows in Z-order (back first, front on top)
-    if (self.frontWin == XnuWinInfo) {
-        if (self.termVisible) [self drawTermWindow];
-        if (self.infoVisible) [self drawInfoWindow];
-    } else {
-        if (self.infoVisible) [self drawInfoWindow];
-        if (self.termVisible) [self drawTermWindow];
+    for (NSNumber *num in self.winOrder) {
+        XnuWinId wid = (XnuWinId)num.integerValue;
+        if (![self isWindowVisible:wid])
+            continue;
+        switch (wid) {
+            case XnuWinInfo:  [self drawInfoWindow]; break;
+            case XnuWinTerm:  [self drawTermWindow]; break;
+            case XnuWinCalc:  [self drawCalcWindow]; break;
+            case XnuWinNotes: [self drawNotesWindow]; break;
+            default: break;
+        }
     }
 
     // 4. Floating Dock pill (bottom center)
@@ -638,7 +962,7 @@ static void draw_window_frame(NSRect r, NSString *title, BOOL active)
     dk.lineWidth = 1.0;
     [dk stroke];
 
-    NSArray<NSString *> *dockTitles = @[@"Terminal", @"About Mac", @"Metal Test", @"Calculator", @"TextEdit", @"Shut Down"];
+    NSArray<NSString *> *dockTitles = @[@"Terminal", @"About Mac", @"Metal Test", @"Calculator", @"Notes", @"Shut Down"];
     for (NSInteger i = 0; i < 6; i++) {
         XnuBtnId bid = (XnuBtnId)(XnuBtnDockTerminal + i);
         draw_rounded_button([self rectForButton:bid], dockTitles[(NSUInteger)i],
@@ -653,23 +977,43 @@ static void draw_window_frame(NSRect r, NSString *title, BOOL active)
         if (NSPointInRect(pt, [self rectForButton:bid]))
             return bid;
     }
-    XnuWinId order[2] = {
-        (self.frontWin == XnuWinInfo) ? XnuWinInfo : XnuWinTerm,
-        (self.frontWin == XnuWinInfo) ? XnuWinTerm : XnuWinInfo,
-    };
-    for (int i = 0; i < 2; i++) {
-        if (order[i] == XnuWinInfo && self.infoVisible && NSPointInRect(pt, self.infoRect)) {
+    for (NSInteger i = (NSInteger)self.winOrder.count - 1; i >= 0; i--) {
+        XnuWinId wid = (XnuWinId)self.winOrder[(NSUInteger)i].integerValue;
+        if (![self isWindowVisible:wid] || !NSPointInRect(pt, [self rectForWindow:wid]))
+            continue;
+        if (wid == XnuWinInfo) {
             return NSPointInRect(pt, [self rectForButton:XnuBtnMetalTest]) ? XnuBtnMetalTest : XnuBtnNone;
         }
-        if (order[i] == XnuWinTerm && self.termVisible && NSPointInRect(pt, self.termRect)) {
+        if (wid == XnuWinTerm) {
             return NSPointInRect(pt, [self rectForButton:XnuBtnTermRun]) ? XnuBtnTermRun : XnuBtnNone;
         }
+        if (wid == XnuWinCalc) {
+            for (int k = 0; k < 19; k++) {
+                XnuBtnId bid = (XnuBtnId)(XnuBtnCalcBase + k);
+                if (NSPointInRect(pt, [self rectForButton:bid]))
+                    return bid;
+            }
+            return XnuBtnNone;
+        }
+        if (wid == XnuWinNotes) {
+            if (NSPointInRect(pt, [self rectForButton:XnuBtnNotesSave]))
+                return XnuBtnNotesSave;
+            if (NSPointInRect(pt, [self rectForButton:XnuBtnNotesClear]))
+                return XnuBtnNotesClear;
+            return XnuBtnNone;
+        }
+        return XnuBtnNone;
     }
     return XnuBtnNone;
 }
 
 - (void)activateButton:(XnuBtnId)btn
 {
+    if (btn >= XnuBtnCalcBase && btn < XnuBtnCalcBase + 19) {
+        [self bringWindowToFront:XnuWinCalc];
+        [self calcPressKey:kCalcKeys[btn - XnuBtnCalcBase]];
+        return;
+    }
     switch (btn) {
         case XnuBtnMetalTest:
         case XnuBtnDockMetal:
@@ -678,21 +1022,37 @@ static void draw_window_frame(NSRect r, NSString *title, BOOL active)
         case XnuBtnTermRun:
             [self runCurrentCommand];
             break;
+        case XnuBtnNotesSave:
+            [self saveNotesFile];
+            break;
+        case XnuBtnNotesClear:
+            [self.notesBuf setString:@""];
+            self.notesStatus = @"Cleared";
+            [self redraw];
+            break;
         case XnuBtnDockTerminal:
             self.termVisible = !self.termVisible;
-            if (self.termVisible) self.frontWin = XnuWinTerm;
+            if (self.termVisible) [self bringWindowToFront:XnuWinTerm];
+            else [self syncFrontWindow];
             [self redraw];
             break;
         case XnuBtnDockAbout:
             self.infoVisible = !self.infoVisible;
-            if (self.infoVisible) self.frontWin = XnuWinInfo;
+            if (self.infoVisible) [self bringWindowToFront:XnuWinInfo];
+            else [self syncFrontWindow];
             [self redraw];
             break;
         case XnuBtnDockCalc:
-            [self launchAppleApp:@"/System/Applications/Calculator.app/Contents/MacOS/Calculator"];
+            self.calcVisible = !self.calcVisible;
+            if (self.calcVisible) [self bringWindowToFront:XnuWinCalc];
+            else [self syncFrontWindow];
+            [self redraw];
             break;
-        case XnuBtnDockTextEdit:
-            [self launchAppleApp:@"/System/Applications/TextEdit.app/Contents/MacOS/TextEdit"];
+        case XnuBtnDockNotes:
+            self.notesVisible = !self.notesVisible;
+            if (self.notesVisible) [self bringWindowToFront:XnuWinNotes];
+            else [self syncFrontWindow];
+            [self redraw];
             break;
         case XnuBtnDockShutdown:
             system("sync; halt -q &");
@@ -720,21 +1080,16 @@ static void draw_window_frame(NSRect r, NSString *title, BOOL active)
         return;
     }
 
-    XnuWinId order[2] = {
-        (self.frontWin == XnuWinInfo) ? XnuWinInfo : XnuWinTerm,
-        (self.frontWin == XnuWinInfo) ? XnuWinTerm : XnuWinInfo,
-    };
-    for (int i = 0; i < 2; i++) {
-        XnuWinId wid = order[i];
-        BOOL vis = (wid == XnuWinInfo) ? self.infoVisible : self.termVisible;
-        NSRect r = (wid == XnuWinInfo) ? self.infoRect : self.termRect;
-        if (!vis || !NSPointInRect(pt, r))
+    for (NSInteger i = (NSInteger)self.winOrder.count - 1; i >= 0; i--) {
+        XnuWinId wid = (XnuWinId)self.winOrder[(NSUInteger)i].integerValue;
+        NSRect r = [self rectForWindow:wid];
+        if (![self isWindowVisible:wid] || !NSPointInRect(pt, r))
             continue;
-        self.frontWin = wid;
+        [self bringWindowToFront:wid];
         if (pt.y >= NSMaxY(r) - kTitleBarH) {
             if (pt.x >= r.origin.x + 8.0 && pt.x <= r.origin.x + 30.0) {
-                if (wid == XnuWinInfo) self.infoVisible = NO;
-                else self.termVisible = NO;
+                [self setWindow:wid visible:NO];
+                [self syncFrontWindow];
                 [self redraw];
                 return;
             }
@@ -754,17 +1109,10 @@ static void draw_window_frame(NSRect r, NSString *title, BOOL active)
     NSRect scr = self.canvas.bounds;
     CGFloat nx = self.dragStartOrigin.x + (pt.x - self.dragStartPt.x);
     CGFloat ny = self.dragStartOrigin.y + (pt.y - self.dragStartPt.y);
-    if (self.dragWin == XnuWinInfo) {
-        NSRect r = self.infoRect;
-        r.origin.x = MAX(0.0, MIN(scr.size.width - r.size.width, nx));
-        r.origin.y = MAX(90.0, MIN(scr.size.height - kMenuBarH - r.size.height, ny));
-        self.infoRect = r;
-    } else if (self.dragWin == XnuWinTerm) {
-        NSRect r = self.termRect;
-        r.origin.x = MAX(0.0, MIN(scr.size.width - r.size.width, nx));
-        r.origin.y = MAX(90.0, MIN(scr.size.height - kMenuBarH - r.size.height, ny));
-        self.termRect = r;
-    }
+    NSRect r = [self rectForWindow:self.dragWin];
+    r.origin.x = MAX(0.0, MIN(scr.size.width - r.size.width, nx));
+    r.origin.y = MAX(90.0, MIN(scr.size.height - kMenuBarH - r.size.height, ny));
+    [self setRect:r forWindow:self.dragWin];
     [self redraw];
 }
 
@@ -887,8 +1235,12 @@ static char evdev_code_to_ascii(uint16_t code, BOOL shift, BOOL caps)
         } else if (code == 108) {
             [self handleText:@"" keyCode:125];
         } else if (ctrl && code == 46) {
-            [self.inputBuf setString:@""];
-            [self redraw];
+            if (self.frontWin == XnuWinTerm) {
+                [self.inputBuf setString:@""];
+                [self redraw];
+            }
+        } else if (ctrl && code == 31 && self.frontWin == XnuWinNotes && self.notesVisible) {
+            [self saveNotesFile];
         } else {
             char ch = evdev_code_to_ascii(code, shift, self.kbdCapsLock);
             if (ch != 0)
@@ -899,6 +1251,67 @@ static char evdev_code_to_ascii(uint16_t code, BOOL shift, BOOL caps)
 
 - (void)handleText:(NSString *)chars keyCode:(uint16_t)kc
 {
+    // Route keyboard input to Calculator or Notes when frontmost
+    if (self.frontWin == XnuWinCalc && self.calcVisible) {
+        if (kc == 36 || kc == 76) { [self calcPressKey:"="]; return; }
+        if (kc == 51) {
+            if (!self.calcFreshEntry && self.calcDisplay.length > 1) {
+                [self.calcDisplay deleteCharactersInRange:NSMakeRange(self.calcDisplay.length - 1, 1)];
+            } else {
+                [self.calcDisplay setString:@"0"];
+                self.calcFreshEntry = YES;
+            }
+            [self redraw];
+            return;
+        }
+        if (chars.length > 0) {
+            unichar ch = [chars characterAtIndex:0];
+            if (ch == '\r' || ch == '\n' || ch == '=') { [self calcPressKey:"="]; return; }
+            if (ch == 'c' || ch == 'C') { [self calcPressKey:"C"]; return; }
+            if ((ch >= '0' && ch <= '9') || ch == '.' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%') {
+                char s[2] = {(char)ch, 0};
+                [self calcPressKey:s];
+            }
+        }
+        return;
+    }
+
+    if (self.frontWin == XnuWinNotes && self.notesVisible) {
+        if (kc == 36 || kc == 76) {
+            [self.notesBuf appendString:@"\n"];
+            self.notesStatus = @"Modified (unsaved)";
+            [self redraw];
+            return;
+        }
+        if (kc == 51) {
+            if (self.notesBuf.length > 0) {
+                [self.notesBuf deleteCharactersInRange:NSMakeRange(self.notesBuf.length - 1, 1)];
+                self.notesStatus = @"Modified (unsaved)";
+                [self redraw];
+            }
+            return;
+        }
+        if (!chars.length)
+            return;
+        unichar ch = [chars characterAtIndex:0];
+        if (ch == '\r' || ch == '\n') {
+            [self.notesBuf appendString:@"\n"];
+            self.notesStatus = @"Modified (unsaved)";
+            [self redraw];
+        } else if (ch == 0x7f || ch == 0x08) {
+            if (self.notesBuf.length > 0) {
+                [self.notesBuf deleteCharactersInRange:NSMakeRange(self.notesBuf.length - 1, 1)];
+                self.notesStatus = @"Modified (unsaved)";
+                [self redraw];
+            }
+        } else if (ch >= 0x20 && ch != 0x7f) {
+            [self.notesBuf appendString:chars];
+            self.notesStatus = @"Modified (unsaved)";
+            [self redraw];
+        }
+        return;
+    }
+
     if (!self.termVisible)
         return;
     if (kc == 36 || kc == 76) {
@@ -947,11 +1360,34 @@ static char evdev_code_to_ascii(uint16_t code, BOOL shift, BOOL caps)
 
 - (void)handleKeyEvent:(NSEvent *)ev
 {
-    if (!ev || !self.termVisible)
+    if (!ev)
         return;
     if (self.inputConn)
         return; // Avoid duplicate input when XnuInput keyboard channel is active
     [self handleText:(ev.characters ?: @"") keyCode:ev.keyCode];
+}
+
+- (void)applicationDidChangeScreenParameters:(NSNotification *)n
+{
+    (void)n;
+    if (!NSScreen.mainScreen || !self.desktopWin)
+        return;
+    NSRect scr = NSScreen.mainScreen.frame;
+    [self.desktopWin setFrame:scr display:YES];
+    self.canvas.frame = NSMakeRect(0, 0, scr.size.width, scr.size.height);
+    CGFloat dockW = 690.0, dockH = 58.0;
+    self.dockRect = NSMakeRect((scr.size.width - dockW) / 2.0, 22.0, dockW, dockH);
+    [self.desktopWin orderFrontRegardless];
+    [self redraw];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)n
+{
+    (void)n;
+    if (self.displaySleepAssertion != 0) {
+        IOPMAssertionRelease(self.displaySleepAssertion);
+        self.displaySleepAssertion = 0;
+    }
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n
@@ -961,11 +1397,29 @@ static char evdev_code_to_ascii(uint16_t code, BOOL shift, BOOL caps)
     CGFloat W = scr.size.width, H = scr.size.height;
     [NSApp setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
 
+    // Prevent macOS pre-login idle display sleep from blanking the framebuffer
+    IOPMAssertionID aid = 0;
+    if (IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep,
+                                    kIOPMAssertionLevelOn,
+                                    CFSTR("xnulinux hosted desktop active"),
+                                    &aid) == kIOReturnSuccess) {
+        self.displaySleepAssertion = aid;
+    }
+
     self.termLines = [NSMutableArray arrayWithObject:@""];
     self.inputBuf = [NSMutableString new];
     self.cmdHistory = [NSMutableArray new];
     self.historyIdx = 0;
     self.cursorBlinkOn = YES;
+
+    self.calcDisplay = [NSMutableString stringWithString:@"0"];
+    self.calcExpr = @"";
+    self.calcAccum = 0.0;
+    self.calcPendingOp = 0;
+    self.calcFreshEntry = YES;
+
+    self.notesBuf = [NSMutableString new];
+    [self loadNotesFile];
 
     self.metalDevice = MTLCreateSystemDefaultDevice();
     self.gpuName = self.metalDevice ? self.metalDevice.name : @"Software Framebuffer";
@@ -993,10 +1447,15 @@ static char evdev_code_to_ascii(uint16_t code, BOOL shift, BOOL caps)
 
     self.infoRect = NSMakeRect(28.0, 114.0, 512.0, H - 172.0);
     self.termRect = NSMakeRect(560.0, 114.0, W - 588.0, H - 172.0);
+    self.calcRect = NSMakeRect(190.0, MAX(114.0, (H - 396.0) / 2.0), 292.0, 396.0);
+    self.notesRect = NSMakeRect(530.0, MAX(114.0, (H - 400.0) / 2.0), 480.0, 400.0);
     CGFloat dockW = 690.0, dockH = 58.0;
     self.dockRect = NSMakeRect((W - dockW) / 2.0, 22.0, dockW, dockH);
     self.infoVisible = YES;
     self.termVisible = YES;
+    self.calcVisible = NO;
+    self.notesVisible = NO;
+    self.winOrder = [NSMutableArray arrayWithObjects:@(XnuWinInfo), @(XnuWinCalc), @(XnuWinNotes), @(XnuWinTerm), nil];
     self.frontWin = XnuWinTerm;
 
     // Single flat borderless opaque window with 0 subviews -> never flattened by QuartzCore
@@ -1035,10 +1494,22 @@ static char evdev_code_to_ascii(uint16_t code, BOOL shift, BOOL caps)
             [NSApp terminate:nil];
             return;
         }
+        CGDirectDisplayID ids[4];
+        uint32_t cnt = 0;
+        if (CGGetOnlineDisplayList(4, ids, &cnt) != kCGErrorSuccess || cnt == 0) {
+            if (++self.noDisplayTicks >= 3) {
+                printf("xnu-desktop: display lost, exiting for clean respawn\n");
+                fflush(stdout);
+                _exit(1);
+            }
+            return;
+        }
+        self.noDisplayTicks = 0;
         [self updateClock];
     }];
 
-    printf("xnu-desktop: ready (display=%.0fx%.0f gpu=%s)\n", W, H, self.gpuName.UTF8String);
+    printf("xnu-desktop: ready (display=%.0fx%.0f gpu=%s wsPid=%d assertion=%u)\n",
+           W, H, self.gpuName.UTF8String, (int)self.wsPid, (unsigned)self.displaySleepAssertion);
     fflush(stdout);
 
     if (self.exitAfterSec > 0) {
@@ -1062,24 +1533,76 @@ int main(int argc, char **argv)
             exitAfter = atoi(argv[i + 1]);
     }
     @autoreleasepool {
-        for (int i = 0; i < 120; i++) {
+        // Wait for WindowServer process BEFORE touching CoreGraphics so SkyLight
+        // never caches a failed Mach bootstrap connection on early boot/restart.
+        pid_t wsPid = 0;
+        for (int i = 0; i < 60; i++) {
+            wsPid = current_windowserver_pid();
+            if (wsPid > 0)
+                break;
+            usleep(250000);
+        }
+        if (wsPid <= 0) {
+            printf("xnu-desktop: WindowServer not running yet, retrying via launchd\n");
+            fflush(stdout);
+            return 1;
+        }
+
+        // Brief wait for WindowServer to bring XnuFramebuffer online. Never fall
+        // through into [NSApp run] without an online display (otherwise AppKit
+        // stalls forever on a dead connection and leaves the screen black).
+        BOOL haveDisplay = NO;
+        for (int i = 0; i < 8; i++) {
             if (is_login_done())
                 return 0;
+            if (current_windowserver_pid() != wsPid) {
+                printf("xnu-desktop: WindowServer restarted during startup, retrying\n");
+                fflush(stdout);
+                return 1;
+            }
             CGDirectDisplayID ids[4];
             uint32_t cnt = 0;
-            if (CGGetOnlineDisplayList(4, ids, &cnt) == kCGErrorSuccess && cnt > 0)
+            if (CGGetOnlineDisplayList(4, ids, &cnt) == kCGErrorSuccess && cnt > 0) {
+                haveDisplay = YES;
                 break;
+            }
             usleep(500000);
         }
         if (is_login_done())
             return 0;
+        if (!haveDisplay) {
+            printf("xnu-desktop: no online display yet, exiting for clean respawn\n");
+            fflush(stdout);
+            return 1;
+        }
 
         system("pkill -9 -f 'Installer Progress' 2>/dev/null || true");
+
+        // Monitor WindowServer PID on a background GCD queue so even if AppKit/HIToolbox
+        // blocks before or after launch on a dead WindowServer Mach port, we exit cleanly
+        // and launchd (KeepAlive + ThrottleInterval=2) respawns us on the new WindowServer.
+        static dispatch_source_t sWsWatch = nil;
+        sWsWatch = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_timer(sWsWatch, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                                  NSEC_PER_SEC, NSEC_PER_SEC / 4);
+        dispatch_source_set_event_handler(sWsWatch, ^{
+            pid_t curWs = current_windowserver_pid();
+            if (curWs != wsPid) {
+                printf("xnu-desktop: WindowServer PID changed (%d -> %d), exiting for clean reconnect\n",
+                       (int)wsPid, (int)curWs);
+                fflush(stdout);
+                _exit(1);
+            }
+        });
+        dispatch_resume(sWsWatch);
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         XnuDesktopApp *app = [XnuDesktopApp new];
         app.exitAfterSec = exitAfter;
+        app.wsPid = wsPid;
         [NSApp setDelegate:app];
         [NSApp run];
     }
