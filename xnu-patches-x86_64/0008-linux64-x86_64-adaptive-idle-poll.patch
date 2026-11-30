@@ -1,0 +1,153 @@
+SPDX-License-Identifier: APSL-2.0
+
+Port upstream adaptive halt-polling idle and zero-host-call cross-CPU IPI wakeups
+(xnu-patches/0019-linux64-cheaper-system-calls-and-wakeups.patch) to x86_64:
+- osfmk/i386/i386_init.c: define linux64_idle_polling[LINUX64_CPU_SLOTS].
+- osfmk/i386/pmCPU.c: adaptively poll linux64_ipi_pending[slot] with cpu_pause()
+  up to linux64_idle_poll_us (default 200 us; 0 disables) before sleeping in the
+  Linux host via LINUX64_CALL_IDLE.
+- osfmk/i386/lapic_native.c: upgrade linux64_ipi_pending store to seq_cst and
+  skip LINUX64_CALL_IPI when the target CPU is actively halt-polling.
+
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -138,6 +138,7 @@
+ unsigned int linux64_cpu_slots[LINUX64_MAX_CPUS];
+ unsigned int linux64_vint[LINUX64_CPU_SLOTS];
+ unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
++unsigned int linux64_idle_polling[LINUX64_CPU_SLOTS];
+ unsigned long linux64_dbg[LINUX64_NCOUNTERS];
+ 
+ void
+diff --git a/osfmk/i386/lapic_native.c b/osfmk/i386/lapic_native.c
+--- a/osfmk/i386/lapic_native.c
++++ b/osfmk/i386/lapic_native.c
+@@ -1069,7 +1069,11 @@
+ 		(void)vector;
+ 		if (cpu >= 0 && cpu < LINUX64_MAX_CPUS) {
+ 			unsigned int slot = linux64_cpu_slots[cpu];
+-			os_atomic_store(&linux64_ipi_pending[slot], 1U, release);
++			os_atomic_store(&linux64_ipi_pending[slot], 1U, seq_cst);
++			os_atomic_thread_fence(seq_cst);
++			if (os_atomic_load(&linux64_idle_polling[slot], seq_cst)) {
++				return;
++			}
+ 			linux64_call2(LINUX64_CALL_IPI, (unsigned long)slot, 0);
+ 		}
+ 		return;
+@@ -1101,7 +1105,11 @@
+ 	if (linux64_hook) {
+ 		if (cpu >= 0 && cpu < LINUX64_MAX_CPUS) {
+ 			unsigned int slot = linux64_cpu_slots[cpu];
+-			os_atomic_store(&linux64_ipi_pending[slot], 1U, release);
++			os_atomic_store(&linux64_ipi_pending[slot], 1U, seq_cst);
++			os_atomic_thread_fence(seq_cst);
++			if (os_atomic_load(&linux64_idle_polling[slot], seq_cst)) {
++				return;
++			}
+ 			linux64_call2(LINUX64_CALL_IPI, (unsigned long)slot, 0);
+ 		}
+ 		return;
+diff --git a/osfmk/i386/pmCPU.c b/osfmk/i386/pmCPU.c
+--- a/osfmk/i386/pmCPU.c
++++ b/osfmk/i386/pmCPU.c
+@@ -53,6 +53,31 @@
+ #include <i386/tsc.h>
+ 
+ #include <kern/sched_urgency.h>
++#include <pexpert/pexpert.h>
++#include <os/atomic_private.h>
++
++/*
++ * LINUX64 (xnulinux): adaptive halt-polling before sleeping in the Linux host.
++ * While a CPU polls its linux64_ipi_pending word, another CPU signalling it
++ * (lapic_send_ipi / lapic_send_nmi) skips LINUX64_CALL_IPI completely.
++ * The poll window adapts up to linux64_idle_poll_us (200 by default; 0 disables).
++ */
++static uint64_t linux64_idle_poll[LINUX64_CPU_SLOTS];
++
++static uint64_t
++linux64_idle_poll_max(void)
++{
++	static uint64_t max = ~0ULL;
++
++	if (__improbable(max == ~0ULL)) {
++		uint32_t us = 200;
++		uint64_t t;
++		(void)PE_parse_boot_argn("linux64_idle_poll_us", &us, sizeof(us));
++		nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &t);
++		max = t;
++	}
++	return max;
++}
+ 
+ #define DELAY_UNSET             0xFFFFFFFFFFFFFFFFULL
+ 
+@@ -168,20 +193,54 @@
+ 
+ 	if (linux64_hook) {
+ 		extern void timer_intr(boolean_t inuser, uint64_t iaddr);
+-		uint64_t delta_ns;
+-		uint64_t now;
++		unsigned int slot = linux64_cpu_slot();
++		uint64_t max = linux64_idle_poll_max();
++		uint64_t window = linux64_idle_poll[slot];
++		bool timer = (ehdeadline != 0 && ehdeadline != EndOfAllTime);
++		bool signaled = false;
++		uint64_t now = ctime;
+ 
+ 		linux64_count(LINUX64_CTR_MACHINE_IDLE);
+-		if (ehdeadline == EndOfAllTime) {
+-			delta_ns = 20000000ULL;
+-		} else if (ehdeadline <= ctime) {
+-			delta_ns = 0;
+-		} else {
+-			delta_ns = ehdeadline - ctime;
+-		}
+-		linux64_count(LINUX64_CTR_HOST_IDLE);
+-		linux64_call2(LINUX64_CALL_IDLE, delta_ns,
+-		    (unsigned long)&linux64_ipi_pending[linux64_cpu_slot()]);
++		if (window != 0 && !(timer && ehdeadline <= now)) {
++			uint64_t end = now + window;
++
++			if (timer && ehdeadline < end) {
++				end = ehdeadline;
++			}
++			os_atomic_store(&linux64_idle_polling[slot], 1U, seq_cst);
++			while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) &&
++			    (now = mach_absolute_time()) < end) {
++				cpu_pause();
++			}
++			os_atomic_store(&linux64_idle_polling[slot], 0U, seq_cst);
++			os_atomic_thread_fence(seq_cst);
++			signaled = os_atomic_load(&linux64_ipi_pending[slot], seq_cst) != 0;
++		}
++		if (!signaled) {
++			uint64_t delta_ns;
++			uint64_t slept;
++
++			now = mach_absolute_time();
++			if (!timer) {
++				delta_ns = 20000000ULL;
++			} else if (ehdeadline <= now) {
++				delta_ns = 0;
++			} else {
++				delta_ns = ehdeadline - now;
++			}
++			linux64_count(LINUX64_CTR_HOST_IDLE);
++			linux64_call2(LINUX64_CALL_IDLE, delta_ns,
++			    (unsigned long)&linux64_ipi_pending[slot]);
++			if (max != 0) {
++				slept = mach_absolute_time() - now;
++				if (slept >= max) {
++					window = window / 2 >= max / 16 ? window / 2 : 0;
++				} else if (delta_ns != 0 && os_atomic_load(&linux64_ipi_pending[slot], relaxed)) {
++					window = window == 0 ? max / 8 : window * 2 < max ? window * 2 : max;
++				}
++				linux64_idle_poll[slot] = window;
++			}
++		}
+ 
+ 		MARK_CPU_ACTIVE(cnum);
+ 		my_cpu->lcpu.state = LCPU_RUN;

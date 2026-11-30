@@ -5,7 +5,7 @@
 Usage:
     scripts/x86-build-kexts.py [NAME ...]
 
-Without arguments, compiles XnuDisk, XnuEthernet, and XnuInput into:
+Without arguments, compiles XnuDisk, XnuEthernet, XnuInput, XnuFramebuffer, and XnuDrm into:
     build/macos26-intel/native-kexts/<NAME>/<stem>.o
     build/macos26-intel/native-kexts/<NAME>/objects.json
 
@@ -32,6 +32,7 @@ DEFAULT_KEXTS = {
     "XnuEthernet": [ROOT / "kexts/XnuEthernet/XnuEthernet.cpp"],
     "XnuInput": [ROOT / "kexts/XnuInput/XnuInput.cpp"],
     "XnuFramebuffer": [ROOT / "kexts/XnuFramebuffer/XnuFramebuffer.cpp"],
+    "XnuDrm": [ROOT / "kexts/XnuDrm/XnuDrm.cpp"],
 }
 
 
@@ -95,7 +96,7 @@ def build_object(source: Path, dest: Path, record: dict, extra_includes: list[st
 def main():
     ap = argparse.ArgumentParser(description="Compile native x86_64 kext objects for xnulinux.")
     ap.add_argument("names", nargs="*", default=list(DEFAULT_KEXTS.keys()),
-                    help="Kext names to build (default: XnuDisk XnuEthernet XnuInput)")
+                    help="Kext names to build (default: all native x86_64 kexts)")
     ap.add_argument("-I", dest="includes", action="append", default=[])
     ap.add_argument("-D", dest="defines", action="append", default=[])
     args = ap.parse_args()

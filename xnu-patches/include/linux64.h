@@ -73,6 +73,8 @@ extern unsigned int linux64_vint[LINUX64_CPU_SLOTS];
 #define LINUX64_VINT linux64_vint[linux64_cpu_slot()]
 /* Each CPU's pending inter-processor interrupt (set by the sender, taken where XNU's interrupts are enabled again) */
 extern unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
+/* Each CPU's idle halt-poll flag (non-zero while watching linux64_ipi_pending before sleeping in the host) */
+extern unsigned int linux64_idle_polling[LINUX64_CPU_SLOTS];
 /* enum linux64_counter */
 extern unsigned long linux64_dbg[LINUX64_NCOUNTERS];
 

@@ -1023,22 +1023,37 @@ static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned lo
 	return 0;
 }
 
+/* Write one framebuffer snapshot with an 8-byte little-endian seqlock counter at offset fb_bytes
+ * (odd while writing, even when complete) so readers mapping fb_dump can reject torn frames
+ * without breaking tools that read only 0..fb_bytes (such as fb2png.py). */
+static void fb_dump_write(void *f, u64_t *seq)
+{
+	(*seq)++;
+	fki_file_pwrite(f, seq, sizeof(*seq), fb_bytes);
+	__sync_synchronize();
+	fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (unsigned long)fb_bytes, 0);
+	__sync_synchronize();
+	(*seq)++;
+	fki_file_pwrite(f, seq, sizeof(*seq), fb_bytes);
+}
+
 static int fb_fn(void *arg)
 {
 	void *f = fki_file_open(fb_dump, 1, 0);
+	u64_t seq = 0;
 	(void)arg;
 	if (!f) {
 		logs("xnu: cannot open fb_dump (create the file first)");
 		return 0;
 	}
-	fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (unsigned long)fb_bytes, 0);
+	fb_dump_write(f, &seq);
 	while (!fki_thread_should_stop()) {
 		fki_msleep(fb_dump_ms);
 		if (fki_thread_should_stop())
 			break;
-		fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (unsigned long)fb_bytes, 0);
+		fb_dump_write(f, &seq);
 	}
-	fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (unsigned long)fb_bytes, 0);
+	fb_dump_write(f, &seq);
 	fki_file_close(f);
 	return 0;
 }

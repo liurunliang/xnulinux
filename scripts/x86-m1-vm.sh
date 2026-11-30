@@ -131,7 +131,7 @@ INITDIR="$WORK/initramfs"
 rm -rf "$INITDIR"
 mkdir -p "$INITDIR"/{bin,sbin,dev,proc,sys,tmp,lib/modules,lib/firmware/xnu}
 cp "$BUSYBOX" "$INITDIR/bin/busybox"
-for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail printf ip ifconfig ping dd httpd nc stat hexdump wc mkdir cp; do
+for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail printf ip ifconfig ping dd httpd nc stat hexdump wc mkdir cp kill; do
   ln -sf busybox "$INITDIR/bin/$cmd"
 done
 cp "$ROOT/fki-ko/fki.ko" "$INITDIR/lib/modules/fki.ko"
@@ -174,6 +174,12 @@ elif [ "$TEST_MODE" = "m5b" ]; then
     -isysroot "$SDK" -F "$SDK/System/Library/Frameworks" \
     -framework IOKit -framework CoreGraphics -framework CoreFoundation -framework CoreText \
     "$ROOT/tests/x86-m1/m5_fb_demo.c" -o "$INITDIR/tmp/www/m5_fb_demo"
+  echo "=== Building xm2v-relay for M5b XnuDrm hostcall verification ==="
+  bash "$ROOT/gpu/xnu-m2v-remote/build.sh" relay
+  cp "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" "$INITDIR/bin/xm2v-relay"
+  mkdir -p "$INITDIR/lib64" "$INITDIR/lib/x86_64-linux-gnu"
+  cp -L /lib64/ld-linux-x86-64.so.2 "$INITDIR/lib64/ld-linux-x86-64.so.2"
+  cp -L /lib/x86_64-linux-gnu/libc.so.6 "$INITDIR/lib/x86_64-linux-gnu/libc.so.6"
 fi
 
 if [ -n "$HOSTDISK" ]; then
@@ -245,12 +251,21 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
     ip addr show xnu0
     [ -b /dev/vdb ] && DISK_ARG="disk=/dev/vdb"
   fi
+  RELAY_PID=""
   if [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; then
     mkdir -p /tmp/www
     echo "XNULINUX_X86_HTTP_OK" > /tmp/www/index.html
     httpd -p 10.77.0.1:8080 -h /tmp/www
     if [ -x /tmp/www/m5_fb_demo ]; then
       nc -ll -p 8081 -e /bin/cat /tmp/www/m5_fb_demo &
+    fi
+    if [ -x /bin/xm2v-relay ]; then
+      ip link set lo up
+      nc -ll -p 7001 -e /bin/cat &
+      sleep 1
+      /bin/xm2v-relay 127.0.0.1 7001 -v &
+      RELAY_PID=\$!
+      sleep 1
     fi
     : > /tmp/xnu_input
     : > /tmp/xnu_fb.raw
@@ -276,7 +291,8 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
     echo "xnu0 host stats: rx_packets=\$(cat /sys/class/net/xnu0/statistics/rx_packets) tx_packets=\$(cat /sys/class/net/xnu0/statistics/tx_packets)"
   fi
   if { [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ]; } && [ -f /tmp/xnu_fb.raw ]; then
-    echo "fb_dump stats: size=\$(stat -c %s /tmp/xnu_fb.raw) first16=\$(hexdump -n 16 -e '4/4 "%08x "' /tmp/xnu_fb.raw)"
+    FB_BYTES=\$(( $M5_FB_W * $M5_FB_H * 4 ))
+    echo "fb_dump stats: size=\$(stat -c %s /tmp/xnu_fb.raw) first16=\$(hexdump -n 16 -e '4/4 "%08x "' /tmp/xnu_fb.raw) seqlock=\$(hexdump -s \$FB_BYTES -n 8 -e '2/4 "%08x "' /tmp/xnu_fb.raw)"
     if [ -n "$M5_OUT_DIR" ]; then
       insmod /lib/modules/netfs.ko
       insmod /lib/modules/9pnet.ko
@@ -285,6 +301,7 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
       mount -t 9p -o trans=virtio,version=9p2000.L,rw mac26 /mnt && cp /tmp/xnu_fb.raw /mnt/xnu_fb.raw && umount /mnt
     fi
   fi
+  [ -n "\$RELAY_PID" ] && kill "\$RELAY_PID" 2>/dev/null || true
   rmmod xnu 2>/dev/null || true
   rmmod fki 2>/dev/null || true
   echo "=== dmesg (fki / xnu / xnu-cons) ==="

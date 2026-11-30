@@ -19,6 +19,117 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+/* Matches gpu/xnu-drm/xnudrm_proto.h (XnuDrm <-> xm2v-relay protocol). */
+#define XNUDRM_MAGIC        0x4d52444eu
+#define XNUDRM_CONNECT_TYPE 0x584e4452u /* 'XNDR' */
+#define XNUDRM_IOCTL        3u
+
+struct xnudrm_hdr {
+	uint32_t magic;
+	uint32_t op;
+	uint32_t client;
+	int32_t status;
+	uint64_t arg0;
+	uint64_t arg1;
+	uint32_t payload_len;
+	uint32_t pad;
+};
+
+static int test_drm_relay(void)
+{
+	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
+						       IOServiceMatching("XnuDrm"));
+	if (!svc) {
+		fprintf(stderr, "m5_fb_demo: XnuDrm service not found\n");
+		return 10;
+	}
+	io_connect_t conn = IO_OBJECT_NULL;
+	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), XNUDRM_CONNECT_TYPE, &conn);
+	if (kr != KERN_SUCCESS) {
+		fprintf(stderr, "m5_fb_demo: XnuDrm IOServiceOpen('XNDR') failed: 0x%x\n", kr);
+		IOObjectRelease(svc);
+		return 11;
+	}
+
+	static const char msg[] = "XNULINUX_X86_XM2V_OK";
+	const size_t msglen = sizeof(msg) - 1;
+	uint8_t inbuf[sizeof(struct xnudrm_hdr) + 64];
+	uint8_t outbuf[sizeof(struct xnudrm_hdr) + 64];
+	memset(inbuf, 0, sizeof(inbuf));
+	memset(outbuf, 0, sizeof(outbuf));
+
+	struct xnudrm_hdr *ih = (struct xnudrm_hdr *)inbuf;
+	ih->magic = XNUDRM_MAGIC;
+	ih->op = XNUDRM_IOCTL;
+	ih->arg0 = 1; /* xm2v-relay send */
+	ih->payload_len = (uint32_t)msglen;
+	memcpy(inbuf + sizeof(*ih), msg, msglen);
+
+	uint64_t args[4] = {
+		(uint64_t)(uintptr_t)inbuf,
+		(uint64_t)(sizeof(*ih) + msglen),
+		(uint64_t)(uintptr_t)outbuf,
+		(uint64_t)sizeof(outbuf),
+	};
+	uint64_t outlen = 0;
+	uint32_t outcnt = 1;
+	kr = IOConnectCallScalarMethod(conn, 0, args, 4, &outlen, &outcnt);
+	struct xnudrm_hdr *oh = (struct xnudrm_hdr *)outbuf;
+	if (kr != KERN_SUCCESS || outlen < sizeof(*oh) || oh->status != 0) {
+		fprintf(stderr, "m5_fb_demo: XnuDrm send failed: kr=0x%x outlen=%llu status=%d\n",
+			kr, (unsigned long long)outlen, oh->status);
+		IOServiceClose(conn);
+		IOObjectRelease(svc);
+		return 12;
+	}
+
+	char echoed[64];
+	size_t got = 0;
+	memset(echoed, 0, sizeof(echoed));
+	for (int tries = 0; tries < 200 && got < msglen; tries++) {
+		memset(inbuf, 0, sizeof(*ih));
+		memset(outbuf, 0, sizeof(outbuf));
+		ih->magic = XNUDRM_MAGIC;
+		ih->op = XNUDRM_IOCTL;
+		ih->arg0 = 2; /* xm2v-relay recv */
+		ih->arg1 = (uint64_t)(sizeof(echoed) - 1 - got);
+		args[0] = (uint64_t)(uintptr_t)inbuf;
+		args[1] = (uint64_t)sizeof(*ih);
+		args[2] = (uint64_t)(uintptr_t)outbuf;
+		args[3] = (uint64_t)sizeof(outbuf);
+		outlen = 0;
+		outcnt = 1;
+		kr = IOConnectCallScalarMethod(conn, 0, args, 4, &outlen, &outcnt);
+		if (kr != KERN_SUCCESS || outlen < sizeof(*oh) || oh->status != 0) {
+			fprintf(stderr, "m5_fb_demo: XnuDrm recv failed: kr=0x%x outlen=%llu status=%d\n",
+				kr, (unsigned long long)outlen, oh->status);
+			IOServiceClose(conn);
+			IOObjectRelease(svc);
+			return 13;
+		}
+		if (oh->payload_len > 0) {
+			size_t take = oh->payload_len;
+			if (got + take > sizeof(echoed) - 1)
+				take = sizeof(echoed) - 1 - got;
+			memcpy(echoed + got, outbuf + sizeof(*oh), take);
+			got += take;
+		} else {
+			usleep(10000);
+		}
+	}
+
+	IOServiceClose(conn);
+	IOObjectRelease(svc);
+
+	if (got != msglen || memcmp(echoed, msg, msglen) != 0) {
+		fprintf(stderr, "m5_fb_demo: XnuDrm echo mismatch: got=%zu '%s'\n", got, echoed);
+		return 14;
+	}
+	printf("M5B_DRM_RELAY_OK client_echo='%s' bytes=%zu\n", echoed, got);
+	fflush(stdout);
+	return 0;
+}
+
 static uint32_t read_u32_prop(io_service_t svc, CFStringRef key, uint32_t def)
 {
 	CFTypeRef ref = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
@@ -140,7 +251,14 @@ static void draw_text(CGContextRef ctx, CGFontRef gf, const char *utf8,
 
 int main(int argc, char **argv)
 {
-	int hold_sec = (argc > 1) ? atoi(argv[1]) : 3;
+	int hold_sec = 3;
+	int do_drm = 0;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--test-drm") == 0)
+			do_drm = 1;
+		else
+			hold_sec = atoi(argv[i]);
+	}
 	if (hold_sec < 1)
 		hold_sec = 1;
 
@@ -305,6 +423,8 @@ int main(int argc, char **argv)
 	       w, h, (unsigned long long)vram_size, edid_info, font_path);
 	fflush(stdout);
 
+	int drm_rc = do_drm ? test_drm_relay() : 0;
+
 	sleep((unsigned)hold_sec);
 
 	CGContextRelease(ctx);
@@ -312,5 +432,5 @@ int main(int argc, char **argv)
 	IOConnectUnmapMemory(conn, kVRAMMemory, mach_task_self(), vram_addr);
 	IOServiceClose(conn);
 	IOObjectRelease(svc);
-	return 0;
+	return drm_rc;
 }

@@ -31,6 +31,8 @@
 #   INPUT_IN    (/var/tmp/xnu-x86-input)
 #   KEYSTORE    (/var/tmp/xnu-x86-keystore.bin)
 #   NET         (auto|off)      configure xnu0 + NAT/DHCP via scripts/vm-net-up.sh
+#   GPU         (off|remote)    GPU bridge mode; GPU=remote runs xm2v-relay (gpu/xnu-m2v-remote)
+#   GPU_REMOTE  (host:port)     remote xm2v-server address (required when GPU=remote)
 #   BOOT_ARGS   (default serial/multi-user Intel boot args)
 #   XNU_ARGS    (extra xnu.ko module parameters)
 set -euo pipefail
@@ -55,6 +57,8 @@ CONSOLE_IN=${CONSOLE_IN:-/var/tmp/xnu-x86-console-in}
 INPUT_IN=${INPUT_IN:-/var/tmp/xnu-x86-input}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-x86-keystore.bin}
 NET=${NET:-auto}
+GPU=${GPU:-off}
+GPU_REMOTE=${GPU_REMOTE:-}
 BOOT_ARGS=${BOOT_ARGS:-"debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050"}
 XNU_ARGS=${XNU_ARGS:-}
 
@@ -147,6 +151,17 @@ check_host() {
       ok=0
     fi
   fi
+  if [ "$GPU" = "remote" ]; then
+    if [[ "$GPU_REMOTE" == *:* ]] && [ -n "${GPU_REMOTE%:*}" ] && [ -n "${GPU_REMOTE##*:}" ]; then
+      echo "  [OK]   GPU=remote ($GPU_REMOTE via xm2v-relay)"
+    else
+      echo "  [FAIL] GPU=remote requires GPU_REMOTE=host:port" >&2
+      ok=0
+    fi
+  elif [ "$GPU" != "off" ]; then
+    echo "  [FAIL] unsupported GPU=$GPU (use off or remote)" >&2
+    ok=0
+  fi
   [ "$ok" = 1 ] && echo "=== Host ready for scripts/x86-boot.sh ===" || return 1
 }
 
@@ -157,6 +172,7 @@ fi
 
 if [ "${1:-}" = "stop" ]; then
   if [ ! -d /sys/module/xnu ]; then
+    sudo systemctl stop xnudrmd 2>/dev/null || true
     cpuidle_back
     irqs_back
     echo "no hosted x86_64 system is running"
@@ -173,6 +189,7 @@ if [ "${1:-}" = "stop" ]; then
   if [ -d /sys/module/xnu ]; then
     e=$(sudo rmmod xnu 2>&1) || [ ! -d /sys/module/xnu ] || { echo "$e" >&2; exit 1; }
   fi
+  sudo systemctl stop xnudrmd 2>/dev/null || true
   cpuidle_back
   irqs_back
   echo "hosted x86_64 system stopped"
@@ -239,7 +256,9 @@ fi
 
 # Move Linux device IRQs off XNU's CPUs (0..CPUS-1) and disable deep C-states on them
 NCPU=$(nproc --all)
+HOSTCPUS=""
 if [ "$NCPU" -gt "$CPUS" ]; then
+  HOSTCPUS="${CPUS}-$((NCPU - 1))"
   MASK=$(python3 -c "
 m = ((1 << $NCPU) - 1) & ~((1 << $CPUS) - 1)
 h = format(m, 'x')
@@ -260,6 +279,41 @@ for c in $(seq 0 $((CPUS - 1))); do
     [ -e "$f" ] && echo 1 | sudo tee "$f" >/dev/null 2>&1 || true
   done
 done
+
+# Start xm2v-relay on /dev/xnu-hostcall BEFORE insmod xnu.ko when GPU=remote
+sudo systemctl stop xnudrmd 2>/dev/null || true
+sudo systemctl reset-failed xnudrmd 2>/dev/null || true
+if [ "$GPU" = "remote" ]; then
+  : "${GPU_REMOTE:?GPU=remote needs GPU_REMOTE=host:port (the machine running xm2v-server)}"
+  bash gpu/xnu-m2v-remote/build.sh relay
+  sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
+    "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" "${GPU_REMOTE%:*}" "${GPU_REMOTE##*:}"
+  DRM_READY=0
+  DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
+  for _ in $(seq 1 50); do
+    if [ -n "$DRM_INV" ] && sudo journalctl _SYSTEMD_INVOCATION_ID="$DRM_INV" -q --no-pager 2>/dev/null | grep -q "xm2v-relay: serving"; then
+      DRM_READY=1
+      break
+    fi
+    DRM_STATE=$(systemctl show -p ActiveState --value xnudrmd 2>/dev/null || true)
+    [ "$DRM_STATE" = "active" ] || [ "$DRM_STATE" = "activating" ] || break
+    sleep 0.1
+  done
+  if [ "$DRM_READY" != 1 ]; then
+    echo "gpu: xm2v-relay did not start (journalctl -u xnudrmd)" >&2
+    sudo systemctl stop xnudrmd 2>/dev/null || true
+    cpuidle_back
+    irqs_back
+    exit 1
+  fi
+  echo "gpu: remote renderer $GPU_REMOTE (xm2v-relay: journalctl -u xnudrmd)"
+  BOOT_ARGS="$BOOT_ARGS xm2v-remote=1"
+elif [ "$GPU" != "off" ]; then
+  echo "x86-boot: unsupported GPU=$GPU (use off or remote)" >&2
+  cpuidle_back
+  irqs_back
+  exit 1
+fi
 
 DISK_ARG=""
 [ -n "$DATA_DISK" ] && DISK_ARG="disk=$DATA_DISK"
@@ -283,6 +337,7 @@ sleep 3
 if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; then
   echo "xnu.ko failed to load: $(cat /var/tmp/xnu-x86-insmod.log)" >&2
   sudo dmesg | grep -a "fki: xnu:" | tail -5 >&2 || true
+  sudo systemctl stop xnudrmd 2>/dev/null || true
   cpuidle_back
   irqs_back
   exit 1
@@ -302,6 +357,7 @@ collect() {
   if [ -d /sys/module/xnu ]; then
     sudo rmmod xnu 2>/dev/null || [ ! -d /sys/module/xnu ] || echo "xnu.ko did not unload" >&2
   fi
+  sudo systemctl stop xnudrmd 2>/dev/null || true
   cpuidle_back
   irqs_back
   sudo mkdir -p "$LOGDIR"
