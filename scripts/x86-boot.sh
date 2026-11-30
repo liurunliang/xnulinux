@@ -451,8 +451,14 @@ if [ "${1:-}" = "stop" ]; then
     echo "no hosted x86_64 system is running"
     exit 0
   fi
-  [ -w "$CONSOLE_IN" ] && printf 'sync\n' >> "$CONSOLE_IN" && sleep 2
-  if [ -e /sys/module/xnu/parameters/stop_run ]; then
+  if [ -w "$CONSOLE_IN" ]; then
+    printf 'sync; halt -q\n' >> "$CONSOLE_IN"
+    for _ in $(seq 1 25); do
+      pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break
+      sleep 0.2
+    done
+  fi
+  if pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ -e /sys/module/xnu/parameters/stop_run ]; then
     echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
   fi
   for _ in $(seq 1 300); do
@@ -529,16 +535,32 @@ if [ "$NET" != "off" ]; then
 fi
 
 # Host communication files (world-readable FB / writable input so unprivileged xnu-viewer.py works)
-sudo truncate -s 0 "$CONSOLE_IN" "$INPUT_IN" "$FB_DUMP"
-sudo chmod 0666 "$CONSOLE_IN" "$INPUT_IN"
+sudo truncate -s 0 "$CONSOLE_IN" "$INPUT_IN" "$FB_DUMP" /var/tmp/xnu-x86-insmod.log
+sudo chmod 0666 "$CONSOLE_IN" "$INPUT_IN" /var/tmp/xnu-x86-insmod.log
 sudo chmod 0644 "$FB_DUMP"
 [ -f "$KEYSTORE" ] || sudo truncate -s 1M "$KEYSTORE"
 
-# Pre-flight HFS+ dirty-bit check so an abrupt reset never blocks macOS root mount
+# Pre-flight HFS+ dirty-bit check so an abrupt reset never blocks macOS root mount.
+# Note: Linux fsck.hfsplus -n exits 0 even when kHFSVolumeUnmountedBit (bit 8) is
+# clear, whereas XNU's hfs_mounthfsplus refuses dirty non-journaled volumes.
+hfs_is_dirty() {
+  python3 -c '
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    f.seek(1024)
+    hdr = f.read(8)
+if len(hdr) == 8:
+    sig, _ver, attrs = struct.unpack(">2sHI", hdr)
+    if sig == b"H+" and (((attrs & 0x100) == 0) or ((attrs & 0x800) != 0)):
+        sys.exit(0)
+sys.exit(1)
+' "$1" 2>/dev/null
+}
+
 if [ "$FSCK_AUTO" = "1" ]; then
   FSCK_BIN=$(command -v fsck.hfsplus || true)
   [ -n "$FSCK_BIN" ] || [ ! -x "$ROOT/build/tools/root/usr/sbin/fsck.hfsplus" ] || FSCK_BIN="$ROOT/build/tools/root/usr/sbin/fsck.hfsplus"
-  if [ -n "$FSCK_BIN" ] && ! "$FSCK_BIN" -n "$ROOTFS" >/dev/null 2>&1; then
+  if [ -n "$FSCK_BIN" ] && { hfs_is_dirty "$ROOTFS" || ! "$FSCK_BIN" -n "$ROOTFS" >/dev/null 2>&1; }; then
     echo "=== Repairing dirty HFS+ rootfs ($ROOTFS) with $(basename "$FSCK_BIN") -fy ==="
     "$FSCK_BIN" -fy "$ROOTFS" >/dev/null 2>&1 || true
   fi

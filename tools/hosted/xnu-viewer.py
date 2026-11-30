@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Live Linux desktop viewer for hosted macOS (fb_dump + seqlock -> GTK3/Cairo, mouse/keys -> input_in).
+"""Live Linux desktop viewer for hosted macOS (fb_dump + seqlock -> GTK3, mouse/keys -> input_in).
+
+Uses Cairo directly when python3-gi-cairo is installed, and automatically falls
+back to GdkPixbuf + Gtk.Image so the viewer works on stock Debian/Ubuntu GTK3
+installations without python3-gi-cairo.
 
 Usage:
     tools/hosted/xnu-viewer.py [--fb /dev/shm/xnu-x86-fb.raw] [--input /var/tmp/xnu-x86-input]
@@ -12,11 +16,20 @@ import os
 import struct
 import sys
 
-import cairo
 import gi
 
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
+
+try:
+    import cairo
+    import gi._gi_cairo  # noqa: F401
+    HAVE_GI_CAIRO = True
+except ImportError:
+    cairo = None
+    HAVE_GI_CAIRO = False
 
 EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
 BTN_MAP = {1: 0x110, 2: 0x112, 3: 0x111}  # left, middle, right
@@ -31,8 +44,14 @@ class XnuViewer(Gtk.Window):
         self.fb_h = height
         self.fb_bytes = width * height * 4
         self.frame_buf = bytearray(self.fb_bytes)
-        self.surface = cairo.ImageSurface.create_for_data(
-            self.frame_buf, cairo.FORMAT_RGB24, width, height, width * 4
+        self.rgb_buf = None if HAVE_GI_CAIRO else bytearray(width * height * 3)
+        self.last_raw = None
+        self.surface = (
+            cairo.ImageSurface.create_for_data(
+                self.frame_buf, cairo.FORMAT_RGB24, width, height, width * 4
+            )
+            if HAVE_GI_CAIRO
+            else None
         )
         self.last_seq = -1
         self.fb_fd = None
@@ -43,9 +62,7 @@ class XnuViewer(Gtk.Window):
         self.in_warned = False
 
         self.set_default_size(width, height)
-        self.area = Gtk.DrawingArea()
-        self.area.set_can_focus(True)
-        self.area.add_events(
+        event_mask = (
             Gdk.EventMask.POINTER_MOTION_MASK
             | Gdk.EventMask.BUTTON_PRESS_MASK
             | Gdk.EventMask.BUTTON_RELEASE_MASK
@@ -54,15 +71,27 @@ class XnuViewer(Gtk.Window):
             | Gdk.EventMask.KEY_PRESS_MASK
             | Gdk.EventMask.KEY_RELEASE_MASK
         )
-        self.area.connect("draw", self.on_draw)
-        self.area.connect("motion-notify-event", self.on_motion)
-        self.area.connect("button-press-event", self.on_button)
-        self.area.connect("button-release-event", self.on_button)
-        self.area.connect("scroll-event", self.on_scroll)
+        if HAVE_GI_CAIRO:
+            self.area = Gtk.DrawingArea()
+            self.area.connect("draw", self.on_draw)
+            self.image = None
+            target = self.area
+        else:
+            self.area = Gtk.EventBox()
+            self.image = Gtk.Image()
+            self.area.add(self.image)
+            target = self.area
+
+        target.set_can_focus(True)
+        target.add_events(event_mask)
+        target.connect("motion-notify-event", self.on_motion)
+        target.connect("button-press-event", self.on_button)
+        target.connect("button-release-event", self.on_button)
+        target.connect("scroll-event", self.on_scroll)
         self.connect("key-press-event", self.on_key, 1)
         self.connect("key-release-event", self.on_key, 0)
         self.connect("destroy", self.on_destroy)
-        self.add(self.area)
+        self.add(target)
 
         self.open_input()
         self.poll_frame()
@@ -118,7 +147,35 @@ class XnuViewer(Gtk.Window):
         self.fb_mm_size = st.st_size
         self.fb_ino = st.st_ino
         self.last_seq = -1
+        self.last_raw = None
         return True
+
+    def present_frame(self):
+        if HAVE_GI_CAIRO:
+            self.surface.mark_dirty()
+            self.area.queue_draw()
+            return
+        raw = bytes(self.frame_buf)
+        if raw == self.last_raw:
+            return
+        self.last_raw = raw
+        rgb = self.rgb_buf
+        rgb[0::3] = raw[2::4]
+        rgb[1::3] = raw[1::4]
+        rgb[2::3] = raw[0::4]
+        pb = GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(bytes(rgb)),
+            GdkPixbuf.Colorspace.RGB,
+            False,
+            8,
+            self.fb_w,
+            self.fb_h,
+            self.fb_w * 3,
+        )
+        alloc = self.area.get_allocation()
+        if alloc.width > 1 and alloc.height > 1 and (alloc.width != self.fb_w or alloc.height != self.fb_h):
+            pb = pb.scale_simple(alloc.width, alloc.height, GdkPixbuf.InterpType.BILINEAR)
+        self.image.set_from_pixbuf(pb)
 
     def poll_frame(self):
         if not self.ensure_fb():
@@ -135,13 +192,11 @@ class XnuViewer(Gtk.Window):
                 s2 = struct.unpack_from("<Q", self.fb_mm, self.fb_bytes)[0]
                 if s1 == s2:
                     self.last_seq = s2
-                    self.surface.mark_dirty()
-                    self.area.queue_draw()
+                    self.present_frame()
                     return True
             return True
         self.frame_buf[:] = self.fb_mm[: self.fb_bytes]
-        self.surface.mark_dirty()
-        self.area.queue_draw()
+        self.present_frame()
         return True
 
     def scale_coords(self, x, y):
