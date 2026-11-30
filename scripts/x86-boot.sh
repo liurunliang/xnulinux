@@ -11,6 +11,7 @@
 # Usage:
 #   scripts/x86-boot.sh check        dry-run host & artifact check (no sudo needed)
 #   scripts/x86-boot.sh install-grub add a standalone GRUB entry + /etc/xnulinux-x86.conf (leaves default entry untouched)
+#   scripts/x86-boot.sh boot-once    arm one-shot GRUB next_entry for the xnulinux entry (next reboot only)
 #   scripts/x86-boot.sh remove-grub  remove the standalone GRUB entry + /etc/xnulinux-x86.conf
 #   scripts/x86-boot.sh              build, sign (if Secure Boot), load, and boot hosted macOS (detached)
 #   scripts/x86-boot.sh --wait       boot and wait until halt/stop/panic (logs to /var/log/xnulinux/)
@@ -237,13 +238,30 @@ EOF
   fi
   echo ""
   echo "=== Standalone GRUB entry installed (default Debian entry untouched) ==="
-  echo "  1. Reboot and choose: Debian GNU/Linux (xnulinux x86_64, Linux $kver)"
+  echo "  1. Arm one-shot boot (next reboot only; auto-reverts to default Debian after):"
+  echo "       scripts/x86-boot.sh boot-once && sudo reboot"
+  echo "     (Or select 'Debian GNU/Linux (xnulinux x86_64, Linux $kver)' manually in GRUB.)"
   echo "  2. After reboot, verify with: scripts/x86-boot.sh check"
   echo "  3. Boot macOS 26.7.3 natively: scripts/x86-boot.sh"
   echo "  4. To remove this entry later: scripts/x86-boot.sh remove-grub"
 }
 
+boot_once() {
+  local kver entry_id
+  kver=$(uname -r)
+  entry_id="xnulinux-x86_64-$kver"
+  sudo grep -qF "'$entry_id'" /boot/grub/grub.cfg || {
+    echo "x86-boot: GRUB entry '$entry_id' not found in /boot/grub/grub.cfg (run 'scripts/x86-boot.sh install-grub' first)" >&2
+    exit 1
+  }
+  sudo /usr/sbin/grub-reboot "$entry_id"
+  echo "Armed one-shot GRUB boot entry:"
+  grub-editenv /boot/grub/grubenv list
+  echo "Next reboot will boot '$entry_id' once, then automatically revert to default Debian."
+}
+
 remove_grub() {
+  sudo /usr/sbin/grub-reboot "" 2>/dev/null || true
   sudo rm -f /etc/grub.d/42_xnulinux /etc/xnulinux-x86.conf
   sudo update-grub
   echo "Removed /etc/grub.d/42_xnulinux and /etc/xnulinux-x86.conf"
@@ -345,6 +363,11 @@ fi
 
 if [ "${1:-}" = "install-grub" ]; then
   install_grub
+  exit $?
+fi
+
+if [ "${1:-}" = "boot-once" ]; then
+  boot_once
   exit $?
 fi
 
