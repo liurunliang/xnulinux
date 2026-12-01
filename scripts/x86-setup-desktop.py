@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Configure a writable macOS 26.x Intel HFS+ rootfs for full desktop boot (M6),
+"""Configure a writable macOS 26.x Intel HFS+ rootfs for desktop boot,
 with zero sudo and zero macOS machine required.
 
 Uses a 1-shot QEMU KVM Linux helper (hfsplus.ko + 9p) to:
@@ -13,20 +13,22 @@ Uses a 1-shot QEMU KVM Linux helper (hfsplus.ko + 9p) to:
   3. Apply the small overlay tar into the HFS+ rootfs and verify with fsck.hfsplus -n.
 """
 import argparse
-import hashlib
 import io
 import lzma
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import time
-import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/hosted"))
+
+from gui_user import account_files
 
 DISABLED_DESKTOP_DAEMONS = [
     # Hardware/firmware services absent on hosted x86_64
@@ -42,8 +44,6 @@ DISABLED_DESKTOP_DAEMONS = [
     "com.apple.airportd",
     "com.apple.wifid",
     "com.apple.backupd",
-    "com.apple.metadata.mds",
-    "com.apple.Spotlight",
     "com.apple.SoftwareUpdateNotificationManager",
     "com.apple.InstallerProgress",
     "com.apple.AirPlayXPCHelper",
@@ -160,79 +160,29 @@ poweroff -f
     return res.stdout
 
 
-def build_desktop_overlay(out_tar: Path, share_dir: Path, bundle_dir: Path, user: str, pw: str, uid: int):
-    # Read real admin.plist, staff.plist, SystemVersion.plist copied from macos26-root.hfs
+def build_desktop_overlay(
+    out_tar: Path, share_dir: Path, bundle_dir: Path, user: str, pw: str, uid: int, enable_spotlight: bool = False,
+):
+    # Read the existing preferences and the installed macOS version from the image.
     sv = plistlib.loads((share_dir / "SystemVersion.plist").read_bytes())
     ver, build = sv["ProductVersion"], sv["ProductBuildVersion"]
     print(f"  Target macOS: {ver} ({build})")
 
-    salt, iters = os.urandom(32), 45000
-    shadow = plistlib.dumps(
-        {"SALTED-SHA512-PBKDF2": {
-            "entropy": hashlib.pbkdf2_hmac("sha512", pw.encode(), salt, iters, 128),
-            "iterations": iters,
-            "salt": salt,
-        }},
-        fmt=plistlib.FMT_BINARY,
-    )
-    guid = str(uuid.uuid5(uuid.NAMESPACE_DNS, "xnulinux.user." + user)).upper()
-    user_plist = plistlib.dumps({
-        "name": [user], "uid": [str(uid)], "gid": ["20"],
-        "home": ["/Users/" + user], "shell": ["/bin/zsh"], "realname": [user],
-        "generateduid": [guid], "passwd": ["********"],
-        "authentication_authority": [";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
-        "ShadowHashData": [shadow],
-    }, fmt=plistlib.FMT_BINARY)
+    home = f"Users/{user}"
+    user_preferences = f"{home}/Library/Preferences"
 
-    def patch_group(fname: str, gname: str, gid: int, gguid: str) -> bytes:
-        p = share_dir / fname
-        g = plistlib.loads(p.read_bytes()) if p.exists() else {"name": [gname], "gid": [str(gid)], "generateduid": [gguid]}
-        g["users"] = sorted(set(g.get("users", [])) | {user})
-        g["groupmembers"] = sorted(set(g.get("groupmembers", [])) | {guid})
-        return plistlib.dumps(g, fmt=plistlib.FMT_BINARY)
+    def read_plist(relative_path):
+        name = Path(relative_path).name
+        if relative_path.startswith(user_preferences + "/"):
+            name = "user-" + name
+        path = share_dir / name
+        return plistlib.loads(path.read_bytes()) if path.exists() else {}
 
-    admin_plist = patch_group("admin.plist", "admin", 80, "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000050")
-    staff_plist = patch_group("staff.plist", "staff", 20, "ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000014")
-
-    # /etc/kcpassword (loginwindow auto-login XOR key)
-    key = bytes([0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F])
-    raw_pw = pw.encode() + b"\x00"
-    raw_pw += b"\x00" * (-len(raw_pw) % 12)
-    kcpassword = bytes(c ^ key[i % len(key)] for i, c in enumerate(raw_pw))
-
-    lw_sys_path = share_dir / "com.apple.loginwindow.plist"
-    lw_sys = plistlib.loads(lw_sys_path.read_bytes()) if lw_sys_path.exists() else {}
-    lw_sys.update({"autoLoginUser": user, "autoLoginUserUID": uid, "GuestEnabled": False})
-    lw_sys_bytes = plistlib.dumps(lw_sys, fmt=plistlib.FMT_BINARY)
-
-    seen = {k: True for k in [
-        "DidSeeCloudSetup", "DidSeePrivacy", "DidSeeSiriSetup", "DidSeeTouchIDSetup", "DidSeeScreenTime",
-        "DidSeeAppearanceSetup", "DidSeeAccessibility", "DidSeeActivationLock", "DidSeeTermsOfAddress",
-        "DidSeeIntelligence", "DidSeeApplePaySetup", "DidSeeAvatarSetup", "DidSeeiCloudLoginForStorageServices",
-        "DidSeeSyncSetup", "DidSeeSyncSetup2", "DidSeeTrueTonePrivacy", "DidSeeWalletSetup",
-        "SkipFirstLoginOptimization",
-    ]}
-    seen.update({k: ver for k in [
-        "LastSeenCloudProductVersion", "LastSeenDiagnosticsProductVersion", "LastSeenSiriProductVersion",
-        "LastSeenGlassTintUpsellProductVersion", "LastSeenIntelligenceProductVersion", "LastSeenSyncProductVersion",
-        "LastSeeniCloudStorageServicesProductVersion", "LastSeenAgeRangeSelectionProductVersion",
-        "LastPreLoginTasksPerformedVersion", "PreviousSystemVersion", "InitialSetupProductVersion",
-        "LastLaunchedMiniBuddyForStorageServicesVersion",
-    ]})
-    seen.update({k: build for k in [
-        "LastSeenBuddyBuildVersion", "LastPreLoginTasksPerformedBuild",
-        "PreviousBuildVersion", "InitialSetupBuildVersion",
-    ]})
-    seen.update({
-        "MiniBuddyLaunchReason": 0, "MiniBuddyShouldLaunchToResumeSetup": False,
-        "LastPrivacyBundleVersion": "2", "selectedFDEEscrowType": "DeclinedFDE",
-        "InitialAccountOnMac": False,
-    })
-    setup_assistant_bytes = plistlib.dumps(seen, fmt=plistlib.FMT_BINARY)
-    user_lw_bytes = plistlib.dumps({"MiniBuddyLaunch": False}, fmt=plistlib.FMT_BINARY)
-    global_prefs_bytes = plistlib.dumps({"WebKit2GPUProcessForDOMRendering": True}, fmt=plistlib.FMT_BINARY)
-
-    disabled_bytes = plistlib.dumps({label: True for label in DISABLED_DESKTOP_DAEMONS})
+    disabled = read_plist("disabled.plist")
+    disabled.update({label: True for label in DISABLED_DESKTOP_DAEMONS})
+    for label in ("com.apple.metadata.mds", "com.apple.Spotlight"):
+        disabled[label] = False if enable_spotlight else disabled.get(label, True)
+    disabled_bytes = plistlib.dumps(disabled)
     awake_bytes = plistlib.dumps({
         "Label": "xnulinux.awake", "RunAtLoad": True,
         "ProgramArguments": ["/usr/bin/pmset", "-a", "displaysleep", "0", "sleep", "0", "disksleep", "0"],
@@ -243,9 +193,61 @@ def build_desktop_overlay(out_tar: Path, share_dir: Path, bundle_dir: Path, user
         "ProcessType": "Interactive",
         "ThrottleInterval": 2,
         "KeepAlive": {"SuccessfulExit": False},
-        "ProgramArguments": ["/Library/Application Support/xnulinux/xnu-desktop"],
+        "ProgramArguments": ["/Library/Application Support/xnulinux/xnu-desktop", "--user", user],
         "StandardOutPath": "/var/log/xnulinux-desktop.log",
         "StandardErrorPath": "/var/log/xnulinux-desktop.log",
+    })
+    # On-demand real macOS desktop MachServices needed by Finder, Terminal,
+    # TextEdit, Preview, etc. when loginwindow does not bootstrap gui/501:
+    #   - pboard: system clipboard (pbcopy/pbpaste/NSPasteboard Cmd+C/Cmd+V)
+    #   - ThumbnailsAgent + quicklookd: real colorful Finder app/file icons & Quick Look
+    #   - WindowManager: macOS window management MachServices
+    pboard_plist_bytes = plistlib.dumps({
+        "Label": "xnulinux.pboard",
+        "POSIXSpawnType": "Interactive",
+        "ProgramArguments": ["/usr/libexec/pboard"],
+        "MachServices": {
+            "com.apple.pasteboard.1": True,
+            "com.apple.coreservices.uauseractivitypasteboardclient.xpc": True,
+        },
+    })
+    thumbnails_plist_bytes = plistlib.dumps({
+        "Label": "xnulinux.thumbnails",
+        "POSIXSpawnType": "Adaptive",
+        "Program": "/System/Library/Frameworks/QuickLookThumbnailing.framework/Support/com.apple.quicklook.ThumbnailsAgent",
+        "MachServices": {
+            "com.apple.quicklook.ThumbnailsAgent": True,
+            "com.apple.quicklook.ThumbnailsAgent.CacheDelete": True,
+        },
+    })
+    quicklook_plist_bytes = plistlib.dumps({
+        "Label": "xnulinux.quicklook",
+        "POSIXSpawnType": "Adaptive",
+        "ProgramArguments": [
+            "/System/Library/Frameworks/QuickLook.framework/Resources/quicklookd.app/Contents/MacOS/quicklookd",
+        ],
+        "MachServices": {
+            "com.apple.quicklook": True,
+            "com.apple.quicklookd.xpc": True,
+        },
+        "WorkingDirectory": "/tmp",
+    })
+    windowmanager_plist_bytes = plistlib.dumps({
+        "Label": "xnulinux.windowmanager",
+        "POSIXSpawnType": "App",
+        "Program": "/System/Library/CoreServices/WindowManager.app/Contents/MacOS/WindowManager",
+        "EnvironmentVariables": {
+            "HOME": f"/Users/{user}",
+            "USER": user,
+            "LOGNAME": user,
+            "DYLD_INSERT_LIBRARIES": "/Library/Application Support/xnulinux/libxnu_prelogin_win.dylib",
+        },
+        "MachServices": {
+            "com.apple.windowmanager.dragserver": True,
+            "com.apple.windowmanager.external": True,
+            "com.apple.windowmanager.server": True,
+        },
+        "ThrottleInterval": 2,
     })
     nosaver_bytes = plistlib.dumps({
         "Label": "xnulinux.nosaver", "RunAtLoad": True, "LimitLoadToSessionType": "Aqua",
@@ -255,22 +257,14 @@ def build_desktop_overlay(out_tar: Path, share_dir: Path, bundle_dir: Path, user
     sysctl_bytes = b"kern.memorystatus_highwater_enabled=0\n"
 
     with tarfile.open(out_tar, "w", format=tarfile.GNU_FORMAT) as tf:
-        # User & groups
-        add_tar_bytes(tf, f"private/var/db/dslocal/nodes/Default/users/{user}.plist", user_plist, 0o600)
-        add_tar_bytes(tf, "private/var/db/dslocal/nodes/Default/groups/admin.plist", admin_plist, 0o600)
-        add_tar_bytes(tf, "private/var/db/dslocal/nodes/Default/groups/staff.plist", staff_plist, 0o600)
-        add_tar_bytes(tf, "private/etc/kcpassword", kcpassword, 0o600)
-        add_tar_bytes(tf, "Library/Preferences/com.apple.loginwindow.plist", lw_sys_bytes, 0o644)
-        add_tar_bytes(tf, "private/var/db/.AppleSetupDone", b"", 0o644)
-
-        # User home preferences (owned by uid:20)
-        add_tar_dir(tf, f"Users/{user}", 0o755, uid, 20)
-        add_tar_dir(tf, f"Users/{user}/Library", 0o700, uid, 20)
-        add_tar_dir(tf, f"Users/{user}/Library/Preferences", 0o700, uid, 20)
-        add_tar_bytes(tf, f"Users/{user}/Library/Preferences/com.apple.SetupAssistant.plist", setup_assistant_bytes, 0o644, uid, 20)
-        add_tar_bytes(tf, f"Users/{user}/Library/Preferences/com.apple.loginwindow.plist", user_lw_bytes, 0o600, uid, 20)
-        add_tar_bytes(tf, f"Users/{user}/Library/Preferences/.GlobalPreferences.plist", global_prefs_bytes, 0o600, uid, 20)
-        add_tar_bytes(tf, f"Users/{user}/.skipbuddy", b"", 0o644, uid, 20)
+        add_tar_dir(tf, home, 0o755, uid, 20)
+        add_tar_dir(tf, f"{home}/Library", 0o700, uid, 20)
+        add_tar_dir(tf, user_preferences, 0o700, uid, 20)
+        for path, data, mode in account_files(read_plist, user, pw, uid, ver, build):
+            if path.startswith(home + "/"):
+                add_tar_bytes(tf, path, data, mode, uid, 20)
+            else:
+                add_tar_bytes(tf, path, data, mode)
 
         # System desktop jobs & launchd disabled list (WindowServer/loginwindow/ScreenSharing enabled)
         add_tar_dir(tf, "Library/LaunchAgents", 0o755)
@@ -304,17 +298,24 @@ def build_desktop_overlay(out_tar: Path, share_dir: Path, bundle_dir: Path, user
                 add_tar_bytes(tf, "Library/Application Support/xnulinux/libxnu_prelogin_win.dylib",
                               prelogin_dylib.read_bytes(), 0o755)
             add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.desktop.plist", desktop_plist_bytes, 0o644)
+            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.pboard.plist", pboard_plist_bytes, 0o644)
+            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.thumbnails.plist", thumbnails_plist_bytes, 0o644)
+            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.quicklook.plist", quicklook_plist_bytes, 0o644)
+            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.windowmanager.plist", windowmanager_plist_bytes, 0o644)
             print(f"  Staged desktop shell: {desktop_bin} -> /Library/Application Support/xnulinux/xnu-desktop")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Configure macOS 26.x Intel HFS+ rootfs for M6 desktop")
+    ap = argparse.ArgumentParser(description="Configure macOS 26.x Intel HFS+ rootfs for desktop boot")
     ap.add_argument("--hfs", default=str(ROOT / "build/macos26-intel/macos26-root.hfs"))
     ap.add_argument("--bundle", default=str(ROOT / "build/macos26-intel/XnuCpuMetal.bundle"))
     ap.add_argument("--user", default="xnu")
     ap.add_argument("--password", default="xnulinux")
     ap.add_argument("--uid", type=int, default=501)
+    ap.add_argument("--enable-spotlight", action="store_true", help="Enable the guest metadata indexer and Spotlight jobs")
     args = ap.parse_args()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", args.user) or not 1 <= args.uid <= 2**31 - 1:
+        ap.error("--user must be a local account name and --uid must be a positive user ID")
 
     hfs_img = Path(args.hfs).resolve()
     bundle_dir = Path(args.bundle).resolve()
@@ -337,12 +338,20 @@ cp /mnt/System/Library/CoreServices/SystemVersion.plist /share/SystemVersion.pli
 cp /mnt/private/var/db/dslocal/nodes/Default/groups/admin.plist /share/admin.plist 2>/dev/null || true
 cp /mnt/private/var/db/dslocal/nodes/Default/groups/staff.plist /share/staff.plist 2>/dev/null || true
 cp /mnt/Library/Preferences/com.apple.loginwindow.plist /share/com.apple.loginwindow.plist 2>/dev/null || true
-mkdir -p /mnt/Users/{args.user}
-for sub in Non_localized English.lproj; do
-  if [ -d "/mnt/Library/User Template/$sub" ]; then
-    cp -a "/mnt/Library/User Template/$sub/." "/mnt/Users/{args.user}/"
-  fi
+cp /mnt/private/var/db/com.apple.xpc.launchd/disabled.plist /share/disabled.plist 2>/dev/null || true
+for name in com.apple.loginwindow.plist .GlobalPreferences.plist; do
+  cp "/mnt/Users/{args.user}/Library/Preferences/$name" "/share/user-$name" 2>/dev/null || true
 done
+if [ ! -d /mnt/Users/{args.user} ]; then
+  mkdir -p /mnt/Users/{args.user}
+  for sub in Non_localized English.lproj; do
+    if [ -d "/mnt/System/Library/User Template/$sub" ]; then
+      cp -a "/mnt/System/Library/User Template/$sub/." "/mnt/Users/{args.user}/"
+    elif [ -d "/mnt/Library/User Template/$sub" ]; then
+      cp -a "/mnt/Library/User Template/$sub/." "/mnt/Users/{args.user}/"
+    fi
+  done
+fi
 chown -R {args.uid}:20 /mnt/Users/{args.user}
 chmod 0755 /mnt/Users/{args.user}
 rm -rf /mnt/Library/GPUBundles/XnuCpuMetal.bundle
@@ -350,7 +359,7 @@ rm -rf /mnt/Library/GPUBundles/XnuCpuMetal.bundle
 
     print("=== [2/3] Building desktop overlay tar (gui-user + XnuCpuMetal.bundle + WindowServer enabled) ===")
     overlay_tar = work / "desktop-overlay.tar"
-    build_desktop_overlay(overlay_tar, share, bundle_dir, args.user, args.password, args.uid)
+    build_desktop_overlay(overlay_tar, share, bundle_dir, args.user, args.password, args.uid, args.enable_spotlight)
 
     print("=== [3/3] Extracting desktop overlay into HFS+ rootfs ===")
     run_hfs_vm(work, hfs_img, share, f"""

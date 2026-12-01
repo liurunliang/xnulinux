@@ -12,10 +12,12 @@ sandbox_repo
 P=$T/repo; R=$T/root; export R
 mkdir -p "$P/fki-ko" "$P/xnu-ko" "$P/gpu/xnu-drm"
 echo 'echo "vm-net-up: stand-in"' > "$P/scripts/vm-net-up.sh"
-for s in xnulinux-boot.sh install-service.sh; do	# the system paths, under $R
+for s in xnulinux-boot.sh x86-boot.sh install-service.sh; do	# the system paths, under $R
   sed -e "s|/sys/module|$R/sys/module|g" -e "s|/sys/devices/system/cpu|$R/sys/devices/system/cpu|g" -e "s|/proc/irq|$R/proc/irq|g" \
     -e "s|/proc/sys/vm|$R/proc/sys/vm|g" -e "s|/run/xnu-irq-affinity|$R/run/xnu-irq-affinity|g" -e "s|/etc/|$R/etc/|g" \
     -e "s|/var/tmp|$R/var/tmp|g" -e "s|/var/log/xnulinux|$R/var/log/xnulinux|g" -e "s|/dev/dri|$R/dev/dri|g" \
+    -e "s|/proc/cmdline|$R/proc/cmdline|g" -e "s|/lib/firmware/xnu|$R/lib/firmware/xnu|g" -e "s|/run/xnu-x86-|$R/run/xnu-x86-|g" \
+    -e '/^export PATH="\/usr\/sbin:\/sbin:\$PATH"$/d' \
     "$REPO/scripts/$s" > "$P/scripts/$s"
 done
 
@@ -83,6 +85,7 @@ while :; do
   if [ -n "${after:-}" ] && [ $((SECONDS - s)) -ge "$after" ]; then
     case $how in
     halt) klog "fki: xnu: the hosted system halted: run ended";;
+    restart) klog "fki: xnu: hosted system asked for restart: run ended";;
     panic) klog "fki: xnu: XNU panic:"; klog "fki: panic(cpu 0 caller 0xfffffe0000000000): stand-in";;
     longpanic) klog "fki: xnu: XNU panic:"	# and a long log after it
       seq 1 50000 | sed 's/^/[0.000000] host kernel: fki: xnu: monitor line /' >> "$T/klog";;
@@ -171,6 +174,10 @@ check '... and with the default one where there is no such unit (and the start g
   [ "$(grep -c '^insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 11 ]
 
 # ---- the installer
+stub uname <<'EOF'
+[ "$1" != -m ] || { echo "${TEST_ARCH:-aarch64}"; exit 0; }
+PATH=${PATH#*:} exec uname "$@"
+EOF
 host; : > "$T/sudo-asks"
 /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?
 check "install-service.sh, a user whose sudo asks for a password: refused, with the rule to add" [ $s = 1 -a "$(grep -c 'NOPASSWD' "$T/out")" != 0 ]
@@ -179,5 +186,25 @@ rm "$T/sudo-asks"; /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=
 check 'install-service.sh with sudo that does not ask: the unit is written' [ $s = 0 -a -s "$R/etc/systemd/system/xnulinux.service" ]
 check "... and it wants fki's boot unit, it does not require it (a failed load there must not keep the service down)" \
   [ "$(grep -c '^Wants=.*xnulinux-fki.service' "$R/etc/systemd/system/xnulinux.service")$(grep -c '^Requires=' "$R/etc/systemd/system/xnulinux.service")" = 10 ]
+
+# ---- x86 lifecycle results consumed by the same systemd service
+x86_boot() {
+  TEST_ARCH=x86_64 NET=off GPU=off FSCK_AUTO=0 SIGN_MODULES=0 FB_DUMP="$R/var/tmp/x86-fb.raw" \
+    /bin/bash "$P/scripts/x86-boot.sh" --wait > "$T/out" 2>&1
+}
+x86_host() {
+  host "$1"
+  printf 'nokaslr no5lvl ibt=off pti=off memmap=2048M$0x120000000\n' > "$R/proc/cmdline"
+  mkdir -p "$P/build/macos26-intel"
+  touch "$P/build/macos26-intel/"{kc-x86_64.bin,macos26-root.hfs,macos26-os.tc}
+}
+x86_host 'restart 1'; x86_boot; s=$?
+[ $s = 4 ] || cat "$T/out" >&2
+check 'x86 --wait requests a service restart on guest reboot' [ $s = 4 -a ! -d "$R/sys/module/xnu" ]
+check 'x86 keeps the guest reboot log' grep -q 'hosted system asked for restart' "$R"/var/log/xnulinux/x86-run-*.log
+x86_host noload; x86_boot; s=$?
+[ $s = 3 ] || cat "$T/out" >&2
+check 'x86 --wait reports an early module failure and keeps its log' [ $s = 3 ]
+check 'x86 records the early insmod error' grep -q 'Unknown symbol in module' "$R"/var/log/xnulinux/x86-run-*.log
 pkill -f "$T/bin/insmod" 2>/dev/null
 finish

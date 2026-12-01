@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: APSL-2.0
+# Match stock macOS 26.7.3 XNU's work_interval_ctl() privilege rules for
+# WORK_INTERVAL_OPERATION_CREATE2: allow WORK_INTERVAL_TYPE_CA_CLIENT (used by
+# AppKit PerfRegulatorStart on scroll/animation) and GROUP intervals with
+# WORK_INTERVAL_FLAG_UNRESTRICTED (DEFAULT, COREAUDIO, CA_CLIENT) without
+# requiring PRIV_WORK_INTERVAL, preventing AppKit scroll-wheel SIGABRTs.
+
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index b544bf3..0cf0ecc 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -68,8 +68,25 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 			return error;
+ 		}
+ 
+-		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
+-			return error;
++		/*
++		 * Match stock macOS 26.7.3 XNU: WORK_INTERVAL_TYPE_CA_CLIENT (used by
++		 * AppKit PerfRegulatorStart on scroll/animation) and GROUP intervals
++		 * marked WORK_INTERVAL_FLAG_UNRESTRICTED of type DEFAULT, COREAUDIO,
++		 * or CA_CLIENT do not require the PRIV_WORK_INTERVAL entitlement.
++		 */
++		uint32_t wi_flags = create_params.wicp_create_flags;
++		uint32_t wi_type = wi_flags & WORK_INTERVAL_TYPE_MASK;
++		if (wi_flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
++			if ((wi_flags & WORK_INTERVAL_FLAG_GROUP) == 0 ||
++			    (wi_type != WORK_INTERVAL_TYPE_DEFAULT &&
++			    wi_type != WORK_INTERVAL_TYPE_COREAUDIO &&
++			    wi_type != WORK_INTERVAL_TYPE_CA_CLIENT)) {
++				return EINVAL;
++			}
++		} else if (wi_type != WORK_INTERVAL_TYPE_CA_CLIENT) {
++			if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
++				return error;
++			}
+ 		}
+ 
+ 		create_args = (struct kern_work_interval_create_args) {

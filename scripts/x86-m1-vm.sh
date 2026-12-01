@@ -6,6 +6,7 @@
 # Usage:
 #   scripts/x86-m1-vm.sh [KERNEL_MACHO]
 # Env:
+#   TEST_MODE=m7 boot the prepared HFS+ desktop and check DisplayPipe across a WindowServer restart
 #   BUILD_ONLY=1 build modules, synthetic Mach-O, and initramfs without launching QEMU
 #   KERNEL=/boot/vmlinuz-$(uname -r)
 #   GDB=1        expose QEMU gdbstub on tcp::1234
@@ -18,7 +19,32 @@ KVER=${KVER:-$(uname -r)}
 KIMG=${KERNEL:-/boot/vmlinuz-$KVER}
 KDIR=/lib/modules/$KVER/build
 WORK=${WORK:-$ROOT/tests/x86-m1/build}
+TEST_MODE=${TEST_MODE:-m1}
+REMOTE_GPU=0
+case "$TEST_MODE" in
+  m1|m2|m3|m3b|m4a|m4c|m5a|m5b) ;;
+  m6|m7) REMOTE_GPU=1 ;;
+  *) echo "x86-m1-vm: unknown TEST_MODE=$TEST_MODE" >&2; exit 1 ;;
+esac
 MACHO=${1:-}
+M4A_DISK=${M4A_DISK:-$ROOT/build/macos26-intel/macos26-root.hfs}
+if [ "$TEST_MODE" = "m7" ]; then
+  MACHO=${MACHO:-$ROOT/build/macos26-intel/kc-x86_64.bin}
+  TRUSTCACHE=${TRUSTCACHE:-$ROOT/build/macos26-intel/macos26-os.tc}
+  [ -r "$MACHO" ] && [ -r "$TRUSTCACHE" ] || {
+    echo "x86-m1-vm: m7 needs a linked Intel kernel collection and trust cache" >&2
+    exit 1
+  }
+  [ -r "$M4A_DISK" ] || { echo "x86-m1-vm: missing prepared Intel desktop disk $M4A_DISK" >&2; exit 1; }
+  . "$ROOT/scripts/x86-hfs.sh"
+  if hfs_is_dirty "$M4A_DISK"; then
+    echo "x86-m1-vm: $M4A_DISK is a dirty HFS+ volume. Give M4A_DISK a clean image for m7." >&2
+    exit 1
+  fi
+  CARVE_MB=${CARVE_MB:-4096}
+  XNU_CPUS=${XNU_CPUS:-4}
+  M4A_IDLE_MAX=${M4A_IDLE_MAX:-0}
+fi
 CARVE_BASE=${CARVE_BASE:-0x120000000}
 CARVE_MB=${CARVE_MB:-512}
 
@@ -138,7 +164,6 @@ cp "$ROOT/fki-ko/fki.ko" "$INITDIR/lib/modules/fki.ko"
 cp "$ROOT/xnu-ko/xnu.ko" "$INITDIR/lib/modules/xnu.ko"
 cp "$MACHO" "$INITDIR/lib/firmware/xnu/kernel.macho"
 
-TEST_MODE="${TEST_MODE:-m1}"
 XNU_EXTRA="${XNU_EXTRA:-}"
 HOSTDISK="${HOSTDISK:-}"
 TRUSTCACHE="${TRUSTCACHE:-}"
@@ -146,16 +171,15 @@ SHARE_DIR="${SHARE_DIR:-}"
 M3B_DISK="${M3B_DISK:-x86_64SURamDisk.dmg}"
 XNU_CPUS="${XNU_CPUS:-1}"
 M3B_BOOT_ARGS="${M3B_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0}"
-M4A_DISK="${M4A_DISK:-$ROOT/build/macos26-intel/macos26-root.hfs}"
 M4A_SNAPSHOT="${M4A_SNAPSHOT:-1}"
 M4A_BOOT_ARGS="${M4A_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050}"
 M4C_DISK="${M4C_DISK:-$ROOT/build/macos26-intel/test-data.hfs}"
 M4C_SNAPSHOT="${M4C_SNAPSHOT:-1}"
-M5_FB_W="${M5_FB_W:-$([ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ] && echo 1280 || echo 640)}"
-M5_FB_H="${M5_FB_H:-$([ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ] && echo 800 || echo 480)}"
+M5_FB_W="${M5_FB_W:-$([ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ] && echo 1280 || echo 640)}"
+M5_FB_H="${M5_FB_H:-$([ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ] && echo 800 || echo 480)}"
 M5_OUT_DIR="${M5_OUT_DIR:-}"
 XM2V_PORT="${XM2V_PORT:-7001}"
-if [ "$TEST_MODE" = "m6" ]; then
+if [ "$REMOTE_GPU" = 1 ]; then
   [[ "$M4A_BOOT_ARGS" != *"xm2v-remote="* ]] && M4A_BOOT_ARGS="$M4A_BOOT_ARGS xm2v-remote=1"
   [[ "$M4A_BOOT_ARGS" != *"bt-transport-override="* ]] && M4A_BOOT_ARGS="$M4A_BOOT_ARGS bt-transport-override=10"
 fi
@@ -170,7 +194,7 @@ if [ "$TEST_MODE" = "m3" ] && [ -z "$HOSTDISK" ]; then
     -c "$ROOT/tests/x86-m1/m3_launchd.c" -o "$WORK/m3_launchd.o"
   "$APPLE_LD" -arch x86_64 -static -e __start "$WORK/m3_launchd.o" -o "$WORK/launchd"
   HOSTDISK="$WORK/launchd"
-elif [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
+elif [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; then
   if [ "$TEST_MODE" = "m5b" ]; then
     SDK="$ROOT/build/dvm/toolchains/sdks/MacOSX26.1.sdk"
     [ -d "$SDK" ] || { echo "x86-m1-vm: missing $SDK" >&2; exit 1; }
@@ -181,11 +205,11 @@ elif [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
       -framework IOKit -framework CoreGraphics -framework CoreFoundation -framework CoreText \
       "$ROOT/tests/x86-m1/m5_fb_demo.c" -o "$INITDIR/tmp/www/m5_fb_demo"
   fi
-  if [ "$TEST_MODE" = "m6" ] && [ -n "${M6_PROBE_BIN:-}" ] && [ -f "$M6_PROBE_BIN" ]; then
+  if [ "$REMOTE_GPU" = 1 ] && [ -n "${M6_PROBE_BIN:-}" ] && [ -f "$M6_PROBE_BIN" ]; then
     mkdir -p "$INITDIR/tmp/www"
     cp "$M6_PROBE_BIN" "$INITDIR/tmp/www/m6_probe"
   fi
-  if [ "$TEST_MODE" = "m6" ] && [ -n "${M6_INPUT_FILE:-}" ] && [ -f "$M6_INPUT_FILE" ]; then
+  if [ "$REMOTE_GPU" = 1 ] && [ -n "${M6_INPUT_FILE:-}" ] && [ -f "$M6_INPUT_FILE" ]; then
     cp "$M6_INPUT_FILE" "$INITDIR/tmp/m6_input.ev"
   fi
   echo "=== Building xm2v-relay for $TEST_MODE XnuDrm hostcall bridge ==="
@@ -212,12 +236,12 @@ if [ "$TEST_MODE" = "m3b" ]; then
     xz -dc "$ko" > "$INITDIR/lib/modules/$(basename "${ko%.xz}")"
   done
   SHARE_DIR="${SHARE_DIR:-$ROOT/build/macos26-intel}"
-elif [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
+elif [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; then
   xz -dc "/lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko.xz" > "$INITDIR/lib/modules/virtio_blk.ko"
-  if [ "$TEST_MODE" = "m6" ]; then
+  if [ "$REMOTE_GPU" = 1 ]; then
     xz -dc "/lib/modules/$KVER/kernel/drivers/net/ethernet/intel/e1000/e1000.ko.xz" > "$INITDIR/lib/modules/e1000.ko"
   fi
-  if { [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; } && [ -n "$M5_OUT_DIR" ]; then
+  if { [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; } && [ -n "$M5_OUT_DIR" ]; then
     mkdir -p "$INITDIR/mnt"
     for ko in \
       "/lib/modules/$KVER/kernel/fs/netfs/netfs.ko.xz" \
@@ -230,7 +254,13 @@ elif [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m
   fi
 fi
 
-if { [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; } && [ -n "${M4A_CONSOLE_CMD:-}" ]; then
+if [ "$TEST_MODE" = "m7" ]; then
+  {
+    printf "/bin/sh <<'XNU_M7_SCRIPT'\n"
+    cat "$ROOT/tests/x86-m1/m7_desktop.sh"
+    printf 'XNU_M7_SCRIPT\n'
+  } > "$INITDIR/tmp/xnu_cmd.txt"
+elif { [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; } && [ -n "${M4A_CONSOLE_CMD:-}" ]; then
   printf '%b' "$M4A_CONSOLE_CMD" > "$INITDIR/tmp/xnu_cmd.txt"
 elif [ "$TEST_MODE" = "m3b" ] && [ -n "${M3B_CONSOLE_CMD:-}" ]; then
   printf '%b' "$M3B_CONSOLE_CMD" > "$INITDIR/tmp/xnu_cmd.txt"
@@ -256,27 +286,27 @@ if [ "\$RC" -ne 0 ]; then
   poweroff -f
 fi
 
-if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
+if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; then
   echo "=== [2] $TEST_MODE full multi-user macOS 26.7.3 HFS+ boot test ==="
   insmod /lib/modules/virtio_blk.ko
   ls -la /dev/vd*
   DISK_ARG=""
   M5_ARGS=""
-  if [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
+  if [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; then
     ip addr add 10.77.0.1/24 dev xnu0
     ip link set xnu0 up
     ip addr show xnu0
     [ -b /dev/vdb ] && DISK_ARG="disk=/dev/vdb"
   fi
   RELAY_PID=""
-  if [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
+  if [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; then
     mkdir -p /tmp/www
     echo "XNULINUX_X86_HTTP_OK" > /tmp/www/index.html
     httpd -p 10.77.0.1:8080 -h /tmp/www
     if [ -x /tmp/www/m5_fb_demo ]; then
       nc -ll -p 8081 -e /bin/cat /tmp/www/m5_fb_demo &
     fi
-    if [ "$TEST_MODE" = "m6" ] && [ -x /bin/xm2v-relay ]; then
+    if [ "$REMOTE_GPU" = 1 ] && [ -x /bin/xm2v-relay ]; then
       insmod /lib/modules/e1000.ko
       ip link set lo up
       ip addr add 10.0.2.15/24 dev eth0
@@ -314,7 +344,7 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
     : > /tmp/xnu_fb.raw
     dd if=/dev/zero of=/tmp/xnu_keystore.bin bs=1024 count=1024 2>/dev/null
     M5_ARGS="input_in=/tmp/xnu_input keystore=/tmp/xnu_keystore.bin fb_width=$M5_FB_W fb_height=$M5_FB_H fb_dump=/tmp/xnu_fb.raw fb_dump_ms=500"
-    if [ "$TEST_MODE" != "m6" ]; then
+    if [ "$REMOTE_GPU" = 0 ]; then
       (sleep 10; printf '\x03\x00\x00\x00\x00\x40\x00\x00\x03\x00\x01\x00\x00\x40\x00\x00\x01\x00\x10\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' >> /tmp/xnu_input) &
     elif [ -f /tmp/m6_input.ev ]; then
       (sleep ${M6_INPUT_DELAY:-75}; cat /tmp/m6_input.ev >> /tmp/xnu_input) &
@@ -326,7 +356,15 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
   if [ -f /tmp/xnu_cmd.txt ]; then
     : > /tmp/xnu_cons_in
     CI_ARG="console_in=/tmp/xnu_cons_in"
-    (sleep ${M4A_CONSOLE_DELAY:-20}; cat /tmp/xnu_cmd.txt >> /tmp/xnu_cons_in) &
+    if [ "$TEST_MODE" = "m7" ]; then
+      # Pace the lines as console-send-file.sh does so the input queue keeps the whole script.
+      (sleep ${M4A_CONSOLE_DELAY:-20}; while IFS= read -r line; do
+        printf '%s\n' "\$line" >> /tmp/xnu_cons_in
+        sleep 0.3
+      done < /tmp/xnu_cmd.txt) &
+    else
+      (sleep ${M4A_CONSOLE_DELAY:-20}; cat /tmp/xnu_cmd.txt >> /tmp/xnu_cons_in) &
+    fi
   fi
   insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS idle_max=${M4A_IDLE_MAX:-2000} \
     hostdisk=/dev/vda hostdisk_rw=1 \$DISK_ARG \$M5_ARGS \$TC_ARG \$CI_ARG \
@@ -334,10 +372,10 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
     $XNU_EXTRA
   RC4=\$?
   echo "xnu.ko mode=4 ($TEST_MODE) rc=\$RC4"
-  if { [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; } && [ -d /sys/class/net/xnu0/statistics ]; then
+  if { [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; } && [ -d /sys/class/net/xnu0/statistics ]; then
     echo "xnu0 host stats: rx_packets=\$(cat /sys/class/net/xnu0/statistics/rx_packets) tx_packets=\$(cat /sys/class/net/xnu0/statistics/tx_packets)"
   fi
-  if { [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; } && [ -f /tmp/xnu_fb.raw ]; then
+  if { [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; } && [ -f /tmp/xnu_fb.raw ]; then
     FB_BYTES=\$(( $M5_FB_W * $M5_FB_H * 4 ))
     echo "fb_dump stats: size=\$(stat -c %s /tmp/xnu_fb.raw) first16=\$(hexdump -n 16 -e '4/4 "%08x "' /tmp/xnu_fb.raw) seqlock=\$(hexdump -s \$FB_BYTES -n 8 -e '2/4 "%08x "' /tmp/xnu_fb.raw)"
     if [ -n "$M5_OUT_DIR" ]; then
@@ -450,7 +488,7 @@ if [ "$CARVE_MB" -ge 3072 ] && [ "$QEMU_MEM" -lt 10240 ]; then
 elif [ "$CARVE_MB" -ge 1536 ] && [ "$QEMU_MEM" -lt 8192 ]; then
   QEMU_MEM=8192
 fi
-QEMU_SMP=${QEMU_SMP:-$([ "$TEST_MODE" = "m6" ] && echo $((XNU_CPUS + 2)) || echo 4)}
+QEMU_SMP=${QEMU_SMP:-$([ "$REMOTE_GPU" = 1 ] && echo $((XNU_CPUS + 2)) || echo 4)}
 
 QEMU_ARGS=(
   -accel kvm
@@ -463,9 +501,9 @@ QEMU_ARGS=(
   -nographic
   -no-reboot
 )
-[ "$TEST_MODE" = "m6" ] && QEMU_ARGS+=(-nic "user,model=e1000")
+[ "$REMOTE_GPU" = 1 ] && QEMU_ARGS+=(-nic "user,model=e1000")
 [ -n "$SHARE_DIR" ] && QEMU_ARGS+=(-virtfs "local,path=$SHARE_DIR,mount_tag=mac26,security_model=none")
-if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$TEST_MODE" = "m6" ]; then
+if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; then
   SNAP_OPT=""
   [ "$M4A_SNAPSHOT" = "1" ] && SNAP_OPT=",snapshot=on"
   QEMU_ARGS+=(-drive "file=$M4A_DISK,if=virtio,format=raw,cache=writeback$SNAP_OPT")
@@ -478,5 +516,18 @@ fi
 [ "${GDB:-0}" = "1" ] && QEMU_ARGS+=(-s)
 [ "${WAIT_GDB:-0}" = "1" ] && QEMU_ARGS+=(-S)
 
-echo "=== Launching QEMU x86_64 Linux 6.12 test VM ==="
-exec qemu-system-x86_64 "${QEMU_ARGS[@]}"
+echo "=== Launching QEMU x86_64 Linux test VM ==="
+if [ "$TEST_MODE" != "m7" ]; then
+  exec qemu-system-x86_64 "${QEMU_ARGS[@]}"
+fi
+
+# Linux poweroff can return success even when the macOS assertions failed.
+M7_LOG="$WORK/m7-console.log"
+if ! timeout --foreground "${M7_VM_TIMEOUT:-300}" qemu-system-x86_64 "${QEMU_ARGS[@]}" 2>&1 | tee "$M7_LOG"; then
+  echo "x86-m1-vm: m7 VM failed or timed out ($M7_LOG)" >&2
+  exit 1
+fi
+if ! grep -aEq 'xnu-cons] m7: desktop passed[[:space:]]*$' "$M7_LOG"; then
+  echo "x86-m1-vm: m7 desktop checks failed ($M7_LOG)" >&2
+  exit 1
+fi

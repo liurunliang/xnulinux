@@ -230,7 +230,7 @@ class XnuIntelFramebuffer : public IOFramebuffer {
 public:
   UInt32 width() const { return fWidth; }
   UInt32 height() const { return fHeight; }
-  bool blitIOSurface(IOSurface *surf);
+  bool blitIOSurface(IOSurface *surf, bool forceLog = false);
 
   bool start(IOService *provider) override;
   void stop(IOService *provider) override;
@@ -335,7 +335,7 @@ bool XnuIntelFramebuffer::start(IOService *provider)
   return true;
 }
 
-bool XnuIntelFramebuffer::blitIOSurface(IOSurface *surf)
+bool XnuIntelFramebuffer::blitIOSurface(IOSurface *surf, bool forceLog)
 {
   if (!surf || !fVramPtr || !fWidth || !fHeight || !fRowBytes)
     return false;
@@ -378,13 +378,14 @@ bool XnuIntelFramebuffer::blitIOSurface(IOSurface *surf)
   }
   md->complete(kIODirectionOut);
 
-  if (fPipeFrames == 0) {
-    IOLog("XnuFramebuffer: first DisplayPipe frame blitted (%llux%llu bpr=%llu fmt=0x%x)\n",
+  if (fPipeFrames == 0 || forceLog) {
+    IOLog("XnuFramebuffer: DisplayPipe frame #%llu blitted (%llux%llu bpr=%llu fmt=0x%x)\n",
+          static_cast<unsigned long long>(fPipeFrames + 1),
           static_cast<unsigned long long>(sw), static_cast<unsigned long long>(sh),
           static_cast<unsigned long long>(sbpr), static_cast<unsigned>(fmt));
   }
   fPipeFrames++;
-  if (fPipeFrames == 1 || (fPipeFrames & 0x3f) == 0)
+  if (fPipeFrames == 1 || forceLog || (fPipeFrames & 0x3f) == 0)
     setProperty("XnuPipeFrames", fPipeFrames, 64);
   return true;
 }
@@ -993,6 +994,7 @@ class IOAccelDisplayPipeUserClient2 : public IOUserClient {
   IOSurfaceRoot *fSurfaceRoot = nullptr;
   uint32_t fPipeIndex = 0;
   uint32_t fNextTxID = 0;
+  uint64_t fClientFrames = 0;
 
   bool fHasVblNotify = false;
   io_user_reference_t fVblAsyncRef[kOSAsyncRef64Count] = {};
@@ -1266,9 +1268,10 @@ IOReturn IOAccelDisplayPipeUserClient2::externalMethod(
             if (gFbLock) {
               IOLockLock(gFbLock);
               if (gXnuFramebuffer)
-                gXnuFramebuffer->blitIOSurface(surf);
+                gXnuFramebuffer->blitIOSurface(surf, fClientFrames == 0);
               IOLockUnlock(gFbLock);
             }
+            fClientFrames++;
             reinterpret_cast<OSObject *>(surf)->release();
           }
         }

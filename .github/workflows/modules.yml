@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Build fki.ko and xnu.ko against the newest generic arm64 Ubuntu kernel's headers (the host the project runs on:
-# Ubuntu 24.04 with its HWE kernel), and check that every source file names its license.
+# Build fki.ko and xnu.ko against generic Ubuntu kernel headers on arm64 and x86_64.
 name: modules
 on:
   push:
   pull_request:
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Kernel headers

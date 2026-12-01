@@ -14,6 +14,11 @@ cat > "$P/scripts/xnulinux-boot.sh" <<'EOF'
 echo "xnulinux-boot.sh $*" >> "$T/calls"; [ "$1" != stop ] || rm -rf "$R/sys/module/xnu"
 EOF
 chmod +x "$P/scripts/xnulinux-boot.sh"; export T
+sed 's/xnulinux-boot.sh /x86-boot.sh /' "$P/scripts/xnulinux-boot.sh" > "$P/scripts/x86-boot.sh"
+chmod +x "$P/scripts/x86-boot.sh"
+stub uname <<'EOF'
+echo "${TEST_ARCH:-aarch64}"
+EOF
 stub sudo <<'EOF'
 while [ $# -gt 0 ]; do case $1 in -n|-E|-k) shift;; *=*) export "$1"; shift;; *) break;; esac; done
 exec "$@"
@@ -70,4 +75,21 @@ host idle; rm "$U/xnulinux-fki.service" "$G"
 LINUX_MEM=3G CARVE_BASE=0x100000000 CARVE_MB=512 /bin/bash "$P/scripts/vm-install-fki-service.sh" > "$T/out" 2>&1; s=$?
 check 'vm-install-fki-service.sh (no argument) installs as before' \
   [ $s = 0 -a "$(grep -c 'carve_base=0x100000000 carve_mb=512' "$U/xnulinux-fki.service")$(grep -c 'mem=3G' "$G")" = 11 ]
+
+# x86 uses the same service entry point and owns a separate GRUB configuration.
+host idle
+echo x86-config > "$R/etc/xnulinux-x86.conf"
+TEST_ARCH=x86_64 /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?
+check 'x86 installs the service without an APFS disk configuration' [ $s = 0 ]
+check 'x86 starts only when the boot runner preflight passes' \
+  grep -Fqx "ExecCondition=\"$P/scripts/x86-boot.sh\" check" "$U/xnulinux.service"
+check 'x86 starts with the waiting boot runner' grep -Fqx "ExecStart=\"$P/scripts/x86-boot.sh\" --wait" "$U/xnulinux.service"
+check 'x86 stops with the same boot runner' grep -Fqx "ExecStop=\"$P/scripts/x86-boot.sh\" stop" "$U/xnulinux.service"
+check 'x86 restarts after an unsuccessful run' grep -Fqx 'Restart=on-failure' "$U/xnulinux.service"
+check 'x86 has no dependency on the arm64 fki service' not grep -q 'xnulinux-fki.service' "$U/xnulinux.service"
+rm "$U/xnulinux.service"; mkdir "$R/sys/module/xnu"
+TEST_ARCH=x86_64 run install-service.sh; s=$?
+check 'x86 removal stops a manually started guest and keeps its configuration' \
+  [ $s = 0 -a ! -d "$R/sys/module/xnu" -a -f "$R/etc/xnulinux-x86.conf" ]
+check 'x86 removal calls the x86 boot runner' called '^x86-boot.sh stop'
 finish

@@ -14,7 +14,7 @@
 #   scripts/x86-boot.sh boot-once    arm one-shot GRUB next_entry for the xnulinux entry (next reboot only)
 #   scripts/x86-boot.sh remove-grub  remove the standalone GRUB entry + /etc/xnulinux-x86.conf
 #   scripts/x86-boot.sh              build, sign (if Secure Boot), load, and boot hosted macOS (detached)
-#   scripts/x86-boot.sh --wait       boot and wait until halt/stop/panic (logs to /var/log/xnulinux/)
+#   scripts/x86-boot.sh --wait       wait and log the run (0 halt/stop, 2 panic, 3 other end, 4 guest restart)
 #   scripts/x86-boot.sh stop         sync, stop XNU cleanly via stop_run, and unload xnu.ko
 #
 # Configuration (/etc/xnulinux-x86.conf, then environment overrides):
@@ -541,23 +541,8 @@ sudo chmod 0644 "$FB_DUMP"
 [ -f "$KEYSTORE" ] || sudo truncate -s 1M "$KEYSTORE"
 
 # Pre-flight HFS+ dirty-bit check so an abrupt reset never blocks macOS root mount.
-# Note: Linux fsck.hfsplus -n exits 0 even when kHFSVolumeUnmountedBit (bit 8) is
-# clear, whereas XNU's hfs_mounthfsplus refuses dirty non-journaled volumes.
-hfs_is_dirty() {
-  python3 -c '
-import struct, sys
-with open(sys.argv[1], "rb") as f:
-    f.seek(1024)
-    hdr = f.read(8)
-if len(hdr) == 8:
-    sig, _ver, attrs = struct.unpack(">2sHI", hdr)
-    if sig == b"H+" and (((attrs & 0x100) == 0) or ((attrs & 0x800) != 0)):
-        sys.exit(0)
-sys.exit(1)
-' "$1" 2>/dev/null
-}
-
 if [ "$FSCK_AUTO" = "1" ]; then
+  . "$ROOT/scripts/x86-hfs.sh"
   FSCK_BIN=$(command -v fsck.hfsplus || true)
   [ -n "$FSCK_BIN" ] || [ ! -x "$ROOT/build/tools/root/usr/sbin/fsck.hfsplus" ] || FSCK_BIN="$ROOT/build/tools/root/usr/sbin/fsck.hfsplus"
   if [ -n "$FSCK_BIN" ] && { hfs_is_dirty "$ROOTFS" || ! "$FSCK_BIN" -n "$ROOTFS" >/dev/null 2>&1; }; then
@@ -684,19 +669,21 @@ sleep 3
 if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; then
   echo "xnu.ko failed to load: $(cat /var/tmp/xnu-x86-insmod.log)" >&2
   sudo dmesg | grep -a "fki:" | tail -10 >&2 || true
-  gpu_stop
-  cpuidle_back
-  irqs_back
-  exit 1
+  if [ "$WAIT" = 0 ]; then
+    gpu_stop
+    cpuidle_back
+    irqs_back
+    exit 1
+  fi
+else
+  echo "hosted macOS 26.x (x86_64, $CPUS CPUs, ${RAM_MB} MiB, GPU=$EFF_GPU) booting:"
+  echo "  live desktop:   python3 tools/hosted/xnu-viewer.py --fb $FB_DUMP --input $INPUT_IN --width $FB_WIDTH --height $FB_HEIGHT"
+  echo "  console output: sudo journalctl -k -f -o cat | sed -un 's/^fki: xnu-cons] //p'"
+  echo "  console input:  echo '<cmd>' >> $CONSOLE_IN"
+  echo "  HID input:      python3 tools/hosted/xnu-input.py --file $INPUT_IN --screen ${FB_WIDTH}x${FB_HEIGHT} ..."
+  echo "  screenshot:     python3 tools/hosted/fb2png.py $FB_DUMP $FB_WIDTH $FB_HEIGHT screen.png"
+  echo "  stop:           scripts/x86-boot.sh stop"
 fi
-
-echo "hosted macOS 26.x (x86_64, $CPUS CPUs, ${RAM_MB} MiB, GPU=$EFF_GPU) booting:"
-echo "  live desktop:   python3 tools/hosted/xnu-viewer.py --fb $FB_DUMP --input $INPUT_IN --width $FB_WIDTH --height $FB_HEIGHT"
-echo "  console output: sudo journalctl -k -f -o cat | sed -un 's/^fki: xnu-cons] //p'"
-echo "  console input:  echo '<cmd>' >> $CONSOLE_IN"
-echo "  HID input:      python3 tools/hosted/xnu-input.py --file $INPUT_IN --screen ${FB_WIDTH}x${FB_HEIGHT} ..."
-echo "  screenshot:     python3 tools/hosted/fb2png.py $FB_DUMP $FB_WIDTH $FB_HEIGHT screen.png"
-echo "  stop:           scripts/x86-boot.sh stop"
 
 [ "$WAIT" = 1 ] || exit 0
 
@@ -716,6 +703,7 @@ collect() {
   said() { grep -av "fki: xnu-cons]" "$LOG" | grep -ac "$1" >/dev/null; }
   if said "XNU panic"; then echo "hosted macOS panicked: $LOG" >&2; return 2; fi
   if said "xnu: hosted system halted"; then echo "hosted macOS shut down cleanly: $LOG"; return 0; fi
+  if said "xnu: hosted system asked for restart"; then echo "hosted macOS requested a restart: $LOG"; return 4; fi
   if [ "${1:-}" = "stopped" ] || said "run stopped by the host"; then echo "hosted macOS stopped: $LOG"; return 0; fi
   echo "hosted macOS run ended: $LOG" >&2
   return 3

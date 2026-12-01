@@ -90,6 +90,8 @@ Shipping it as a hosted service (what is distributed, what a user installs to ru
 What is still a stopgap is listed in [`docs/production.md`](docs/production.md). Notably: the OS cryptex is merged into
 the system volume, AMFI is patched and SIP relaxed, and memory access is slower than a native VM (4K pages vs 16K).
 
+The Intel macOS 26 desktop port on x86_64 Linux has its own [build and test instructions](docs/x86_64.md).
+
 ## Requirements
 
 - An arm64 Linux host with PAC (`FEAT_PAuth`), 4K pages, and at least 16 GB of RAM (8 GB reserved for the hosted

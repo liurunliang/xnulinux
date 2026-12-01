@@ -11,10 +11,13 @@
 //   1. Opts each NSWindow into Apple's public canBecomeVisibleWithoutLogin
 //      property while preserving full native titled windows & shadows under
 //      hardware-accelerated CompositorMetal.
-//   2. Raises clicked windows and tracks the focused app PID in /tmp/xnu-focus-pid.
-//   3. Receives forwarded keyboard events from xnu-desktop over a per-PID Unix
-//      datagram socket (/tmp/xnu-kbd-<pid>.sock) and dispatches native NSEvents
-//      to [NSApp sendEvent:] so full keyboard input and Cmd shortcuts work.
+//   2. Raises clicked windows, tracks the focused app PID in /tmp/xnu-focus-pid,
+//      and exports the app's real [NSApp mainMenu] to /tmp/xnu-menu-<pid>.json
+//      so xnu-desktop renders the active app's native top menu bar.
+//   3. Receives forwarded keyboard events, remote menu-item invocations, raise/
+//      quit commands, and Light/Dark appearance updates over /tmp/xnu-kbd-<pid>.sock.
+//   4. Watches WindowServer's PID so apps exit cleanly on WindowServer restart
+//      instead of lingering on a dead WindowServer port.
 
 #import <Cocoa/Cocoa.h>
 #import <objc/runtime.h>
@@ -25,6 +28,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -38,19 +42,46 @@ static IMP g_origSendEvent = NULL;
 
 static int g_kbdSock = -1;
 static char g_kbdSockPath[128];
+static char g_menuJsonPath[128];
+static int g_lastAppearance = -1; // -1 unset, 0 light, 1 dark
 
 typedef struct __attribute__((packed)) {
-    uint32_t magic;      // 'XKBD' = 0x584B4244
-    uint16_t macKeyCode; // macOS virtual keyCode (HIToolbox kVK_*)
-    uint8_t isDown;      // 1 = keyDown, 0 = keyUp, 2 = flagsChanged
+    uint32_t magic;      // 'XKBD' | 'XMNU' | 'XRAI'
+    uint16_t macKeyCode; // kVK_* for XKBD; menuIndex for XMNU
+    uint8_t isDown;      // XKBD: 1=down,0=up,2=flags; XRAI: 0=raise,1=quit,2=appearance,3=exportMenu
     uint8_t isRepeat;
     uint32_t modifiers;  // NSEventModifierFlags
     uint8_t ch;          // ASCII character (with shift/ctrl applied), 0 if none
     uint8_t chNoMod;     // Unmodified ASCII character, 0 if none
-    uint16_t reserved;
+    uint16_t reserved;   // itemIndex for XMNU
 } XnuKbdPacket;
 
-static const uint32_t kXnuKbdMagic = 0x584B4244U;
+static const uint32_t kXnuKbdMagic   = 0x584B4244U; // 'XKBD'
+static const uint32_t kXnuMenuMagic  = 0x584D4E55U; // 'XMNU'
+static const uint32_t kXnuRaiseMagic = 0x58524149U; // 'XRAI'
+
+static pid_t xnu_find_ws_pid(void)
+{
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t sz = 0;
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0)
+        return 0;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(sz);
+    if (!procs)
+        return 0;
+    pid_t found = 0;
+    if (sysctl(mib, 4, procs, &sz, NULL, 0) == 0) {
+        size_t n = sz / sizeof(struct kinfo_proc);
+        for (size_t i = 0; i < n; i++) {
+            if (strcmp(procs[i].kp_proc.p_comm, "WindowServer") == 0) {
+                found = procs[i].kp_proc.p_pid;
+                break;
+            }
+        }
+    }
+    free(procs);
+    return found;
+}
 
 static BOOL xnu_is_prelogin(void)
 {
@@ -61,6 +92,125 @@ static BOOL xnu_is_prelogin(void)
     BOOL pre = !done || ![done boolValue];
     CFRelease(cur);
     return pre;
+}
+
+static BOOL xnu_is_desktop_window(NSWindow *w)
+{
+    if (!w)
+        return NO;
+    // Finder's desktop icon window sits at kCGDesktopIconWindowLevel (~-2147483623).
+    return [w level] < NSNormalWindowLevel - 10;
+}
+
+static void xnu_sync_appearance(void)
+{
+    if (!NSApp)
+        return;
+    FILE *f = fopen("/tmp/xnu-appearance", "r");
+    if (!f)
+        return;
+    char buf[32] = {};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0)
+        return;
+    int want = (strncmp(buf, "dark", 4) == 0) ? 1 : 0;
+    if (want == g_lastAppearance)
+        return;
+    g_lastAppearance = want;
+    NSAppearanceName name = want ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+    [NSApp setAppearance:[NSAppearance appearanceNamed:name]];
+}
+
+static void xnu_export_main_menu(void)
+{
+    if (!NSApp)
+        return;
+    NSMenu *mainMenu = [NSApp mainMenu];
+    if (!mainMenu || mainMenu.itemArray.count == 0)
+        return;
+
+    NSString *appName = [[NSRunningApplication currentApplication] localizedName];
+    if (!appName.length)
+        appName = [[NSProcessInfo processInfo] processName] ?: @"App";
+
+    NSMutableArray *menusArr = [NSMutableArray array];
+    NSArray<NSMenuItem *> *topItems = mainMenu.itemArray;
+    for (NSUInteger i = 0; i < topItems.count && i < 12; i++) {
+        NSMenuItem *top = topItems[i];
+        if (top.isHidden || !top.submenu)
+            continue;
+        NSMenu *sub = top.submenu;
+        // Let dynamic menus (Finder, Terminal, TextEdit) update their items
+        if ([sub.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) {
+            @try {
+                [sub.delegate menuNeedsUpdate:sub];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+        }
+        NSString *title = sub.title.length ? sub.title : top.title;
+        if (!title.length)
+            continue;
+        if (i == 0 && ([title isEqualToString:@"Apple"] || [title isEqualToString:@""]))
+            title = appName;
+
+        NSMutableArray *itemsArr = [NSMutableArray array];
+        NSArray<NSMenuItem *> *subItems = sub.itemArray;
+        for (NSUInteger j = 0; j < subItems.count && j < 40; j++) {
+            NSMenuItem *it = subItems[j];
+            if (it.isHidden)
+                continue;
+            if (it.isSeparatorItem) {
+                [itemsArr addObject:@{@"idx": @(j), @"sep": @YES}];
+                continue;
+            }
+            NSString *itTitle = it.title ?: @"";
+            if (!itTitle.length)
+                continue;
+            NSString *ke = it.keyEquivalent ?: @"";
+            NSUInteger km = (NSUInteger)it.keyEquivalentModifierMask;
+            BOOL enabled = it.isEnabled;
+            [itemsArr addObject:@{
+                @"idx": @(j),
+                @"title": itTitle,
+                @"key": ke,
+                @"mods": @(km),
+                @"enabled": @(enabled),
+            }];
+        }
+        if (itemsArr.count > 0) {
+            [menusArr addObject:@{
+                @"idx": @(i),
+                @"title": title,
+                @"items": itemsArr,
+            }];
+        }
+    }
+
+    if (menusArr.count == 0)
+        return;
+
+    NSDictionary *payload = @{
+        @"pid": @((int)getpid()),
+        @"app": appName,
+        @"menus": menusArr,
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!json)
+        return;
+
+    if (!g_menuJsonPath[0])
+        snprintf(g_menuJsonPath, sizeof(g_menuJsonPath), "/tmp/xnu-menu-%d.json", (int)getpid());
+    char tmp[160];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", g_menuJsonPath);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        (void)write(fd, json.bytes, json.length);
+        close(fd);
+        (void)chmod(tmp, 0666);
+        (void)rename(tmp, g_menuJsonPath);
+    }
 }
 
 static void xnu_claim_focus(void)
@@ -77,14 +227,8 @@ static void xnu_claim_focus(void)
         (void)chmod(tmp, 0666);
         (void)rename(tmp, "/tmp/xnu-focus-pid");
     }
-}
-
-static BOOL xnu_is_desktop_window(NSWindow *w)
-{
-    if (!w)
-        return NO;
-    // Finder's desktop icon window sits at kCGDesktopIconWindowLevel (~-2147483623).
-    return [w level] < NSNormalWindowLevel - 10;
+    xnu_sync_appearance();
+    xnu_export_main_menu();
 }
 
 static void xnu_prep_window(NSWindow *w)
@@ -211,9 +355,94 @@ static NSWindow *xnu_target_window(void)
     return w;
 }
 
-static void xnu_dispatch_kbd_packet(XnuKbdPacket pkt)
+static void xnu_trigger_new_window(void)
 {
-    if (pkt.magic != kXnuKbdMagic || !NSApp)
+    NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
+    NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                   location:NSMakePoint(0, 0)
+                              modifierFlags:NSEventModifierFlagCommand
+                                  timestamp:ts
+                               windowNumber:0
+                                    context:nil
+                                 characters:@"n"
+                charactersIgnoringModifiers:@"n"
+                                  isARepeat:NO
+                                    keyCode:45];
+    if (ev && [NSApp mainMenu] && [[NSApp mainMenu] performKeyEquivalent:ev])
+        return;
+    if (![NSApp sendAction:@selector(newDocument:) to:nil from:nil] &&
+        ![NSApp sendAction:@selector(newWindow:) to:nil from:nil]) {
+        [NSApp sendAction:@selector(cmdNewWindow:) to:nil from:nil];
+    }
+}
+
+static void xnu_dispatch_packet(XnuKbdPacket pkt)
+{
+    if (!NSApp)
+        return;
+
+    if (pkt.magic == kXnuRaiseMagic) {
+        if (pkt.isDown == 1) {
+            [NSApp terminate:nil];
+            return;
+        }
+        if (pkt.isDown == 2) {
+            xnu_sync_appearance();
+            return;
+        }
+        if (pkt.isDown == 3) {
+            xnu_export_main_menu();
+            return;
+        }
+        // Raise & focus normal windows (deminiaturize if minimized; open new if none visible)
+        [NSApp unhideWithoutActivation];
+        NSWindow *front = nil;
+        for (NSWindow *w in [NSApp windows]) {
+            if (xnu_is_desktop_window(w))
+                continue;
+            if (w.isMiniaturized)
+                [w deminiaturize:nil];
+            if (w.isVisible && w.canBecomeKeyWindow) {
+                xnu_prep_window(w);
+                [w orderFrontRegardless];
+                front = w;
+            }
+        }
+        if (front) {
+            [front makeKeyWindow];
+            xnu_claim_focus();
+        } else {
+            xnu_trigger_new_window();
+            xnu_claim_focus();
+        }
+        return;
+    }
+
+    if (pkt.magic == kXnuMenuMagic) {
+        NSMenu *mainMenu = [NSApp mainMenu];
+        if (!mainMenu)
+            return;
+        NSArray<NSMenuItem *> *tops = mainMenu.itemArray;
+        if (pkt.macKeyCode >= tops.count)
+            return;
+        NSMenu *sub = tops[pkt.macKeyCode].submenu;
+        if (!sub || pkt.reserved >= sub.itemArray.count)
+            return;
+        NSWindow *win = xnu_target_window();
+        if (win && ![win isKeyWindow] && [win canBecomeKeyWindow]) {
+            [win orderFrontRegardless];
+            [win makeKeyWindow];
+        }
+        @try {
+            [sub performActionForItemAtIndex:pkt.reserved];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+        xnu_export_main_menu();
+        return;
+    }
+
+    if (pkt.magic != kXnuKbdMagic)
         return;
 
     NSWindow *win = xnu_target_window();
@@ -255,11 +484,14 @@ static void xnu_dispatch_kbd_packet(XnuKbdPacket pkt)
                 [win performClose:nil];
             return;
         }
+        if (k == 'm' || k == 'M') {
+            if (win)
+                [win performMiniaturize:nil];
+            return;
+        }
         if (k == 'n' || k == 'N') {
-            if ([NSApp sendAction:@selector(newDocument:) to:nil from:nil] ||
-                [NSApp sendAction:@selector(newWindow:) to:nil from:nil] ||
-                [NSApp sendAction:@selector(cmdNewWindow:) to:nil from:nil])
-                return;
+            xnu_trigger_new_window();
+            return;
         }
         if (k == 'c' || k == 'C') { if ([NSApp sendAction:@selector(copy:) to:nil from:nil]) return; }
         if (k == 'v' || k == 'V') { if ([NSApp sendAction:@selector(paste:) to:nil from:nil]) return; }
@@ -275,7 +507,7 @@ static void xnu_dispatch_kbd_packet(XnuKbdPacket pkt)
         [NSApp sendEvent:ev];
 }
 
-static void xnu_cleanup_kbd_sock(void)
+static void xnu_cleanup_ipc(void)
 {
     if (g_kbdSock >= 0) {
         close(g_kbdSock);
@@ -283,47 +515,81 @@ static void xnu_cleanup_kbd_sock(void)
     }
     if (g_kbdSockPath[0])
         unlink(g_kbdSockPath);
+    if (g_menuJsonPath[0])
+        unlink(g_menuJsonPath);
 }
 
-static void xnu_start_kbd_receiver(void)
+static void xnu_start_services(void)
 {
     snprintf(g_kbdSockPath, sizeof(g_kbdSockPath), "/tmp/xnu-kbd-%d.sock", (int)getpid());
+    snprintf(g_menuJsonPath, sizeof(g_menuJsonPath), "/tmp/xnu-menu-%d.json", (int)getpid());
     unlink(g_kbdSockPath);
     int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
-    if (fd < 0)
-        return;
-    struct sockaddr_un sun = {};
-    sun.sun_family = AF_UNIX;
-    strlcpy(sun.sun_path, g_kbdSockPath, sizeof(sun.sun_path));
-    if (bind(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0) {
-        close(fd);
-        g_kbdSockPath[0] = '\0';
-        return;
-    }
-    (void)chmod(g_kbdSockPath, 0666);
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0)
-        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    g_kbdSock = fd;
-    atexit(xnu_cleanup_kbd_sock);
+    if (fd >= 0) {
+        struct sockaddr_un sun = {};
+        sun.sun_family = AF_UNIX;
+        strlcpy(sun.sun_path, g_kbdSockPath, sizeof(sun.sun_path));
+        if (bind(fd, (struct sockaddr *)&sun, sizeof(sun)) == 0) {
+            (void)chmod(g_kbdSockPath, 0666);
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl >= 0)
+                (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            g_kbdSock = fd;
+            atexit(xnu_cleanup_ipc);
 
-    static dispatch_source_t sKbdSrc = nil;
-    sKbdSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0,
-                                     dispatch_get_main_queue());
-    if (!sKbdSrc)
-        return;
-    dispatch_source_set_event_handler(sKbdSrc, ^{
-        for (int i = 0; i < 32; i++) {
-            XnuKbdPacket pkt = {};
-            ssize_t n = recv(fd, &pkt, sizeof(pkt), 0);
-            if (n != (ssize_t)sizeof(pkt))
-                break;
-            @autoreleasepool {
-                xnu_dispatch_kbd_packet(pkt);
+            static dispatch_source_t sKbdSrc = nil;
+            sKbdSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0,
+                                             dispatch_get_main_queue());
+            if (sKbdSrc) {
+                dispatch_source_set_event_handler(sKbdSrc, ^{
+                    for (int i = 0; i < 32; i++) {
+                        XnuKbdPacket pkt = {};
+                        ssize_t n = recv(fd, &pkt, sizeof(pkt), 0);
+                        if (n != (ssize_t)sizeof(pkt))
+                            break;
+                        @autoreleasepool {
+                            xnu_dispatch_packet(pkt);
+                        }
+                    }
+                });
+                dispatch_resume(sKbdSrc);
             }
+        } else {
+            close(fd);
+            g_kbdSockPath[0] = '\0';
         }
-    });
-    dispatch_resume(sKbdSrc);
+    }
+
+    // Export mainMenu & sync Light/Dark appearance once AppKit finishes launching
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSApplicationDidFinishLaunchingNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *n) {
+                    (void)n;
+                    xnu_sync_appearance();
+                    xnu_export_main_menu();
+                }];
+
+    // Watch WindowServer PID so apps exit cleanly if WindowServer restarts
+    pid_t initWs = xnu_find_ws_pid();
+    if (initWs > 0) {
+        static dispatch_source_t sWsTimer = nil;
+        sWsTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                          dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        if (sWsTimer) {
+            dispatch_source_set_timer(sWsTimer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                                      2 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+            dispatch_source_set_event_handler(sWsTimer, ^{
+                pid_t cur = xnu_find_ws_pid();
+                if (cur != initWs) {
+                    xnu_cleanup_ipc();
+                    _exit(0);
+                }
+            });
+            dispatch_resume(sWsTimer);
+        }
+    }
 }
 
 __attribute__((constructor))
@@ -354,5 +620,5 @@ static void xnu_prelogin_win_init(void)
     if (m4)
         g_origSendEvent = method_setImplementation(m4, (IMP)xnu_sendEvent);
 
-    xnu_start_kbd_receiver();
+    xnu_start_services();
 }
