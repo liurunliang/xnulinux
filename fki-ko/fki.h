@@ -73,7 +73,8 @@ struct fki_x86_user_regs {
 	fki_u64 rip, rflags;
 	fki_u64 fsbase, gsbase;
 	fki_u64 cr3;
-	fki_u64 fx_ptr;		/* optional 16-byte-aligned 512-byte FXSAVE64 area (0 = skip) */
+	fki_u64 fx_ptr;		/* optional 16-byte (FXSAVE64) or 64-byte (XSAVE64) aligned save area (0 = skip) */
+	fki_u64 xsave_mask;	/* 0 = legacy FXSAVE64/FXRSTOR64; nonzero = XSAVE64/XRSTOR64 mask (e.g. 0x7 for AVX) */
 };
 
 struct fki_x86_user_stop {

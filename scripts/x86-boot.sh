@@ -53,6 +53,9 @@ _ENV_CARVE_MB=${CARVE_MB:-}
 
 KC=${KC:-$ROOT/build/macos26-intel/kc-x86_64.bin}
 ROOTFS=${ROOTFS:-$ROOT/build/macos26-intel/macos26-root.hfs}
+ROOT_UUID=${ROOT_UUID:-}
+BOOT_UUID=${BOOT_UUID:-}
+PREBOOT_UUID=${PREBOOT_UUID:-}
 TRUSTCACHE=${TRUSTCACHE:-$ROOT/build/macos26-intel/macos26-os.tc}
 DATA_DISK=${DATA_DISK:-}
 CARVE_BASE=${CARVE_BASE:-0x120000000}
@@ -75,6 +78,7 @@ FSCK_AUTO=${FSCK_AUTO:-1}
 MOK_KEY=${MOK_KEY:-/var/lib/dkms/mok.key}
 MOK_CERT=${MOK_CERT:-/var/lib/dkms/mok.pub}
 SIGN_MODULES=${SIGN_MODULES:-auto}
+_USER_BOOT_ARGS=${BOOT_ARGS:-}
 BOOT_ARGS=${BOOT_ARGS:-"debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10"}
 XNU_ARGS=${XNU_ARGS:-}
 
@@ -85,6 +89,13 @@ for v in KC ROOTFS TRUSTCACHE DATA_DISK; do
     printf -v "$v" %s "$PWD/$val"
   fi
 done
+# Auto-load sibling .conf (ROOT_UUID/BOOT_UUID/PREBOOT_UUID) for APFS disk images
+if [ -z "$ROOT_UUID" ] && [ -f "${ROOTFS%.*}.conf" ]; then
+  . "${ROOTFS%.*}.conf"
+fi
+if [ -n "$ROOT_UUID" ] && [ -z "$_USER_BOOT_ARGS" ]; then
+  BOOT_ARGS="debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$CPUS amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10"
+fi
 cd "$ROOT"
 
 irqs_back() {
@@ -471,6 +482,9 @@ if [ "${1:-}" = "stop" ]; then
   gpu_stop
   cpuidle_back
   irqs_back
+  if [ -d /sys/bus/acpi/devices/APP0001:00 ] && [ ! -d /sys/module/applesmc ]; then
+    sudo modprobe applesmc 2>/dev/null || true
+  fi
   echo "hosted x86_64 system stopped"
   exit 0
 fi
@@ -541,7 +555,7 @@ sudo chmod 0644 "$FB_DUMP"
 [ -f "$KEYSTORE" ] || sudo truncate -s 1M "$KEYSTORE"
 
 # Pre-flight HFS+ dirty-bit check so an abrupt reset never blocks macOS root mount.
-if [ "$FSCK_AUTO" = "1" ]; then
+if [ -z "$ROOT_UUID" ] && [ "$FSCK_AUTO" = "1" ]; then
   . "$ROOT/scripts/x86-hfs.sh"
   FSCK_BIN=$(command -v fsck.hfsplus || true)
   [ -n "$FSCK_BIN" ] || [ ! -x "$ROOT/build/tools/root/usr/sbin/fsck.hfsplus" ] || FSCK_BIN="$ROOT/build/tools/root/usr/sbin/fsck.hfsplus"
@@ -647,18 +661,37 @@ if [ -n "$RELAY_HOST" ]; then
   BOOT_ARGS="$BOOT_ARGS xm2v-remote=1"
 fi
 
-DISK_ARG=""
-[ -n "$DATA_DISK" ] && DISK_ARG="disk=$DATA_DISK"
+DISK_ARGS=""
+if [ -n "$ROOT_UUID" ]; then
+  DISK_ARGS="disk=$ROOTFS root_uuid=$ROOT_UUID"
+  [ -n "$BOOT_UUID" ] && DISK_ARGS="$DISK_ARGS boot_uuid=$BOOT_UUID"
+  [ -n "$PREBOOT_UUID" ] && DISK_ARGS="$DISK_ARGS preboot_uuid=$PREBOOT_UUID"
+else
+  DISK_ARGS="hostdisk=$ROOTFS hostdisk_rw=1"
+  [ -n "$DATA_DISK" ] && DISK_ARGS="$DISK_ARGS disk=$DATA_DISK"
+fi
 FB_ARGS=""
 if [ "$FB_WIDTH" -gt 0 ] && [ "$FB_HEIGHT" -gt 0 ]; then
   FB_ARGS="fb_width=$FB_WIDTH fb_height=$FB_HEIGHT fb_dump=$FB_DUMP fb_dump_ms=$FB_DUMP_MS"
 fi
 
+# On genuine Intel Mac hardware (ACPI APP0001 Apple SMC at I/O 0x300..0x31f),
+# release Linux's applesmc driver while XNU runs so Apple's unmodified
+# AppleSMC.kext + Dont_Steal_Mac_OS_X.kext can talk directly to the physical SMC.
+if [ -d /sys/bus/acpi/devices/APP0001:00 ]; then
+  if [ -d /sys/module/applesmc ]; then
+    sudo modprobe -r applesmc 2>/dev/null || true
+  fi
+  if [ ! -d /sys/module/applesmc ] && ! sudo grep -q '0300-031f : applesmc' /proc/ioports 2>/dev/null; then
+    BOOT_ARGS="$BOOT_ARGS xnu_hw_smc=1"
+    echo "smc: genuine Intel Mac hardware SMC (APP0001 @ 0x300..0x31f) exposed to AppleSMC.kext"
+  fi
+fi
+
 START=$(date +%s)
 sudo setsid nohup insmod xnu-ko/xnu.ko mode=4 image=xnu/kc-x86_64.bin \
   ram_mb="$RAM_MB" cpus="$CPUS" idle_max=0 \
-  hostdisk="$ROOTFS" hostdisk_rw=1 \
-  $DISK_ARG $TC_ARG \
+  $DISK_ARGS $TC_ARG \
   console_in="$CONSOLE_IN" input_in="$INPUT_IN" keystore="$KEYSTORE" \
   $FB_ARGS \
   boot_args="$BOOT_ARGS" \

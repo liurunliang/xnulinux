@@ -1,0 +1,455 @@
+macOS 26.7.3 Sandbox.kext APFS compatibility (end_rename_swap + EIO guards)
+
+1. Wire mpo_vnode_notify_end_rename_swap (+0x1b8, previously mpo_reserved16)
+   and call it after vn_rename on VFS_RENAME_SWAP so macOS 26.7.3
+   Sandbox.kext releases the two rwlocks acquired in will_rename_swap (+0x1d0)
+   (fixes dirs_cleaner panic: Returning to userspace with rw lock held, rwlock_count 2).
+2. Extend the linux64_hook EIO -> 0 compatibility guard across the remaining
+   mac_vnode_check_* filesystem hooks so secondary APFS volumes work cleanly
+   when booted from md0.
+
+diff --git a/bsd/kern/policy_check.c b/bsd/kern/policy_check.c
+index a2038ce..6528e1d 100644
+--- a/bsd/kern/policy_check.c
++++ b/bsd/kern/policy_check.c
+@@ -191,7 +191,7 @@ const static struct mac_policy_ops policy_ops = {
+ 	.mpo_reserved13 = (mpo_reserved_hook_t *)common_hook,
+ 	.mpo_reserved14 = (mpo_reserved_hook_t *)common_hook,
+ 	.mpo_reserved15 = (mpo_reserved_hook_t *)common_hook,
+-	.mpo_reserved16 = (mpo_reserved_hook_t *)common_hook,
++	CHECK_SET_HOOK(vnode_notify_end_rename_swap)
+ 	.mpo_reserved17 = (mpo_reserved_hook_t *)common_hook,
+ 	.mpo_reserved18 = (mpo_reserved_hook_t *)common_hook,
+ 	CHECK_SET_HOOK(vnode_notify_will_rename_swap)
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 942dc24..1ce8fed 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10026,6 +10026,12 @@ skipped_lookup:
+ 	    tdvp, &tvp, &tond->ni_cnd, tvap,
+ 	    flags, ctx);
+ 
++#if CONFIG_MACF
++	if (ISSET(flags, VFS_RENAME_SWAP)) {
++		mac_vnode_notify_end_rename_swap();
++	}
++#endif
++
+ 	if (locked_vp) {
+ 		vnode_link_unlock(fvp);
+ 		locked_vp = NULLVP;
+diff --git a/security/mac_framework.h b/security/mac_framework.h
+index 052d786..8e155a3 100644
+--- a/security/mac_framework.h
++++ b/security/mac_framework.h
+@@ -577,6 +577,7 @@ void    mac_vnode_notify_rename_swap(vfs_context_t ctx, struct vnode *fvp,
+     struct vnode *tdvp, struct componentname *tcnp);
+ void    mac_vnode_notify_will_rename_swap(vfs_context_t ctx,
+     struct vnode *fvp, struct vnode *tvp);
++void    mac_vnode_notify_end_rename_swap(void);
+ void    mac_vnode_notify_setacl(vfs_context_t ctx, struct vnode *vp, struct kauth_acl *acl);
+ void    mac_vnode_notify_setattrlist(vfs_context_t ctx, struct vnode *vp, struct attrlist *alist);
+ void    mac_vnode_notify_setextattr(vfs_context_t ctx, struct vnode *vp, const char *name, struct uio *uio);
+diff --git a/security/mac_policy.h b/security/mac_policy.h
+index d1115d9..5547556 100644
+--- a/security/mac_policy.h
++++ b/security/mac_policy.h
+@@ -5660,6 +5660,7 @@ typedef void mpo_vnode_notify_will_rename_swap_t(
+ 	struct vnode *v2,
+ 	struct label *vl2
+ 	);
++typedef void mpo_vnode_notify_end_rename_swap_t(void);
+ 
+ /**
+  *  @brief Inform MAC policies that a vnode has been linked
+@@ -6072,7 +6073,7 @@ struct mac_policy_ops {
+ 	mpo_reserved_hook_t                     *mpo_reserved13;
+ 	mpo_reserved_hook_t                     *mpo_reserved14;
+ 	mpo_reserved_hook_t                     *mpo_reserved15;
+-	mpo_reserved_hook_t                     *mpo_reserved16;
++	mpo_vnode_notify_end_rename_swap_t      *mpo_vnode_notify_end_rename_swap;
+ 	mpo_reserved_hook_t                     *mpo_reserved17;
+ 	mpo_reserved_hook_t                     *mpo_reserved18;
+ 	mpo_vnode_notify_will_rename_swap_t     *mpo_vnode_notify_will_rename_swap;
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index d7d28fc..5839911 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -955,6 +955,9 @@ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
+ 	VFS_KERNEL_DEBUG_START1(29, vp);
+ 	MAC_CHECK(vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
+ 	VFS_KERNEL_DEBUG_END1(29, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -977,6 +980,9 @@ mac_vnode_check_chdir(vfs_context_t ctx, struct vnode *dvp)
+ 	VFS_KERNEL_DEBUG_START1(30, dvp);
+ 	MAC_CHECK(vnode_check_chdir, cred, dvp, mac_vnode_label(dvp));
+ 	VFS_KERNEL_DEBUG_END1(30, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1000,6 +1006,9 @@ mac_vnode_check_chroot(vfs_context_t ctx, struct vnode *dvp,
+ 	VFS_KERNEL_DEBUG_START1(31, dvp);
+ 	MAC_CHECK(vnode_check_chroot, cred, dvp, mac_vnode_label(dvp), cnp);
+ 	VFS_KERNEL_DEBUG_END1(31, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1024,6 +1033,9 @@ mac_vnode_check_clone(vfs_context_t ctx, struct vnode *dvp,
+ 	MAC_CHECK(vnode_check_clone, cred, dvp, mac_vnode_label(dvp), vp,
+ 	    mac_vnode_label(vp), cnp);
+ 	VFS_KERNEL_DEBUG_END1(32, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ int
+@@ -1099,6 +1111,9 @@ mac_vnode_check_deleteacl(vfs_context_t ctx, struct vnode *vp,
+ 	VFS_KERNEL_DEBUG_START1(35, dvp);
+ 	MAC_CHECK(vnode_check_deleteacl, cred, vp, mac_vnode_label(vp), type);
+ 	VFS_KERNEL_DEBUG_END1(35, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ #endif
+@@ -1123,6 +1138,9 @@ mac_vnode_check_deleteextattr(vfs_context_t ctx, struct vnode *vp,
+ 	VFS_KERNEL_DEBUG_START1(36, vp);
+ 	MAC_CHECK(vnode_check_deleteextattr, cred, vp, mac_vnode_label(vp), name);
+ 	VFS_KERNEL_DEBUG_END1(36, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ int
+@@ -1147,6 +1165,9 @@ mac_vnode_check_exchangedata(vfs_context_t ctx,
+ 	    v2, mac_vnode_label(v2));
+ 	VFS_KERNEL_DEBUG_END1(37, v1);
+ 
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1170,6 +1191,9 @@ mac_vnode_check_getacl(vfs_context_t ctx, struct vnode *vp, acl_type_t type)
+ 	VFS_KERNEL_DEBUG_START1(38, vp);
+ 	MAC_CHECK(vnode_check_getacl, cred, vp, mac_vnode_label(vp), type);
+ 	VFS_KERNEL_DEBUG_END1(38, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ #endif
+@@ -1194,6 +1218,9 @@ mac_vnode_check_getattr(vfs_context_t ctx, struct ucred *file_cred,
+ 	VFS_KERNEL_DEBUG_START1(39, vp);
+ 	MAC_CHECK(vnode_check_getattr, cred, file_cred, vp, mac_vnode_label(vp), va);
+ 	VFS_KERNEL_DEBUG_END1(39, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1219,6 +1246,9 @@ mac_vnode_check_getattrlist(vfs_context_t ctx, struct vnode *vp,
+ 	VFS_KERNEL_DEBUG_END1(40, vp);
+ 
+ 	/* Falsify results instead of returning error? */
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1316,6 +1346,9 @@ mac_vnode_check_fsgetpath(vfs_context_t ctx, struct vnode *vp)
+ 	VFS_KERNEL_DEBUG_START1(42, vp);
+ 	MAC_CHECK(vnode_check_fsgetpath, cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(42, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1470,6 +1503,9 @@ mac_vnode_check_getacl(vfs_context_t ctx, struct vnode *vp, acl_type_t type)
+ 	VFS_KERNEL_DEBUG_START1(44, vp);
+ 	MAC_CHECK(vnode_check_getacl, cred, vp, mac_vnode_label(vp), type);
+ 	VFS_KERNEL_DEBUG_END1(44, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ #endif
+@@ -1495,6 +1531,9 @@ mac_vnode_check_getextattr(vfs_context_t ctx, struct vnode *vp,
+ 	MAC_CHECK(vnode_check_getextattr, cred, vp, mac_vnode_label(vp),
+ 	    name, uio);
+ 	VFS_KERNEL_DEBUG_END1(45, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1545,6 +1584,9 @@ mac_vnode_check_kqfilter(vfs_context_t ctx, kauth_cred_t file_cred,
+ 	    mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(47, vp);
+ 
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1569,6 +1611,9 @@ mac_vnode_check_link(vfs_context_t ctx, struct vnode *dvp,
+ 	MAC_CHECK(vnode_check_link, cred, dvp, mac_vnode_label(dvp), vp,
+ 	    mac_vnode_label(vp), cnp);
+ 	VFS_KERNEL_DEBUG_END1(48, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1591,6 +1636,9 @@ mac_vnode_check_listextattr(vfs_context_t ctx, struct vnode *vp)
+ 	VFS_KERNEL_DEBUG_START1(49, vp);
+ 	MAC_CHECK(vnode_check_listextattr, cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(49, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1614,6 +1662,9 @@ mac_vnode_check_lookup_preflight(vfs_context_t ctx, struct vnode *dvp,
+ 	VFS_KERNEL_DEBUG_START1(50, dvp);
+ 	MAC_CHECK(vnode_check_lookup_preflight, cred, dvp, mac_vnode_label(dvp), path, pathlen);
+ 	VFS_KERNEL_DEBUG_END1(50, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1637,6 +1688,9 @@ mac_vnode_check_lookup_postflight(vfs_context_t ctx, struct vnode *vp,
+ 	VFS_KERNEL_DEBUG_START1(108, vp);
+ 	MAC_CHECK(vnode_check_lookup_postflight, cred, vp, mac_vnode_label(vp), resolve_flags);
+ 	VFS_KERNEL_DEBUG_END1(108, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1769,6 +1823,9 @@ mac_vnode_check_readlink(vfs_context_t ctx, struct vnode *vp)
+ 	VFS_KERNEL_DEBUG_START1(55, vp);
+ 	MAC_CHECK(vnode_check_readlink, cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(55, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1793,6 +1850,9 @@ mac_vnode_check_label_update(vfs_context_t ctx, struct vnode *vp,
+ 	MAC_CHECK(vnode_check_label_update, cred, vp, mac_vnode_label(vp), newlabel);
+ 	VFS_KERNEL_DEBUG_END1(56, vp);
+ 
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1833,6 +1893,9 @@ mac_vnode_check_rename(vfs_context_t ctx, struct vnode *fdvp,
+ 	    mac_vnode_label(fvp), fcnp, tdvp, mac_vnode_label(tdvp), tvp,
+ 	    tvp != NULL ? mac_vnode_label(tvp) : NULL, tcnp);
+ 	VFS_KERNEL_DEBUG_END1(57, fvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1855,6 +1918,9 @@ mac_vnode_check_revoke(vfs_context_t ctx, struct vnode *vp)
+ 	VFS_KERNEL_DEBUG_START1(58, vp);
+ 	MAC_CHECK(vnode_check_revoke, cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(58, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1878,6 +1944,9 @@ mac_vnode_check_searchfs(vfs_context_t ctx, struct vnode *vp, struct attrlist *r
+ 	VFS_KERNEL_DEBUG_START1(59, vp);
+ 	MAC_CHECK(vnode_check_searchfs, cred, vp, mac_vnode_label(vp), returnattrs, searchattrs);
+ 	VFS_KERNEL_DEBUG_END1(59, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1900,6 +1969,9 @@ mac_vnode_check_select(vfs_context_t ctx, struct vnode *vp, int which)
+ 	VFS_KERNEL_DEBUG_START1(60, vp);
+ 	MAC_CHECK(vnode_check_select, cred, vp, mac_vnode_label(vp), which);
+ 	VFS_KERNEL_DEBUG_END1(60, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1923,6 +1995,9 @@ mac_vnode_check_setacl(vfs_context_t ctx, struct vnode *vp,
+ 	VFS_KERNEL_DEBUG_START1(61, vp);
+ 	MAC_CHECK(vnode_check_setacl, cred, vp, mac_vnode_label(vp), acl);
+ 	VFS_KERNEL_DEBUG_END1(61, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1946,6 +2021,9 @@ mac_vnode_check_setattrlist(vfs_context_t ctx, struct vnode *vp,
+ 	VFS_KERNEL_DEBUG_START1(62, vp);
+ 	MAC_CHECK(vnode_check_setattrlist, cred, vp, mac_vnode_label(vp), alist);
+ 	VFS_KERNEL_DEBUG_END1(62, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1970,6 +2048,9 @@ mac_vnode_check_setextattr(vfs_context_t ctx, struct vnode *vp,
+ 	MAC_CHECK(vnode_check_setextattr, cred, vp, mac_vnode_label(vp),
+ 	    name, uio);
+ 	VFS_KERNEL_DEBUG_END1(63, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -1992,6 +2073,9 @@ mac_vnode_check_setflags(vfs_context_t ctx, struct vnode *vp, u_long flags)
+ 	VFS_KERNEL_DEBUG_START1(64, vp);
+ 	MAC_CHECK(vnode_check_setflags, cred, vp, mac_vnode_label(vp), flags);
+ 	VFS_KERNEL_DEBUG_END1(64, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2014,6 +2098,9 @@ mac_vnode_check_setmode(vfs_context_t ctx, struct vnode *vp, mode_t mode)
+ 	VFS_KERNEL_DEBUG_START1(65, vp);
+ 	MAC_CHECK(vnode_check_setmode, cred, vp, mac_vnode_label(vp), mode);
+ 	VFS_KERNEL_DEBUG_END1(65, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2037,6 +2124,9 @@ mac_vnode_check_setowner(vfs_context_t ctx, struct vnode *vp, uid_t uid,
+ 	VFS_KERNEL_DEBUG_START1(66, vp);
+ 	MAC_CHECK(vnode_check_setowner, cred, vp, mac_vnode_label(vp), uid, gid);
+ 	VFS_KERNEL_DEBUG_END1(66, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2061,6 +2151,9 @@ mac_vnode_check_setutimes(vfs_context_t ctx, struct vnode *vp,
+ 	MAC_CHECK(vnode_check_setutimes, cred, vp, mac_vnode_label(vp), atime,
+ 	    mtime);
+ 	VFS_KERNEL_DEBUG_END1(67, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2111,6 +2204,9 @@ mac_vnode_check_trigger_resolve(vfs_context_t ctx, struct vnode *dvp,
+ 	VFS_KERNEL_DEBUG_START1(69, dvp);
+ 	MAC_CHECK(vnode_check_trigger_resolve, cred, dvp, mac_vnode_label(dvp), cnp);
+ 	VFS_KERNEL_DEBUG_END1(69, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2189,6 +2285,9 @@ mac_vnode_check_uipc_bind(vfs_context_t ctx, struct vnode *dvp,
+ 	VFS_KERNEL_DEBUG_START1(72, dvp);
+ 	MAC_CHECK(vnode_check_uipc_bind, cred, dvp, mac_vnode_label(dvp), cnp, vap);
+ 	VFS_KERNEL_DEBUG_END1(72, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2211,6 +2310,9 @@ mac_vnode_check_uipc_connect(vfs_context_t ctx, struct vnode *vp, struct socket
+ 	VFS_KERNEL_DEBUG_START1(73, vp);
+ 	MAC_CHECK(vnode_check_uipc_connect, cred, vp, mac_vnode_label(vp), (socket_t) so);
+ 	VFS_KERNEL_DEBUG_END1(73, vp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2907,6 +3009,9 @@ mac_vnode_check_getattrlistbulk(vfs_context_t ctx, struct vnode *vp, struct attr
+ 	MAC_CHECK(vnode_check_getattrlistbulk, cred, vp, alist, options);
+ 	VFS_KERNEL_DEBUG_END1(96, mp);
+ 
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2932,6 +3037,9 @@ mac_vnode_check_copyfile(vfs_context_t ctx, struct vnode *dvp,
+ 	MAC_CHECK(vnode_check_copyfile, cred, dvp, mac_vnode_label(dvp),
+ 	    tvp, tvp ? mac_vnode_label(tvp) : NULL, fvp, mac_vnode_label(fvp), cnp, mode, flags);
+ 	VFS_KERNEL_DEBUG_END1(97, dvp);
++	if (linux64_hook && error == EIO) {
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -2980,6 +3088,17 @@ mac_vnode_notify_will_rename_swap(vfs_context_t ctx,
+ 	VFS_KERNEL_DEBUG_END1(109, fvp);
+ }
+ 
++void
++mac_vnode_notify_end_rename_swap(void)
++{
++#if SECURITY_MAC_CHECK_ENFORCE
++	if (!mac_vnode_enforce) {
++		return;
++	}
++#endif
++	MAC_PERFORM(vnode_notify_end_rename_swap);
++}
++
+ void
+ mac_vnode_notify_rename_swap(vfs_context_t ctx, struct vnode *fdvp,
+     struct vnode *fvp, struct componentname *fcnp, struct vnode *tdvp,

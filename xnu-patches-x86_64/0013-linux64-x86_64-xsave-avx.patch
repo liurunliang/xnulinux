@@ -1,0 +1,175 @@
+Preserve full AVX/AVX2/AVX-512 XSAVE64 state across hosted Ring 3 runs
+
+Detect Linux's live XCR0 (AVX/AVX-512) in init_fpu() without writing
+CR0/CR4/XCR0, allocate matching XSAVE64 areas in linux64_fpu_ensure(),
+and pass xsave_mask to fki_x86_run_user() so YMM/ZMM registers are saved
+and restored across syscalls, traps, and timer IRQs.
+
+diff --git a/osfmk/i386/fpu.c b/osfmk/i386/fpu.c
+index 8183831..94a1899 100644
+--- a/osfmk/i386/fpu.c
++++ b/osfmk/i386/fpu.c
+@@ -469,9 +469,20 @@ init_fpu(void)
+ 	if (linux64_hook) {
+ 		/*
+ 		 * LINUX64: Linux owns CR0/CR4/XCR0 and keeps FPU usable inside fki_enter().
+-		 * Never set CR0.TS (which would cause #NM traps in Ring 0).
++		 * Never set CR0.TS (which would cause #NM traps in Ring 0) or call xsetbv().
++		 * Match Linux's live XCR0 so userspace AVX/AVX2 (YMM) and AVX-512 (ZMM)
++		 * state is fully saved and restored across Ring 3 <-> Ring 0 transitions.
+ 		 */
+ 		fpu_capability = fpu_default = FP;
++		if ((cpuid_features() & CPUID_FEATURE_XSAVE) && (get_cr4() & CR4_OSXSAVE)) {
++			uint64_t host_xcr0 = xgetbv(XCR0);
++			if ((host_xcr0 & AVX512_XMASK) == AVX512_XMASK &&
++			    (cpuid_leaf7_features() & CPUID_LEAF7_FEATURE_AVX512F)) {
++				fpu_capability = fpu_default = AVX512;
++			} else if ((host_xcr0 & AVX_XMASK) == AVX_XMASK) {
++				fpu_capability = fpu_default = AVX;
++			}
++		}
+ 		current_cpu_datap()->cpu_xstate = fpu_default;
+ 		if (cpu_number() == boot_cpu_id) {
+ 			kprintf("LINUX64 fpu_state: %s, state_size: %d\n",
+@@ -713,7 +724,7 @@ fpu_module_init(void)
+ 	/*
+ 	 * If AVX512 is supported, create a separate savearea zone.
+ 	 */
+-	if (fpu_ZMM_capable) {
++	if (fpu_ZMM_capable && ifps_zone[AVX512] == NULL) {
+ 		ifps_zone[AVX512] = zone_create("x86 avx512 save state",
+ 		    fp_state_size(AVX512), ZC_ALIGNMENT_REQUIRED | ZC_ZFREE_CLEARMEM);
+ 	}
+@@ -774,12 +785,14 @@ fpu_switch_context(thread_t old, thread_t new)
+ 		}
+ 	}
+ 
+-	assertf(fpu_YMM_capable ? (xgetbv(XCR0) == xstate_xmask[cdp->cpu_xstate]) : TRUE, "XCR0 mismatch: 0x%llx 0x%x 0x%x", xgetbv(XCR0), cdp->cpu_xstate, xstate_xmask[cdp->cpu_xstate]);
+-	if (new_xstate != (xstate_t) cdp->cpu_xstate) {
+-		DBG("fpu_switch_context(%p,%p) new xstate: %s\n",
+-		    old, new, xstate_name[new_xstate]);
+-		xsetbv(0, xstate_xmask[new_xstate]);
+-		cdp->cpu_xstate = new_xstate;
++	if (!linux64_hook) {
++		assertf(fpu_YMM_capable ? (xgetbv(XCR0) == xstate_xmask[cdp->cpu_xstate]) : TRUE, "XCR0 mismatch: 0x%llx 0x%x 0x%x", xgetbv(XCR0), cdp->cpu_xstate, xstate_xmask[cdp->cpu_xstate]);
++		if (new_xstate != (xstate_t) cdp->cpu_xstate) {
++			DBG("fpu_switch_context(%p,%p) new xstate: %s\n",
++			    old, new, xstate_name[new_xstate]);
++			xsetbv(0, xstate_xmask[new_xstate]);
++			cdp->cpu_xstate = new_xstate;
++		}
+ 	}
+ 	set_ts();
+ }
+@@ -1721,7 +1734,7 @@ fpUDflt(user_addr_t rip)
+ 	/*
+ 	 * Fail if this machine doesn't support AVX512
+ 	 */
+-	if (!fpu_ZMM_capable) {
++	if (!fpu_ZMM_capable || linux64_hook) {
+ 		return 1;
+ 	}
+ 
+@@ -1879,20 +1892,52 @@ linux64_fpu_ensure(thread_t thread)
+ 	struct x86_fx_thread_state *ifps = pcb->ifps;
+ 
+ 	if (ifps == NULL) {
+-		ifps = fp_state_alloc(FP);
++		xstate_t xs = fpu_default;
++		ifps = fp_state_alloc(xs);
+ 		if (ifps == NULL) {
+ 			return NULL;
+ 		}
+-		if (default_fx_state.fx.fx_MXCSR != 0) {
+-			bcopy(&default_fx_state.fx, ifps, sizeof(*ifps));
++		if (xs == AVX512) {
++			bcopy(&default_avx512_state, ifps, fp_state_size(AVX512));
++			ifps->fp_save_layout = XSAVE64;
++		} else if (xs == AVX) {
++			bcopy(&default_avx_state, ifps, fp_state_size(AVX));
++			ifps->fp_save_layout = XSAVE64;
+ 		} else {
+-			ifps->fx_control = 0x037f;
+-			ifps->fx_MXCSR = 0x1f80;
++			if (default_fx_state.fx.fx_MXCSR != 0) {
++				bcopy(&default_fx_state.fx, ifps, sizeof(*ifps));
++			} else {
++				ifps->fx_control = 0x037f;
++				ifps->fx_MXCSR = 0x1f80;
++			}
++			ifps->fp_save_layout = FXSAVE64;
+ 		}
+-		ifps->fp_save_layout = FXSAVE64;
+ 		ifps->fp_valid = TRUE;
+-		pcb->xstate = FP;
++		pcb->xstate = xs;
+ 		pcb->ifps = ifps;
+ 	}
+ 	return ifps;
+ }
++
++uint64_t
++linux64_fpu_xmask(thread_t thread, size_t *out_size)
++{
++	pcb_t pcb = THREAD_TO_PCB(thread);
++	xstate_t xs = pcb->xstate;
++	if (xs == AVX512) {
++		if (out_size) {
++			*out_size = fp_state_size(AVX512);
++		}
++		return xstate_xmask[AVX512];
++	}
++	if (xs == AVX) {
++		if (out_size) {
++			*out_size = fp_state_size(AVX);
++		}
++		return xstate_xmask[AVX];
++	}
++	if (out_size) {
++		*out_size = fp_state_size(FP);
++	}
++	return 0;
++}
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+index 1eb95b5..b9c1bc3 100644
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -1913,6 +1913,7 @@ thread_exception_return(void)
+ }
+ #endif
+ 
++extern uint64_t linux64_fpu_xmask(thread_t thread, size_t *out_size);
+ extern void unix_syscall64(x86_saved_state_t *state) __dead2;
+ extern void mach_call_munger64(x86_saved_state_t *state) __dead2;
+ extern void machdep_syscall64(x86_saved_state_t *state) __dead2;
+@@ -1969,11 +1970,14 @@ linux64_x86_user_return(void)
+ 			continue;
+ 		}
+ 
+-		uint8_t fx_bounce[512] __attribute__((aligned(64)));
++		uint8_t fx_bounce[2688] __attribute__((aligned(64)));
++		size_t fx_size = 512;
++		uint64_t xsave_mask = (fx_area != NULL) ? linux64_fpu_xmask(thread, &fx_size) : 0;
+ 		uint64_t fx_ptr = (uint64_t)(uintptr_t)fx_area;
+ 		boolean_t fx_bounced = FALSE;
+-		if (fx_area != NULL && fx_ptr < 0xffffff8000000000ULL) {
+-			bcopy(fx_area, fx_bounce, 512);
++		if (fx_area != NULL &&
++		    (fx_ptr < 0xffffff8000000000ULL || (xsave_mask != 0 && (fx_ptr & 63ULL) != 0))) {
++			bcopy(fx_area, fx_bounce, fx_size);
+ 			fx_ptr = (uint64_t)(uintptr_t)fx_bounce;
+ 			fx_bounced = TRUE;
+ 		}
+@@ -1994,10 +1998,11 @@ linux64_x86_user_return(void)
+ 		req.gsbase = pcb->cthread_self;
+ 		req.cr3    = pmap->pm_cr3;
+ 		req.fx_ptr = fx_ptr;
++		req.xsave_mask = xsave_mask;
+ 
+ 		linux64_call(LINUX64_CALL_X86_USER_RUN, &req);
+ 		if (fx_bounced) {
+-			bcopy(fx_bounce, fx_area, 512);
++			bcopy(fx_bounce, fx_area, fx_size);
+ 		}
+ 		if (req.result != 0) {
+ 			panic("linux64_x86_user_return: LINUX64_CALL_X86_USER_RUN failed: %lld",

@@ -725,6 +725,7 @@ int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *s
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, gsbase) != 0x98);
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, cr3) != 0xa0);
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, fx_ptr) != 0xa8);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, xsave_mask) != 0xb0);
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_stop, kind) != 0x00);
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_stop, vector) != 0x04);
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_stop, err_code) != 0x08);
@@ -747,8 +748,14 @@ int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *s
 		regs->fsbase = 0;
 	if (regs->gsbase >= 0x0000800000000000ULL)
 		regs->gsbase = 0;
-	if (regs->fx_ptr && (regs->fx_ptr & 15ULL))
-		return -EINVAL;
+	if (regs->fx_ptr) {
+		if (regs->xsave_mask) {
+			if (!boot_cpu_has(X86_FEATURE_OSXSAVE) || (regs->fx_ptr & 63ULL))
+				return -EINVAL;
+		} else if (regs->fx_ptr & 15ULL) {
+			return -EINVAL;
+		}
+	}
 
 	cpu = smp_processor_id();
 	ctx = fki_user_ctx[cpu];

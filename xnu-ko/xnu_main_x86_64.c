@@ -41,6 +41,12 @@ static int hostdisk_rw;
 module_param(hostdisk_rw, int, 0444);
 static char *disk;
 module_param(disk, charp, 0444);
+static char *root_uuid;
+module_param(root_uuid, charp, 0444);
+static char *boot_uuid;
+module_param(boot_uuid, charp, 0444);
+static char *preboot_uuid;
+module_param(preboot_uuid, charp, 0444);
 static char *trustcache;
 module_param(trustcache, charp, 0444);
 static char *console_in;
@@ -508,6 +514,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		regs.rip    = q->rip;    regs.rflags = q->rflags;
 		regs.fsbase = q->fsbase; regs.gsbase = q->gsbase;
 		regs.cr3    = q->cr3;    regs.fx_ptr = q->fx_ptr;
+		regs.xsave_mask = q->xsave_mask;
 		x_zero(&stop, sizeof(stop));
 
 		err = fki_x86_run_user(&regs, &stop);
@@ -960,16 +967,38 @@ static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned lo
 	adt_prop(&a, "compatible", compat, sizeof(compat));
 	adt_prop_str(&a, "serial-number", "XNULINUX0001");
 
-	/* /chosen: 6 props, 3 children (memory-map, manifest-properties, asmb) */
-	adt_node(&a, 6, 3);
-	adt_prop_str(&a, "name", "chosen");
-	adt_prop(&a, "random-seed", seed, sizeof(seed));
+	/* /chosen: 6 (+ optional UUID props), 3 children (memory-map, manifest-properties, asmb) */
 	{
-		static unsigned char nvram[0x10000];
-		adt_prop_u32(&a, "nvram-bank-size", sizeof(nvram));
-		adt_prop_u32(&a, "nvram-bank-count", 1);
-		adt_prop_u32(&a, "nvram-current-bank", 0);
-		adt_prop(&a, "nvram-proxy-data", nvram, sizeof(nvram));
+		char root_matching[256] = "";
+		int has_boot = (boot_uuid && boot_uuid[0]) ? 1 : 0;
+		int has_preboot = (preboot_uuid && preboot_uuid[0]) ? 1 : 0;
+		int has_root = 0;
+
+		if (root_uuid && x_strlen(root_uuid) == 36) {
+			static const char pre[] = "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
+			    "<dict><key>UUID</key><string>";
+			static const char post[] = "</string></dict></dict>";
+			x_memcpy(root_matching, pre, sizeof(pre) - 1);
+			x_memcpy(root_matching + sizeof(pre) - 1, root_uuid, 36);
+			x_memcpy(root_matching + sizeof(pre) - 1 + 36, post, sizeof(post));
+			has_root = 1;
+		}
+		adt_node(&a, 6 + has_root + has_boot + has_preboot, 3);
+		if (has_root)
+			adt_prop_str(&a, "root-matching", root_matching);
+		if (has_boot)
+			adt_prop_str(&a, "boot-uuid", boot_uuid);
+		if (has_preboot)
+			adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
+		adt_prop_str(&a, "name", "chosen");
+		adt_prop(&a, "random-seed", seed, sizeof(seed));
+		{
+			static unsigned char nvram[0x10000];
+			adt_prop_u32(&a, "nvram-bank-size", sizeof(nvram));
+			adt_prop_u32(&a, "nvram-bank-count", 1);
+			adt_prop_u32(&a, "nvram-current-bank", 0);
+			adt_prop(&a, "nvram-proxy-data", nvram, sizeof(nvram));
+		}
 	}
 
 	/* /chosen/memory-map */

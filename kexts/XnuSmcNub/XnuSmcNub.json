@@ -1,0 +1,31 @@
+{
+  "name": "XnuSmcNub",
+  "bundle": "org.xnulinux.driver.XnuSmcNub",
+  "version": "1.0.0",
+  "objects": "build/macos26-intel/native-kexts/XnuSmcNub/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOACPIFamily": "1.4",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "XnuSmcNub": {
+      "CFBundleIdentifier": "org.xnulinux.driver.XnuSmcNub",
+      "IOClass": "XnuSmcNub",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "XnuSmcNub"
+    }
+  },
+  "vtable": {
+    "class": "XnuSmcDevice",
+    "base": "IOACPIPlatformDevice",
+    "base_kext": "com.apple.iokit.IOACPIFamily",
+    "slots": 336
+  }
+}

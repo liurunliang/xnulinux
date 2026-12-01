@@ -148,7 +148,8 @@ struct linux64_x86_user_req {
 	__UINT64_TYPE__ rip, rflags;
 	__UINT64_TYPE__ fsbase, gsbase;
 	__UINT64_TYPE__ cr3;
-	__UINT64_TYPE__ fx_ptr;		/* optional 16-byte-aligned 512-byte FXSAVE64 area (0 = skip) */
+	__UINT64_TYPE__ fx_ptr;		/* optional 16-byte (FXSAVE64) or 64-byte (XSAVE64) aligned save area (0 = skip) */
+	__UINT64_TYPE__ xsave_mask;	/* 0 = legacy FXSAVE64/FXRSTOR64; nonzero = XSAVE64/XRSTOR64 mask (e.g. 0x7 for AVX) */
 	__INT32_TYPE__ stop_kind;	/* LINUX64_STOP_* */
 	__INT32_TYPE__ vector;		/* IDT vector (0..255), 0 for SYSCALL */
 	__UINT64_TYPE__ err_code;	/* hardware error code (or 0) */

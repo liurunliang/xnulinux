@@ -51,6 +51,7 @@
 #define REGS_GSBASE		0x98
 #define REGS_CR3		0xa0
 #define REGS_FX_PTR		0xa8
+#define REGS_XSAVE_MASK		0xb0
 
 /* Must match struct fki_x86_user_stop in fki.h. */
 #define STOP_KIND		0x00
@@ -105,11 +106,19 @@ SYM_CODE_START(fki_x86_user_enter)
 	movq	%rdi, %r12			/* %r12 = ctx */
 	movq	CTX_REGS_PTR(%r12), %r13	/* %r13 = regs */
 
-	/* Restore optional user FXSAVE64 (x87/SSE) state before entering Ring 3. */
-	movq	REGS_FX_PTR(%r13), %rax
-	testq	%rax, %rax
+	/* Restore optional user XSAVE64 (x87/SSE/AVX/AVX-512) or FXSAVE64 state before entering Ring 3. */
+	movq	REGS_FX_PTR(%r13), %rcx
+	testq	%rcx, %rcx
 	jz	.Lno_fxrstor
-	fxrstor64 (%rax)
+	movq	REGS_XSAVE_MASK(%r13), %rax
+	testq	%rax, %rax
+	jz	.Ldo_fxrstor
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	xrstor64 (%rcx)
+	jmp	.Lno_fxrstor
+.Ldo_fxrstor:
+	fxrstor64 (%rcx)
 .Lno_fxrstor:
 
 	/* Point TSS.sp0 to &ctx->self (16-byte aligned top of ctx->trap_stack). */
@@ -220,11 +229,19 @@ SYM_CODE_START_LOCAL(fki_x86_user_syscall_entry)
 	swapgs
 	movq	%rax, REGS_GSBASE(%rdi)
 
-	/* Save optional user FXSAVE64 state before restoring Linux. */
-	movq	REGS_FX_PTR(%rdi), %rax
-	testq	%rax, %rax
+	/* Save optional user XSAVE64 or FXSAVE64 state before restoring Linux. */
+	movq	REGS_FX_PTR(%rdi), %rcx
+	testq	%rcx, %rcx
 	jz	.Lsc_no_fxsave
-	fxsave64 (%rax)
+	movq	REGS_XSAVE_MASK(%rdi), %rax
+	testq	%rax, %rax
+	jz	.Lsc_do_fxsave
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	xsave64 (%rcx)
+	jmp	.Lsc_no_fxsave
+.Lsc_do_fxsave:
+	fxsave64 (%rcx)
 .Lsc_no_fxsave:
 
 	movq	%gs:CTX_STOP_PTR, %rsi
@@ -288,10 +305,18 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	rdgsbase %rcx
 	movq	%rcx, REGS_GSBASE(%rax)
 
-	/* Save optional user FXSAVE64 state before restoring Linux / forwarding IRQ. */
+	/* Save optional user XSAVE64 or FXSAVE64 state before restoring Linux / forwarding IRQ. */
 	movq	REGS_FX_PTR(%rax), %rcx
 	testq	%rcx, %rcx
 	jz	.Ltrap_no_fxsave
+	movq	REGS_XSAVE_MASK(%rax), %rax
+	testq	%rax, %rax
+	jz	.Ltrap_do_fxsave
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	xsave64 (%rcx)
+	jmp	.Ltrap_no_fxsave
+.Ltrap_do_fxsave:
 	fxsave64 (%rcx)
 .Ltrap_no_fxsave:
 

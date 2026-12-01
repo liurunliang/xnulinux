@@ -161,7 +161,8 @@ poweroff -f
 
 
 def build_desktop_overlay(
-    out_tar: Path, share_dir: Path, bundle_dir: Path, user: str, pw: str, uid: int, enable_spotlight: bool = False,
+    out_tar: Path, share_dir: Path, bundle_dir: Path, user: str, pw: str, uid: int,
+    enable_spotlight: bool = False, include_prelogin_shell: bool = True,
 ):
     # Read the existing preferences and the installed macOS version from the image.
     sv = plistlib.loads((share_dir / "SystemVersion.plist").read_bytes())
@@ -286,10 +287,10 @@ def build_desktop_overlay(
                     add_tar_bytes(tf, arc, p.read_bytes(), mode)
             print(f"  Staged Metal bundle: {bundle_dir} -> /Library/GPUBundles/XnuCpuMetal.bundle")
 
-        # Stage native xnu-desktop shell + prelogin helper + LaunchDaemon if built alongside bundle
+        # Stage native xnu-desktop shell + prelogin helper + LaunchDaemons if requested
         desktop_bin = bundle_dir.parent / "xnu-desktop"
         prelogin_dylib = bundle_dir.parent / "libxnu_prelogin_win.dylib"
-        if desktop_bin.is_file():
+        if include_prelogin_shell and desktop_bin.is_file():
             add_tar_dir(tf, "Library/Application Support", 0o755)
             add_tar_dir(tf, "Library/Application Support/xnulinux", 0o755)
             add_tar_bytes(tf, "Library/Application Support/xnulinux/xnu-desktop", desktop_bin.read_bytes(), 0o755)
@@ -312,6 +313,8 @@ def main():
     ap.add_argument("--password", default="xnulinux")
     ap.add_argument("--uid", type=int, default=501)
     ap.add_argument("--enable-spotlight", action="store_true", help="Enable the guest metadata indexer and Spotlight jobs")
+    ap.add_argument("--no-prelogin-shell", action="store_true",
+                    help="Configure pure native macOS desktop (omit xnu-desktop and system-domain prelogin LaunchDaemons; for genuine Intel Macs with hardware Apple SMC)")
     args = ap.parse_args()
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", args.user) or not 1 <= args.uid <= 2**31 - 1:
         ap.error("--user must be a local account name and --uid must be a positive user ID")
@@ -358,11 +361,26 @@ rm -rf /mnt/Library/GPUBundles/XnuCpuMetal.bundle
 
     print("=== [2/3] Building desktop overlay tar (gui-user + XnuCpuMetal.bundle + WindowServer enabled) ===")
     overlay_tar = work / "desktop-overlay.tar"
-    build_desktop_overlay(overlay_tar, share, bundle_dir, args.user, args.password, args.uid, args.enable_spotlight)
+    build_desktop_overlay(
+        overlay_tar, share, bundle_dir, args.user, args.password, args.uid,
+        args.enable_spotlight, include_prelogin_shell=not args.no_prelogin_shell,
+    )
+
+    clean_prelogin_sh = ""
+    if args.no_prelogin_shell:
+        clean_prelogin_sh = """
+rm -f /mnt/Library/LaunchDaemons/xnulinux.desktop.plist \
+      /mnt/Library/LaunchDaemons/xnulinux.pboard.plist \
+      /mnt/Library/LaunchDaemons/xnulinux.thumbnails.plist \
+      /mnt/Library/LaunchDaemons/xnulinux.quicklook.plist \
+      /mnt/Library/LaunchDaemons/xnulinux.windowmanager.plist
+rm -rf "/mnt/Library/Application Support/xnulinux"
+"""
 
     print("=== [3/3] Extracting desktop overlay into HFS+ rootfs ===")
     run_hfs_vm(work, hfs_img, share, f"""
 umask 0
+{clean_prelogin_sh}
 # BusyBox tar preserves numeric uid/gid and replaces existing files by default,
 # but does not accept GNU --numeric-owner/--overwrite flags.
 tar -xf /dev/vdb -C /mnt || {{ echo "TAR_EXTRACT_FAIL"; poweroff -f; }}

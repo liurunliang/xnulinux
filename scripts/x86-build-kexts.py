@@ -34,6 +34,7 @@ DEFAULT_KEXTS = {
     "XnuFramebuffer": [ROOT / "kexts/XnuFramebuffer/XnuFramebuffer.cpp"],
     "XnuDrm": [ROOT / "kexts/XnuDrm/XnuDrm.cpp"],
     "XnuCpuMetal": [ROOT / "kexts/XnuCpuMetal/XnuCpuMetal.cpp"],
+    "XnuSmcNub": [ROOT / "kexts/XnuSmcNub/XnuSmcNub.cpp"],
 }
 
 

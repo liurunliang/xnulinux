@@ -1,0 +1,42 @@
+Mount APFS Preboot volume at /System/Volumes/Preboot before launchd on x86_64
+
+When booting from a native APFS root volume on x86_64 (disk= + root_uuid=
++ preboot_uuid=), mount /System/Volumes/Preboot from /chosen/preboot-uuid
+before launching PID 1 so dyld finds the OS/App cryptex shared caches,
+matching arm64 0003-linux64-boot-without-iboot.patch.
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index ffe7ce0..a05da1b 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -80,6 +80,7 @@
+  */
+ 
+ #include <sys/param.h>
++#include <linux64/linux64.h>
+ #include <sys/filedesc.h>
+ #include <sys/kernel.h>
+ #include <sys/mount_internal.h>
+@@ -1005,6 +1006,22 @@ bsd_init(void)
+ 	}
+ #endif /* DEVFS */
+ 
++#if CONFIG_MOUNT_PREBOOTRECOVERY
++	{
++		/*
++		 * LINUX64 (xnulinux): hosted APFS root without iBoot. Mount the container's
++		 * Preboot volume at /System/Volumes/Preboot before launchd runs (matching
++		 * arm64) so dyld finds the OS/App cryptex shared cache.
++		 */
++		if (linux64_hook && rootvnode && strcmp(rootvnode->v_mount->mnt_vfsstat.f_fstypename, "apfs") == 0) {
++			char prebootpath[] = "/System/Volumes/Preboot"; /* !const because of internal casting */
++			int perr = kernel_mount("apfs", NULLVP, NULLVP, prebootpath, rootvnode->v_mount, 0, 0,
++			    KERNEL_MOUNT_PREBOOTVOL, vfs_context_kernel());
++			printf("LINUX64: Preboot volume at %s: %d\n", prebootpath, perr);
++		}
++	}
++#endif
++
+ #if CONFIG_BASESYSTEMROOT
+ #if CONFIG_IMAGEBOOT
+ 	if (bsdmgroot_bootable()) {
