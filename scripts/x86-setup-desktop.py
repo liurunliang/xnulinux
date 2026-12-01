@@ -240,7 +240,6 @@ def build_desktop_overlay(
             "HOME": f"/Users/{user}",
             "USER": user,
             "LOGNAME": user,
-            "DYLD_INSERT_LIBRARIES": "/Library/Application Support/xnulinux/libxnu_prelogin_win.dylib",
         },
         "MachServices": {
             "com.apple.windowmanager.dragserver": True,
@@ -364,8 +363,12 @@ rm -rf /mnt/Library/GPUBundles/XnuCpuMetal.bundle
     print("=== [3/3] Extracting desktop overlay into HFS+ rootfs ===")
     run_hfs_vm(work, hfs_img, share, f"""
 umask 0
-tar -x --numeric-owner --overwrite -f /dev/vdb -C /mnt
+# BusyBox tar preserves numeric uid/gid and replaces existing files by default,
+# but does not accept GNU --numeric-owner/--overwrite flags.
+tar -xf /dev/vdb -C /mnt || {{ echo "TAR_EXTRACT_FAIL"; poweroff -f; }}
+chown -R {args.uid}:20 "/mnt/Users/{args.user}"
 ls -la /mnt/Library/GPUBundles/XnuCpuMetal.bundle/Contents/MacOS /mnt/Library/GPUBundles/XnuCpuMetal.bundle/Contents/Frameworks
+ls -la "/mnt/Library/Application Support/xnulinux" /mnt/Library/LaunchDaemons/xnulinux.* 2>/dev/null || true
 ls -ld /mnt/private/var/db/dslocal/nodes/Default /mnt/Users/{args.user}
 """, extra_drive=overlay_tar)
 

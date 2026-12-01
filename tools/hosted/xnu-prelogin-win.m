@@ -44,6 +44,7 @@ static int g_kbdSock = -1;
 static char g_kbdSockPath[128];
 static char g_menuJsonPath[128];
 static int g_lastAppearance = -1; // -1 unset, 0 light, 1 dark
+static volatile int g_menuExportScheduled = 0;
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;      // 'XKBD' | 'XMNU' | 'XRAI'
@@ -122,9 +123,9 @@ static void xnu_sync_appearance(void)
     [NSApp setAppearance:[NSAppearance appearanceNamed:name]];
 }
 
-static void xnu_export_main_menu(void)
+static void xnu_export_main_menu(BOOL allowDelegateUpdate)
 {
-    if (!NSApp)
+    if (!NSApp || ![NSApp isRunning] || [NSApp modalWindow] != nil)
         return;
     NSMenu *mainMenu = [NSApp mainMenu];
     if (!mainMenu || mainMenu.itemArray.count == 0)
@@ -141,8 +142,8 @@ static void xnu_export_main_menu(void)
         if (top.isHidden || !top.submenu)
             continue;
         NSMenu *sub = top.submenu;
-        // Let dynamic menus (Finder, Terminal, TextEdit) update their items
-        if ([sub.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) {
+        // Let dynamic menus update only when explicitly requested on a clean runloop turn
+        if (allowDelegateUpdate && [sub.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) {
             @try {
                 [sub.delegate menuNeedsUpdate:sub];
             } @catch (NSException *ex) {
@@ -150,10 +151,13 @@ static void xnu_export_main_menu(void)
             }
         }
         NSString *title = sub.title.length ? sub.title : top.title;
+        if (i == 0) {
+            // macOS always displays the localized app name for menu index 0
+            // (e.g., Terminal's nib names menu 0 "Terminal 2").
+            title = appName;
+        }
         if (!title.length)
             continue;
-        if (i == 0 && ([title isEqualToString:@"Apple"] || [title isEqualToString:@""]))
-            title = appName;
 
         NSMutableArray *itemsArr = [NSMutableArray array];
         NSArray<NSMenuItem *> *subItems = sub.itemArray;
@@ -213,6 +217,18 @@ static void xnu_export_main_menu(void)
     }
 }
 
+static void xnu_schedule_menu_sync(BOOL allowDelegateUpdate)
+{
+    if (g_menuExportScheduled)
+        return;
+    g_menuExportScheduled = 1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        g_menuExportScheduled = 0;
+        xnu_sync_appearance();
+        xnu_export_main_menu(allowDelegateUpdate);
+    });
+}
+
 static void xnu_claim_focus(void)
 {
     char tmp[64];
@@ -227,8 +243,9 @@ static void xnu_claim_focus(void)
         (void)chmod(tmp, 0666);
         (void)rename(tmp, "/tmp/xnu-focus-pid");
     }
-    xnu_sync_appearance();
-    xnu_export_main_menu();
+    // Defer menu export & appearance sync off orderWindow:/sendEvent: call stacks
+    // so we never re-enter Finder/AppKit window delegates mid-transition.
+    xnu_schedule_menu_sync(NO);
 }
 
 static void xnu_prep_window(NSWindow *w)
@@ -391,7 +408,7 @@ static void xnu_dispatch_packet(XnuKbdPacket pkt)
             return;
         }
         if (pkt.isDown == 3) {
-            xnu_export_main_menu();
+            xnu_export_main_menu(YES);
             return;
         }
         // Raise & focus normal windows (deminiaturize if minimized; open new if none visible)
@@ -438,7 +455,7 @@ static void xnu_dispatch_packet(XnuKbdPacket pkt)
         } @catch (NSException *ex) {
             (void)ex;
         }
-        xnu_export_main_menu();
+        xnu_schedule_menu_sync(NO);
         return;
     }
 
@@ -568,7 +585,10 @@ static void xnu_start_services(void)
                 usingBlock:^(NSNotification *n) {
                     (void)n;
                     xnu_sync_appearance();
-                    xnu_export_main_menu();
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        xnu_export_main_menu(NO);
+                    });
                 }];
 
     // Watch WindowServer PID so apps exit cleanly if WindowServer restarts
@@ -592,10 +612,26 @@ static void xnu_start_services(void)
     }
 }
 
+static BOOL xnu_is_excluded_daemon(void)
+{
+    NSString *name = [[NSProcessInfo processInfo] processName];
+    if (!name.length)
+        return NO;
+    static NSSet<NSString *> *sExcluded = nil;
+    if (!sExcluded) {
+        sExcluded = [NSSet setWithArray:@[
+            @"WindowManager", @"Dock", @"Spotlight", @"WallpaperAgent",
+            @"ControlCenter", @"SystemUIServer", @"loginwindow", @"xnu-desktop",
+            @"quicklookd", @"QuickLookUIService", @"com.apple.quicklook.ThumbnailsAgent",
+        ]];
+    }
+    return [sExcluded containsObject:name];
+}
+
 __attribute__((constructor))
 static void xnu_prelogin_win_init(void)
 {
-    if (!xnu_is_prelogin())
+    if (!xnu_is_prelogin() || xnu_is_excluded_daemon())
         return;
     Class winCls = [NSWindow class];
     Method m0 = class_getInstanceMethod(winCls, @selector(initWithContentRect:styleMask:backing:defer:));

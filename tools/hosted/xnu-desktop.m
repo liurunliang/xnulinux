@@ -186,19 +186,32 @@ static NSString *app_bundle_for_pid(pid_t pid)
     return nil;
 }
 
-static NSArray<NSNumber *> *list_hooked_gui_pids(void)
+static BOOL is_excluded_gui_name(NSString *name)
 {
-    NSMutableArray<NSNumber *> *res = [NSMutableArray array];
+    if (!name.length)
+        return YES;
+    static NSSet<NSString *> *sEx = nil;
+    if (!sEx) {
+        sEx = [NSSet setWithArray:@[
+            @"WindowManager", @"Dock", @"Spotlight", @"WallpaperAgent",
+            @"ControlCenter", @"SystemUIServer", @"loginwindow", @"xnu-desktop",
+            @"quicklookd", @"QuickLookUIService",
+        ]];
+    }
+    return [sEx containsObject:name];
+}
+
+static void cleanup_stale_ipc_files(void)
+{
     DIR *d = opendir("/tmp");
     if (!d)
-        return res;
+        return;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         int pid = 0;
-        if (sscanf(de->d_name, "xnu-kbd-%d.sock", &pid) == 1 && pid > 1) {
-            if (kill((pid_t)pid, 0) == 0) {
-                [res addObject:@(pid)];
-            } else {
+        if ((sscanf(de->d_name, "xnu-kbd-%d.sock", &pid) == 1 ||
+             sscanf(de->d_name, "xnu-menu-%d.json", &pid) == 1) && pid > 1) {
+            if (kill((pid_t)pid, 0) != 0 || !app_bundle_for_pid((pid_t)pid)) {
                 char stale[256];
                 snprintf(stale, sizeof(stale), "/tmp/%s", de->d_name);
                 unlink(stale);
@@ -206,8 +219,76 @@ static NSArray<NSNumber *> *list_hooked_gui_pids(void)
         }
     }
     closedir(d);
-    [res sortUsingSelector:@selector(compare:)];
-    return res;
+}
+
+static BOOL is_user_gui_app_pid(pid_t pid)
+{
+    if (pid <= 1 || kill(pid, 0) != 0)
+        return NO;
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    path[0] = '\0';
+    if (proc_pidpath(pid, path, (uint32_t)sizeof(path)) <= 0)
+        return NO;
+    NSString *s = [NSString stringWithUTF8String:path];
+    if (![s containsString:@".app/Contents/MacOS/"])
+        return NO;
+    if ([s containsString:@".xpc/"] ||
+        [s containsString:@"/XPCServices/"] ||
+        [s containsString:@"/PlugIns/"] ||
+        [s containsString:@"/Frameworks/"] ||
+        [s containsString:@"/Helpers/"] ||
+        [s containsString:@"/Library/LoginItems/"] ||
+        [s containsString:@"/Support/"] ||
+        [s containsString:@"/Resources/"])
+        return NO;
+    NSString *pname = process_name_for_pid(pid);
+    if (is_excluded_gui_name(pname))
+        return NO;
+    return YES;
+}
+
+static NSArray<NSNumber *> *list_hooked_gui_pids(void)
+{
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
+    DIR *d = opendir("/tmp");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            int pid = 0;
+            if (sscanf(de->d_name, "xnu-kbd-%d.sock", &pid) == 1 && pid > 1) {
+                if (is_user_gui_app_pid((pid_t)pid)) {
+                    [seen addObject:@(pid)];
+                } else if (kill((pid_t)pid, 0) != 0) {
+                    char stale[256];
+                    snprintf(stale, sizeof(stale), "/tmp/%s", de->d_name);
+                    unlink(stale);
+                }
+            }
+        }
+        closedir(d);
+    }
+
+    // Also include sandboxed Apple GUI apps (e.g., Grapher, Digital Color Meter)
+    // whose App Sandbox prevents binding /tmp/xnu-kbd-<pid>.sock.
+    int nbytes = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (nbytes > 0) {
+        size_t count = (size_t)nbytes / sizeof(pid_t) + 32;
+        pid_t *pids = (pid_t *)calloc(count, sizeof(pid_t));
+        if (pids) {
+            int got = proc_listpids(PROC_ALL_PIDS, 0, pids, (int)(count * sizeof(pid_t)));
+            if (got > 0) {
+                size_t n = (size_t)got / sizeof(pid_t);
+                for (size_t i = 0; i < n; i++) {
+                    if (is_user_gui_app_pid(pids[i]))
+                        [seen addObject:@((int)pids[i])];
+                }
+            }
+            free(pids);
+        }
+    }
+
+    NSArray<NSNumber *> *sorted = [[seen allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    return sorted;
 }
 
 static BOOL is_login_done(void)
@@ -410,10 +491,23 @@ static void write_appearance_file(BOOL dark)
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
 
+@interface XnuClickThroughButton : NSButton
+@end
+
+@implementation XnuClickThroughButton
+- (BOOL)acceptsFirstMouse:(NSEvent *)event
+{
+    (void)event;
+    return YES;
+}
+@end
+
 @class XnuDesktopHost;
 
-@interface XnuDockItemButton : NSButton
-@property NSInteger specIndex;
+@interface XnuDockItemButton : XnuClickThroughButton
+@property NSInteger specIndex; // >=0 for pinned kDockSpecs, -1 for dynamic running app
+@property pid_t dynamicPid;
+@property (copy) NSString *dynamicTitle;
 @property BOOL appRunning;
 @property (weak) XnuDesktopHost *host;
 @end
@@ -423,11 +517,21 @@ static void write_appearance_file(BOOL dark)
 @property (strong) XnuWallpaperView *wallpaperView;
 @property (strong) XnuPanelWindow *menuBarWin;
 @property (strong) NSView *dynamicMenuContainer;
+@property (strong) XnuPanelWindow *menuPopoverWin;
+@property (strong) XnuPanelWindow *menuSubPopoverWin;
+@property (strong) NSArray<NSMenuItem *> *menuPopoverItems;
+@property (strong) NSArray<NSMenuItem *> *menuSubPopoverItems;
+@property (weak) NSButton *menuPopoverAnchor;
 @property (strong) XnuPanelWindow *dockWin;
+@property (strong) NSVisualEffectView *dockContentView;
+@property (strong) NSArray<NSNumber *> *dockDynamicPids;
 @property (strong) NSWindow *aboutWin;
+@property (strong) NSWindow *forceQuitWin;
+@property (strong) NSView *forceQuitListView;
 @property (strong) XnuPanelWindow *controlCenterWin;
 @property (strong) XnuPanelWindow *spotlightWin;
 @property (strong) XnuPanelWindow *switcherWin;
+@property CFAbsoluteTime lastFinderSpawnTime;
 
 @property (strong) NSTextField *statusLabel;
 @property (strong) NSTextField *clockLabel;
@@ -647,10 +751,32 @@ static void write_appearance_file(BOOL dark)
     send_kbd_packet_to_pid(self.kbdOutSock, pid, &pkt);
 }
 
+- (void)dismissMenuPopovers
+{
+    if (self.menuSubPopoverWin && self.menuSubPopoverWin.isVisible)
+        [self.menuSubPopoverWin orderOut:nil];
+    if (self.menuPopoverWin && self.menuPopoverWin.isVisible)
+        [self.menuPopoverWin orderOut:nil];
+    self.menuPopoverAnchor = nil;
+    self.menuPopoverItems = nil;
+    self.menuSubPopoverItems = nil;
+}
+
+- (void)dismissPopovers
+{
+    [self dismissMenuPopovers];
+    if (self.controlCenterWin && self.controlCenterWin.isVisible)
+        [self.controlCenterWin orderOut:nil];
+    if (self.spotlightWin && self.spotlightWin.isVisible)
+        [self.spotlightWin orderOut:nil];
+}
+
 - (void)openNewFinderWindow
 {
+    [self dismissPopovers];
     pid_t fpid = find_process_by_name("Finder");
     if (fpid <= 0) {
+        self.lastFinderSpawnTime = CFAbsoluteTimeGetCurrent();
         [self spawnNativeApp:"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"];
         return;
     }
@@ -659,12 +785,18 @@ static void write_appearance_file(BOOL dark)
 
 - (void)ensureFinderRunning
 {
-    if (find_process_by_name("Finder") <= 0)
-        [self spawnNativeApp:"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"];
+    if (find_process_by_name("Finder") > 0)
+        return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.lastFinderSpawnTime > 0 && (now - self.lastFinderSpawnTime) < 4.0)
+        return;
+    self.lastFinderSpawnTime = now;
+    [self spawnNativeApp:"/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"];
 }
 
 - (void)launchDockSpecIndex:(NSInteger)idx
 {
+    [self dismissPopovers];
     if (idx < 0 || (size_t)idx >= kDockSpecCount)
         return;
     const XnuDockItemSpec *sp = &kDockSpecs[idx];
@@ -689,11 +821,32 @@ static void write_appearance_file(BOOL dark)
 
 - (void)dockButtonClicked:(XnuDockItemButton *)sender
 {
+    if (sender.specIndex < 0 && sender.dynamicPid > 1) {
+        [self dismissPopovers];
+        [self sendControlCode:0 toPid:sender.dynamicPid];
+        return;
+    }
     [self launchDockSpecIndex:sender.specIndex];
 }
 
 - (void)showDockContextMenuForButton:(XnuDockItemButton *)btn
 {
+    [self dismissPopovers];
+    if (btn.specIndex < 0 && btn.dynamicPid > 1) {
+        NSMenu *m = [[NSMenu alloc] initWithTitle:btn.dynamicTitle ?: @"App"];
+        NSMenuItem *show = [m addItemWithTitle:@"Bring to Front" action:@selector(dockCtxRaise:) keyEquivalent:@""];
+        show.target = self;
+        show.tag = (NSInteger)btn.dynamicPid;
+        NSMenuItem *neww = [m addItemWithTitle:@"New Window" action:@selector(dockCtxNewWin:) keyEquivalent:@""];
+        neww.target = self;
+        neww.tag = (NSInteger)btn.dynamicPid;
+        [m addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *quit = [m addItemWithTitle:@"Quit" action:@selector(dockCtxQuit:) keyEquivalent:@""];
+        quit.target = self;
+        quit.tag = (NSInteger)btn.dynamicPid;
+        [self showPopupMenu:m aboveButton:btn];
+        return;
+    }
     NSInteger idx = btn.specIndex;
     if (idx < 0 || (size_t)idx >= kDockSpecCount)
         return;
@@ -722,7 +875,7 @@ static void write_appearance_file(BOOL dark)
         open.target = self;
         open.tag = idx;
     }
-    [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, btn.bounds.size.height + 6) inView:btn];
+    [self showPopupMenu:m aboveButton:btn];
 }
 
 - (void)dockCtxRaise:(NSMenuItem *)sender { [self sendControlCode:0 toPid:(pid_t)sender.tag]; }
@@ -738,7 +891,12 @@ static void write_appearance_file(BOOL dark)
     self.darkMode = dark;
     write_appearance_file(dark);
     NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
-    [NSApp setAppearance:[NSAppearance appearanceNamed:name]];
+    NSAppearance *app = [NSAppearance appearanceNamed:name];
+    [NSApp setAppearance:app];
+    if (self.aboutWin)
+        self.aboutWin.appearance = app;
+    if (self.forceQuitWin)
+        self.forceQuitWin.appearance = app;
     for (NSNumber *n in list_hooked_gui_pids())
         [self sendControlCode:2 toPid:(pid_t)n.intValue];
     [self refreshControlCenterLabels];
@@ -754,11 +912,238 @@ static void write_appearance_file(BOOL dark)
 // Menu Bar construction & dynamic active-app menus
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Frosted-Glass Non-Blocking Menu Popover (works cleanly in pre-login sessions)
+// ---------------------------------------------------------------------------
+
+static NSString *format_shortcut_label(NSMenuItem *mi)
+{
+    NSString *ke = mi.keyEquivalent;
+    if (!ke.length)
+        return @"";
+    NSEventModifierFlags m = mi.keyEquivalentModifierMask;
+    NSMutableString *s = [NSMutableString string];
+    if (m & NSEventModifierFlagControl) [s appendString:@"\u2303"];
+    if (m & NSEventModifierFlagOption)  [s appendString:@"\u2325"];
+    if (m & NSEventModifierFlagShift)   [s appendString:@"\u21E7"];
+    if (m & NSEventModifierFlagCommand) [s appendString:@"\u2318"];
+    unichar c = [ke characterAtIndex:0];
+    if (c == '\b' || c == 0x7f)      [s appendString:@"\u232B"];
+    else if (c == '\r' || c == '\n') [s appendString:@"\u21A9"];
+    else if (c == 0x1b)              [s appendString:@"\u238B"];
+    else if (c == '\t')              [s appendString:@"\u21E5"];
+    else if (c >= 0x20 && c < 0x7f)  [s appendString:[ke uppercaseString]];
+    return s;
+}
+
+- (XnuPanelWindow *)buildMenuPopoverWindowForMenu:(NSMenu *)menu
+                                         atOrigin:(NSPoint)origin
+                                          isSubmenu:(BOOL)isSub
+{
+    NSRect scr = NSScreen.mainScreen ? NSScreen.mainScreen.frame : NSMakeRect(0, 0, 1280, 800);
+    NSArray<NSMenuItem *> *raw = menu.itemArray;
+    NSMutableArray<NSMenuItem *> *visible = [NSMutableArray array];
+    for (NSMenuItem *it in raw) {
+        if (it.isHidden)
+            continue;
+        if (it.isSeparatorItem) {
+            if (visible.count == 0 || visible.lastObject.isSeparatorItem)
+                continue;
+        }
+        [visible addObject:it];
+        if (visible.count >= 26)
+            break;
+    }
+    while (visible.count > 0 && visible.lastObject.isSeparatorItem)
+        [visible removeLastObject];
+    if (visible.count == 0)
+        return nil;
+
+    CGFloat padY = 6.0;
+    CGFloat rowH = 24.0;
+    CGFloat sepH = 9.0;
+    CGFloat maxTextW = 148.0;
+    CGFloat totalH = padY * 2.0;
+    NSFont *fnt = [NSFont systemFontOfSize:13.0 weight:NSFontWeightRegular];
+    for (NSMenuItem *it in visible) {
+        if (it.isSeparatorItem) {
+            totalH += sepH;
+        } else {
+            totalH += rowH;
+            CGFloat tw = ceil([it.title sizeWithAttributes:@{NSFontAttributeName: fnt}].width);
+            NSString *sc = format_shortcut_label(it);
+            CGFloat sw = sc.length ? ceil([sc sizeWithAttributes:@{NSFontAttributeName: fnt}].width) + 18.0 : 0.0;
+            if (it.hasSubmenu)
+                sw = MAX(sw, 20.0);
+            maxTextW = MAX(maxTextW, tw + sw + 34.0);
+        }
+    }
+    CGFloat w = MIN(310.0, MAX(190.0, maxTextW));
+    CGFloat h = MIN(scr.size.height - kMenuBarH - 24.0, totalH);
+    CGFloat x = MAX(6.0, MIN(scr.size.width - w - 6.0, origin.x));
+    CGFloat y = MAX(12.0, MIN(scr.size.height - kMenuBarH - h - 2.0, origin.y));
+
+    XnuPanelWindow *win = [[XnuPanelWindow alloc] initWithContentRect:NSMakeRect(x, y, w, h)
+                                                            styleMask:NSWindowStyleMaskBorderless
+                                                              backing:NSBackingStoreBuffered
+                                                                defer:NO];
+    win.canBecomeVisibleWithoutLogin = YES;
+    win.level = kCGPopUpMenuWindowLevel + (isSub ? 3 : 2);
+    win.opaque = NO;
+    win.hasShadow = YES;
+    win.backgroundColor = [NSColor clearColor];
+
+    NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    ve.material = NSVisualEffectMaterialPopover;
+    ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    ve.state = NSVisualEffectStateActive;
+    ve.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    ve.wantsLayer = YES;
+    ve.layer.cornerRadius = 11.0;
+    ve.layer.masksToBounds = YES;
+    ve.layer.borderWidth = 0.9;
+    ve.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    win.contentView = ve;
+
+    if (isSub)
+        self.menuSubPopoverItems = visible;
+    else
+        self.menuPopoverItems = visible;
+
+    CGFloat curY = h - padY;
+    for (NSUInteger i = 0; i < visible.count; i++) {
+        NSMenuItem *it = visible[i];
+        if (it.isSeparatorItem) {
+            curY -= sepH;
+            NSView *line = [[NSView alloc] initWithFrame:NSMakeRect(12, curY + 4.0, w - 24, 1.0)];
+            line.wantsLayer = YES;
+            line.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.16].CGColor;
+            [ve addSubview:line];
+            continue;
+        }
+        curY -= rowH;
+        if (curY < 4.0)
+            break;
+        XnuClickThroughButton *row = [[XnuClickThroughButton alloc] initWithFrame:NSMakeRect(6, curY, w - 12, rowH)];
+        row.bordered = NO;
+        row.title = @"";
+        row.tag = (NSInteger)i;
+        row.enabled = (it.isEnabled || it.hasSubmenu);
+        row.target = self;
+        row.action = isSub ? @selector(menuSubPopoverRowClicked:) : @selector(menuPopoverRowClicked:);
+
+        CGFloat alpha = (it.isEnabled || it.hasSubmenu) ? 0.95 : 0.36;
+        if (it.state == NSControlStateValueOn) {
+            NSTextField *chk = [NSTextField labelWithString:@"\u2713"];
+            chk.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightBold];
+            chk.textColor = [NSColor colorWithWhite:1.0 alpha:alpha];
+            chk.frame = NSMakeRect(4, 3, 14, 17);
+            [row addSubview:chk];
+        }
+
+        NSString *rightText = it.hasSubmenu ? @"\u25B8" : format_shortcut_label(it);
+        CGFloat lblW = rightText.length > 0 ? (w - 76.0) : (w - 30.0);
+        NSTextField *lbl = [NSTextField labelWithString:it.title ?: @""];
+        lbl.font = fnt;
+        lbl.textColor = [NSColor colorWithWhite:1.0 alpha:alpha];
+        lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        lbl.frame = NSMakeRect(18, 3, lblW, 17);
+        [row addSubview:lbl];
+
+        if (rightText.length > 0) {
+            NSTextField *sc = [NSTextField labelWithString:rightText];
+            sc.font = [NSFont systemFontOfSize:12.0];
+            sc.textColor = [NSColor colorWithWhite:1.0 alpha:(alpha * 0.70)];
+            sc.alignment = NSTextAlignmentRight;
+            sc.frame = NSMakeRect(w - 72, 3, 52, 17);
+            [row addSubview:sc];
+        }
+
+        [ve addSubview:row];
+    }
+    return win;
+}
+
+- (void)invokePopoverMenuItem:(NSMenuItem *)it fromRowButton:(NSButton *)rowBtn isSub:(BOOL)isSub
+{
+    if (!it)
+        return;
+    if (it.hasSubmenu && !isSub) {
+        if (self.menuSubPopoverWin && self.menuSubPopoverWin.isVisible)
+            [self.menuSubPopoverWin orderOut:nil];
+        NSRect winF = self.menuPopoverWin.frame;
+        NSRect rowInWin = [rowBtn convertRect:rowBtn.bounds toView:nil];
+        CGFloat subX = winF.origin.x + winF.size.width + 4.0;
+        CGFloat subY = winF.origin.y + rowInWin.origin.y - 80.0;
+        XnuPanelWindow *subW = [self buildMenuPopoverWindowForMenu:it.submenu
+                                                          atOrigin:NSMakePoint(subX, subY)
+                                                         isSubmenu:YES];
+        self.menuSubPopoverWin = subW;
+        [subW orderFrontRegardless];
+        return;
+    }
+    [self dismissMenuPopovers];
+    if (it.action && it.target) {
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [it.target performSelector:it.action withObject:it];
+        #pragma clang diagnostic pop
+    }
+}
+
+- (void)menuPopoverRowClicked:(NSButton *)sender
+{
+    NSInteger idx = sender.tag;
+    if (idx >= 0 && (NSUInteger)idx < self.menuPopoverItems.count)
+        [self invokePopoverMenuItem:self.menuPopoverItems[(NSUInteger)idx] fromRowButton:sender isSub:NO];
+}
+
+- (void)menuSubPopoverRowClicked:(NSButton *)sender
+{
+    NSInteger idx = sender.tag;
+    if (idx >= 0 && (NSUInteger)idx < self.menuSubPopoverItems.count)
+        [self invokePopoverMenuItem:self.menuSubPopoverItems[(NSUInteger)idx] fromRowButton:sender isSub:YES];
+}
+
 - (void)showPopupMenu:(NSMenu *)menu underButton:(NSButton *)btn
 {
     if (!menu || !btn)
         return;
-    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:btn];
+    if (self.menuPopoverWin && self.menuPopoverWin.isVisible && self.menuPopoverAnchor == btn) {
+        [self dismissMenuPopovers];
+        return;
+    }
+    [self dismissPopovers];
+    NSRect rInWin = [btn convertRect:btn.bounds toView:nil];
+    NSRect rOnScr = [btn.window convertRectToScreen:rInWin];
+    XnuPanelWindow *w = [self buildMenuPopoverWindowForMenu:menu
+                                                   atOrigin:NSMakePoint(rOnScr.origin.x, 0)
+                                                  isSubmenu:NO];
+    if (!w)
+        return;
+    NSRect wf = w.frame;
+    wf.origin.y = MAX(12.0, rOnScr.origin.y - wf.size.height - 3.0);
+    [w setFrame:wf display:NO];
+    self.menuPopoverWin = w;
+    self.menuPopoverAnchor = btn;
+    [w orderFrontRegardless];
+}
+
+- (void)showPopupMenu:(NSMenu *)menu aboveButton:(NSButton *)btn
+{
+    if (!menu || !btn)
+        return;
+    [self dismissPopovers];
+    NSRect rInWin = [btn convertRect:btn.bounds toView:nil];
+    NSRect rOnScr = [btn.window convertRectToScreen:rInWin];
+    XnuPanelWindow *w = [self buildMenuPopoverWindowForMenu:menu
+                                                   atOrigin:NSMakePoint(rOnScr.origin.x, rOnScr.origin.y + rOnScr.size.height + 10.0)
+                                                  isSubmenu:NO];
+    if (!w)
+        return;
+    self.menuPopoverWin = w;
+    self.menuPopoverAnchor = btn;
+    [w orderFrontRegardless];
 }
 
 - (void)appleMenuClicked:(NSButton *)sender
@@ -772,6 +1157,7 @@ static void write_appearance_file(BOOL dark)
     [[m addItemWithTitle:self.darkMode ? @"Switch to Light Appearance" : @"Switch to Dark Appearance"
                   action:@selector(toggleDarkMode:) keyEquivalent:@""] setTarget:self];
     [m addItem:[NSMenuItem separatorItem]];
+    [[m addItemWithTitle:@"Force Quit..." action:@selector(showForceQuitPanel:) keyEquivalent:@""] setTarget:self];
     [[m addItemWithTitle:@"Activity Monitor" action:@selector(menuLaunchActivityMonitor:) keyEquivalent:@""] setTarget:self];
     [[m addItemWithTitle:@"Relaunch Finder" action:@selector(menuRelaunchFinder:) keyEquivalent:@""] setTarget:self];
     [m addItem:[NSMenuItem separatorItem]];
@@ -887,6 +1273,7 @@ static void write_appearance_file(BOOL dark)
     (void)s;
     pid_t fp = find_process_by_name("Finder");
     if (fp > 0) kill(fp, SIGTERM);
+    self.lastFinderSpawnTime = 0;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ [self ensureFinderRunning]; });
 }
@@ -894,7 +1281,7 @@ static void write_appearance_file(BOOL dark)
 
 - (NSButton *)makeMenuBarButton:(NSString *)title frame:(NSRect)f bold:(BOOL)bold action:(SEL)act
 {
-    NSButton *b = [[NSButton alloc] initWithFrame:f];
+    XnuClickThroughButton *b = [[XnuClickThroughButton alloc] initWithFrame:f];
     b.title = title;
     b.bordered = NO;
     b.bezelStyle = NSBezelStyleRecessed;
@@ -913,7 +1300,7 @@ static void write_appearance_file(BOOL dark)
 - (NSButton *)makeMenuBarSymbolButton:(NSString *)symbolName fallback:(NSString *)fallback
                                 frame:(NSRect)f action:(SEL)act tooltip:(NSString *)tip
 {
-    NSButton *b = [[NSButton alloc] initWithFrame:f];
+    XnuClickThroughButton *b = [[XnuClickThroughButton alloc] initWithFrame:f];
     b.bordered = NO;
     b.bezelStyle = NSBezelStyleRecessed;
     b.toolTip = tip;
@@ -1125,8 +1512,9 @@ static void write_appearance_file(BOOL dark)
     uint64_t memGB = sysctl_u64("hw.memsize") / (1024ULL * 1024ULL * 1024ULL);
     uint64_t cpus = sysctl_u64("hw.ncpu");
     NSUInteger apps = list_hooked_gui_pids().count;
-    self.ccSysDetail.stringValue = [NSString stringWithFormat:@"%llu CPUs • %llu GB RAM • %lu GUI apps",
-                                    (unsigned long long)cpus, (unsigned long long)memGB, (unsigned long)apps];
+    self.ccSysDetail.stringValue = [NSString stringWithFormat:@"%llu CPUs • %llu GB RAM • %lu GUI %@",
+                                    (unsigned long long)cpus, (unsigned long long)memGB,
+                                    (unsigned long)apps, apps == 1 ? @"app" : @"apps"];
 }
 
 - (void)ccWallpaperPreset:(NSButton *)sender
@@ -1139,6 +1527,9 @@ static void write_appearance_file(BOOL dark)
 - (void)toggleControlCenter:(id)sender
 {
     (void)sender;
+    [self dismissMenuPopovers];
+    if (self.spotlightWin && self.spotlightWin.isVisible)
+        [self.spotlightWin orderOut:nil];
     if (self.controlCenterWin && self.controlCenterWin.isVisible) {
         [self.controlCenterWin orderOut:nil];
         return;
@@ -1216,9 +1607,11 @@ static void write_appearance_file(BOOL dark)
         self.ccAppearanceDetail.textColor = [NSColor colorWithWhite:1.0 alpha:0.75];
         self.ccAppearanceDetail.frame = NSMakeRect(12, 8, 180, 16);
         [tApp addSubview:self.ccAppearanceDetail];
-        self.ccAppearanceBtn = [NSButton buttonWithTitle:@"Dark" target:self action:@selector(toggleDarkMode:)];
+        self.ccAppearanceBtn = [[XnuClickThroughButton alloc] initWithFrame:NSMakeRect(w - 24 - 76, 11, 66, 28)];
+        self.ccAppearanceBtn.title = @"Dark";
+        self.ccAppearanceBtn.target = self;
+        self.ccAppearanceBtn.action = @selector(toggleDarkMode:);
         self.ccAppearanceBtn.bezelStyle = NSBezelStyleRounded;
-        self.ccAppearanceBtn.frame = NSMakeRect(w - 24 - 76, 11, 66, 28);
         [tApp addSubview:self.ccAppearanceBtn];
         [ve addSubview:tApp];
 
@@ -1233,28 +1626,36 @@ static void write_appearance_file(BOOL dark)
         NSArray<NSString *> *presetLabels = @[@"Sky", @"iMac", @"Sonoma", @"Blue"];
         CGFloat bw = (w - 24 - 24 - 18) / 4.0;
         for (NSUInteger i = 0; i < 4; i++) {
-            NSButton *pb = [NSButton buttonWithTitle:presetLabels[i] target:self action:@selector(ccWallpaperPreset:)];
+            XnuClickThroughButton *pb = [[XnuClickThroughButton alloc] initWithFrame:NSMakeRect(12 + (CGFloat)i * (bw + 6.0), 12, bw, 28)];
+            pb.title = presetLabels[i];
+            pb.target = self;
+            pb.action = @selector(ccWallpaperPreset:);
             pb.bezelStyle = NSBezelStyleRecessed;
             pb.tag = (NSInteger)i;
-            pb.frame = NSMakeRect(12 + (CGFloat)i * (bw + 6.0), 12, bw, 28);
             [tSys addSubview:pb];
         }
         [ve addSubview:tSys];
 
         // Bottom quick buttons
-        NSButton *bSpot = [NSButton buttonWithTitle:@"Spotlight" target:self action:@selector(toggleSpotlight:)];
+        XnuClickThroughButton *bSpot = [[XnuClickThroughButton alloc] initWithFrame:NSMakeRect(12, 12, 88, 28)];
+        bSpot.title = @"Spotlight";
+        bSpot.target = self;
+        bSpot.action = @selector(toggleSpotlight:);
         bSpot.bezelStyle = NSBezelStyleRounded;
-        bSpot.frame = NSMakeRect(12, 12, 88, 28);
         [ve addSubview:bSpot];
 
-        NSButton *bAct = [NSButton buttonWithTitle:@"Activity" target:self action:@selector(menuLaunchActivityMonitor:)];
+        XnuClickThroughButton *bAct = [[XnuClickThroughButton alloc] initWithFrame:NSMakeRect(106, 12, 86, 28)];
+        bAct.title = @"Activity";
+        bAct.target = self;
+        bAct.action = @selector(menuLaunchActivityMonitor:);
         bAct.bezelStyle = NSBezelStyleRounded;
-        bAct.frame = NSMakeRect(106, 12, 86, 28);
         [ve addSubview:bAct];
 
-        NSButton *bAbout = [NSButton buttonWithTitle:@"About Mac" target:self action:@selector(showAboutThisMac:)];
+        XnuClickThroughButton *bAbout = [[XnuClickThroughButton alloc] initWithFrame:NSMakeRect(198, 12, 106, 28)];
+        bAbout.title = @"About Mac";
+        bAbout.target = self;
+        bAbout.action = @selector(showAboutThisMac:);
         bAbout.bezelStyle = NSBezelStyleRounded;
-        bAbout.frame = NSMakeRect(198, 12, 106, 28);
         [ve addSubview:bAbout];
 
         self.controlCenterWin = win;
@@ -1271,7 +1672,8 @@ static void write_appearance_file(BOOL dark)
 {
     NSString *plistPath = [bundlePath stringByAppendingPathComponent:@"Contents/Info.plist"];
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-    NSString *execName = info[@"CFBundleExecutable"];
+    id rawExec = [info isKindOfClass:[NSDictionary class]] ? info[@"CFBundleExecutable"] : nil;
+    NSString *execName = [rawExec isKindOfClass:[NSString class]] ? (NSString *)rawExec : nil;
     if (!execName.length)
         execName = [[bundlePath lastPathComponent] stringByDeletingPathExtension];
     NSString *full = [[bundlePath stringByAppendingPathComponent:@"Contents/MacOS"] stringByAppendingPathComponent:execName];
@@ -1304,7 +1706,8 @@ static void write_appearance_file(BOOL dark)
         e.subtitle = category;
         e.path = bundlePath;
         e.execPath = exec;
-        e.icon = [[NSWorkspace sharedWorkspace] iconForFile:bundlePath];
+        // Load icons lazily only for the visible matches so indexing takes <5ms.
+        e.icon = nil;
         e.isApp = YES;
         [entries addObject:e];
     };
@@ -1336,11 +1739,45 @@ static void write_appearance_file(BOOL dark)
     self.spotlightQueryLabel.textColor = q.length ? [NSColor whiteColor] : [NSColor colorWithWhite:1.0 alpha:0.48];
 
     NSMutableArray<XnuSpotlightEntry *> *matches = [NSMutableArray array];
-    for (XnuSpotlightEntry *e in self.spotlightIndex) {
-        if (!q.length || [e.name rangeOfString:q options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            [matches addObject:e];
-            if (matches.count >= 7)
-                break;
+    // Prefer prefix matches first, then substring matches
+    if (q.length > 0) {
+        for (XnuSpotlightEntry *e in self.spotlightIndex) {
+            NSRange r = [e.name rangeOfString:q options:NSCaseInsensitiveSearch];
+            if (r.location == 0) {
+                [matches addObject:e];
+                if (matches.count >= 7)
+                    break;
+            }
+        }
+        if (matches.count < 7) {
+            for (XnuSpotlightEntry *e in self.spotlightIndex) {
+                if ([matches containsObject:e])
+                    continue;
+                if ([e.name rangeOfString:q options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    [matches addObject:e];
+                    if (matches.count >= 7)
+                        break;
+                }
+            }
+        }
+    } else {
+        // Default curated top apps when query is empty
+        NSArray<NSString *> *featured = @[@"Terminal", @"Finder", @"TextEdit", @"Activity Monitor",
+                                          @"Disk Utility", @"Preview", @"System Information"];
+        for (NSString *fn in featured) {
+            for (XnuSpotlightEntry *e in self.spotlightIndex) {
+                if ([e.name isEqualToString:fn]) {
+                    [matches addObject:e];
+                    break;
+                }
+            }
+        }
+        if (matches.count == 0) {
+            for (XnuSpotlightEntry *e in self.spotlightIndex) {
+                [matches addObject:e];
+                if (matches.count >= 7)
+                    break;
+            }
         }
     }
     self.spotlightMatches = matches;
@@ -1350,42 +1787,44 @@ static void write_appearance_file(BOOL dark)
     for (NSView *v in [self.spotlightResultsView.subviews copy])
         [v removeFromSuperview];
 
-    CGFloat rowH = 42.0;
+    CGFloat rowH = 40.0;
     CGFloat w = self.spotlightResultsView.bounds.size.width;
     CGFloat topY = self.spotlightResultsView.bounds.size.height;
 
     for (NSUInteger i = 0; i < matches.count; i++) {
         XnuSpotlightEntry *e = matches[i];
+        if (!e.icon && e.path.length)
+            e.icon = [[NSWorkspace sharedWorkspace] iconForFile:e.path];
         CGFloat y = topY - ((CGFloat)i + 1.0) * rowH;
-        NSButton *row = [[NSButton alloc] initWithFrame:NSMakeRect(8, y + 2, w - 16, rowH - 4)];
+        XnuClickThroughButton *row = [[XnuClickThroughButton alloc] initWithFrame:NSMakeRect(8, y + 2, w - 16, rowH - 4)];
         row.bordered = NO;
         row.title = @"";
         row.wantsLayer = YES;
         row.layer.cornerRadius = 9.0;
         if ((NSInteger)i == self.spotlightSelected)
-            row.layer.backgroundColor = [NSColor colorWithSRGBRed:0.16 green:0.46 blue:0.96 alpha:0.75].CGColor;
+            row.layer.backgroundColor = [NSColor colorWithSRGBRed:0.16 green:0.46 blue:0.96 alpha:0.78].CGColor;
         else
             row.layer.backgroundColor = [NSColor clearColor].CGColor;
         row.tag = (NSInteger)i;
         row.target = self;
         row.action = @selector(spotlightRowClicked:);
 
-        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 4, 30, 30)];
-        iv.image = e.icon;
+        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 3, 28, 28)];
+        iv.image = e.icon ?: [NSImage imageNamed:NSImageNameApplicationIcon];
         iv.imageScaling = NSImageScaleProportionallyUpOrDown;
         [row addSubview:iv];
 
         NSTextField *lbl = [NSTextField labelWithString:e.name];
         lbl.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightMedium];
         lbl.textColor = [NSColor whiteColor];
-        lbl.frame = NSMakeRect(48, 10, w - 180, 18);
+        lbl.frame = NSMakeRect(46, 9, w - 180, 18);
         [row addSubview:lbl];
 
         NSTextField *sub = [NSTextField labelWithString:e.subtitle ?: @""];
         sub.font = [NSFont systemFontOfSize:11.5];
         sub.textColor = [NSColor colorWithWhite:1.0 alpha:0.65];
         sub.alignment = NSTextAlignmentRight;
-        sub.frame = NSMakeRect(w - 130, 11, 102, 16);
+        sub.frame = NSMakeRect(w - 130, 10, 102, 16);
         [row addSubview:sub];
 
         [self.spotlightResultsView addSubview:row];
@@ -1419,73 +1858,86 @@ static void write_appearance_file(BOOL dark)
 - (void)toggleSpotlight:(id)sender
 {
     (void)sender;
-    if (self.controlCenterWin && self.controlCenterWin.isVisible)
-        [self.controlCenterWin orderOut:nil];
-    if (self.spotlightWin && self.spotlightWin.isVisible) {
-        [self.spotlightWin orderOut:nil];
-        return;
-    }
-    if (!self.spotlightIndex)
-        [self buildSpotlightIndex];
-    if (!self.spotlightQuery)
-        self.spotlightQuery = [NSMutableString string];
-    [self.spotlightQuery setString:@""];
-    self.spotlightSelected = 0;
-
-    if (!self.spotlightWin) {
-        NSRect scr = NSScreen.mainScreen ? NSScreen.mainScreen.frame : NSMakeRect(0, 0, 1280, 800);
-        CGFloat w = 580.0, h = 362.0;
-        NSRect f = NSMakeRect(floor((scr.size.width - w) * 0.5), floor(scr.size.height * 0.56 - h * 0.5), w, h);
-        XnuPanelWindow *win = [[XnuPanelWindow alloc] initWithContentRect:f
-                                                                styleMask:NSWindowStyleMaskBorderless
-                                                                  backing:NSBackingStoreBuffered
-                                                                    defer:NO];
-        win.canBecomeVisibleWithoutLogin = YES;
-        win.level = kCGPopUpMenuWindowLevel;
-        win.opaque = NO;
-        win.hasShadow = YES;
-        win.backgroundColor = [NSColor clearColor];
-
-        NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
-        ve.material = NSVisualEffectMaterialPopover;
-        ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-        ve.state = NSVisualEffectStateActive;
-        ve.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
-        ve.wantsLayer = YES;
-        ve.layer.cornerRadius = 16.0;
-        ve.layer.masksToBounds = YES;
-        ve.layer.borderWidth = 1.0;
-        ve.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.24].CGColor;
-        win.contentView = ve;
-
-        NSImageView *mag = [[NSImageView alloc] initWithFrame:NSMakeRect(18, h - 42, 22, 22)];
-        NSImage *img = [NSImage imageWithSystemSymbolName:@"magnifyingglass" accessibilityDescription:@"Search"];
-        if (img) {
-            img.template = YES;
-            mag.image = img;
-            mag.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.85];
+    @try {
+        [self dismissMenuPopovers];
+        if (self.controlCenterWin && self.controlCenterWin.isVisible)
+            [self.controlCenterWin orderOut:nil];
+        if (self.spotlightWin && self.spotlightWin.isVisible) {
+            [self.spotlightWin orderOut:nil];
+            return;
         }
-        [ve addSubview:mag];
+        if (!self.spotlightIndex)
+            [self buildSpotlightIndex];
+        if (!self.spotlightQuery)
+            self.spotlightQuery = [NSMutableString string];
+        [self.spotlightQuery setString:@""];
+        self.spotlightSelected = 0;
 
-        self.spotlightQueryLabel = [NSTextField labelWithString:@""];
-        self.spotlightQueryLabel.font = [NSFont systemFontOfSize:20.0 weight:NSFontWeightRegular];
-        self.spotlightQueryLabel.textColor = [NSColor whiteColor];
-        self.spotlightQueryLabel.frame = NSMakeRect(48, h - 44, w - 66, 28);
-        [ve addSubview:self.spotlightQueryLabel];
+        if (!self.spotlightWin) {
+            NSRect scr = NSScreen.mainScreen ? NSScreen.mainScreen.frame : NSMakeRect(0, 0, 1280, 800);
+            CGFloat w = 580.0, h = 374.0;
+            NSRect f = NSMakeRect(floor((scr.size.width - w) * 0.5), floor(scr.size.height * 0.56 - h * 0.5), w, h);
+            XnuPanelWindow *win = [[XnuPanelWindow alloc] initWithContentRect:f
+                                                                    styleMask:NSWindowStyleMaskBorderless
+                                                                      backing:NSBackingStoreBuffered
+                                                                        defer:NO];
+            win.canBecomeVisibleWithoutLogin = YES;
+            win.level = kCGPopUpMenuWindowLevel + 1;
+            win.opaque = NO;
+            win.hasShadow = YES;
+            win.backgroundColor = [NSColor clearColor];
 
-        NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(12, h - 56, w - 24, 1.0)];
-        sep.wantsLayer = YES;
-        sep.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.18].CGColor;
-        [ve addSubview:sep];
+            NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+            ve.material = NSVisualEffectMaterialPopover;
+            ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+            ve.state = NSVisualEffectStateActive;
+            ve.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+            ve.wantsLayer = YES;
+            ve.layer.cornerRadius = 16.0;
+            ve.layer.masksToBounds = YES;
+            ve.layer.borderWidth = 1.0;
+            ve.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.24].CGColor;
+            win.contentView = ve;
 
-        self.spotlightResultsView = [[NSView alloc] initWithFrame:NSMakeRect(0, 6, w, h - 66)];
-        [ve addSubview:self.spotlightResultsView];
+            NSImageView *mag = [[NSImageView alloc] initWithFrame:NSMakeRect(18, h - 42, 22, 22)];
+            NSImage *img = [NSImage imageWithSystemSymbolName:@"magnifyingglass" accessibilityDescription:@"Search"];
+            if (img) {
+                img.template = YES;
+                mag.image = img;
+                mag.contentTintColor = [NSColor colorWithWhite:1.0 alpha:0.85];
+            }
+            [ve addSubview:mag];
 
-        self.spotlightWin = win;
+            self.spotlightQueryLabel = [NSTextField labelWithString:@""];
+            self.spotlightQueryLabel.font = [NSFont systemFontOfSize:20.0 weight:NSFontWeightRegular];
+            self.spotlightQueryLabel.textColor = [NSColor whiteColor];
+            self.spotlightQueryLabel.frame = NSMakeRect(48, h - 44, w - 66, 28);
+            [ve addSubview:self.spotlightQueryLabel];
+
+            NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(12, h - 56, w - 24, 1.0)];
+            sep.wantsLayer = YES;
+            sep.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.18].CGColor;
+            [ve addSubview:sep];
+
+            self.spotlightResultsView = [[NSView alloc] initWithFrame:NSMakeRect(0, 26, w, h - 88)];
+            [ve addSubview:self.spotlightResultsView];
+
+            NSTextField *hint = [NSTextField labelWithString:@"Up/Down Select   •   Return Open   •   Esc Dismiss"];
+            hint.font = [NSFont systemFontOfSize:11.0];
+            hint.textColor = [NSColor colorWithWhite:1.0 alpha:0.52];
+            hint.alignment = NSTextAlignmentCenter;
+            hint.frame = NSMakeRect(12, 7, w - 24, 15);
+            [ve addSubview:hint];
+
+            self.spotlightWin = win;
+        }
+        [self updateSpotlightResults];
+        [self.spotlightWin orderFrontRegardless];
+    } @catch (NSException *ex) {
+        fprintf(stderr, "xnu-desktop: toggleSpotlight exception: %s (%s)\n",
+                ex.name.UTF8String, ex.reason.UTF8String);
+        fflush(stderr);
     }
-    [self updateSpotlightResults];
-    [self.spotlightWin makeKeyAndOrderFront:nil];
-    [self.spotlightWin orderFrontRegardless];
 }
 
 // ---------------------------------------------------------------------------
@@ -1633,49 +2085,133 @@ static void write_appearance_file(BOOL dark)
     return [NSImage imageNamed:NSImageNameApplicationIcon];
 }
 
-- (void)buildDockForScreen:(NSRect)scr
+- (BOOL)isPinnedProcName:(NSString *)name
 {
-    CGFloat slotW = 52.0;
+    if (!name.length)
+        return YES;
+    for (size_t i = 0; i < kDockSpecCount; i++) {
+        if (kDockSpecs[i].procName && strcmp(kDockSpecs[i].procName, name.UTF8String) == 0)
+            return YES;
+    }
+    return NO;
+}
+
+- (void)populateDockWithDynamicPids:(NSArray<NSNumber *> *)dynPids
+{
+    NSRect scr = NSScreen.mainScreen ? NSScreen.mainScreen.frame : NSMakeRect(0, 0, 1280, 800);
+    CGFloat slotW = 50.0;
     CGFloat padX = 14.0;
     CGFloat sepW = 14.0;
-    CGFloat dockW = padX * 2.0 + (CGFloat)kDockSpecCount * slotW + sepW;
+    NSUInteger dynCount = MIN(dynPids.count, (NSUInteger)6);
+    NSUInteger sepCount = (dynCount > 0) ? 2 : 1;
+    CGFloat dockW = padX * 2.0 + (CGFloat)(kDockSpecCount + dynCount) * slotW + (CGFloat)sepCount * sepW;
     NSRect dockFrame = NSMakeRect(floor((scr.size.width - dockW) * 0.5), 10.0, dockW, kDockHeight);
 
-    self.dockWin = [[XnuPanelWindow alloc] initWithContentRect:dockFrame
-                                                     styleMask:NSWindowStyleMaskBorderless
-                                                       backing:NSBackingStoreBuffered
-                                                         defer:NO];
-    self.dockWin.canBecomeVisibleWithoutLogin = YES;
-    self.dockWin.level = kCGDockWindowLevel;
-    self.dockWin.opaque = NO;
-    self.dockWin.hasShadow = YES;
-    self.dockWin.backgroundColor = [NSColor clearColor];
+    if (!self.dockWin) {
+        self.dockWin = [[XnuPanelWindow alloc] initWithContentRect:dockFrame
+                                                         styleMask:NSWindowStyleMaskBorderless
+                                                           backing:NSBackingStoreBuffered
+                                                             defer:NO];
+        self.dockWin.canBecomeVisibleWithoutLogin = YES;
+        self.dockWin.level = kCGDockWindowLevel;
+        self.dockWin.opaque = NO;
+        self.dockWin.hasShadow = YES;
+        self.dockWin.backgroundColor = [NSColor clearColor];
 
-    NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, dockW, kDockHeight)];
-    ve.material = NSVisualEffectMaterialPopover;
-    ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    ve.state = NSVisualEffectStateActive;
-    ve.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
-    ve.wantsLayer = YES;
-    ve.layer.cornerRadius = 18.0;
-    ve.layer.masksToBounds = YES;
-    ve.layer.borderWidth = 1.0;
-    ve.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.24].CGColor;
-    self.dockWin.contentView = ve;
+        NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, dockW, kDockHeight)];
+        ve.material = NSVisualEffectMaterialPopover;
+        ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        ve.state = NSVisualEffectStateActive;
+        ve.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+        ve.wantsLayer = YES;
+        ve.layer.cornerRadius = 18.0;
+        ve.layer.masksToBounds = YES;
+        ve.layer.borderWidth = 1.0;
+        ve.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.24].CGColor;
+        self.dockWin.contentView = ve;
+        self.dockContentView = ve;
+    } else {
+        [self.dockWin setFrame:dockFrame display:YES];
+        self.dockContentView.frame = NSMakeRect(0, 0, dockW, kDockHeight);
+        for (NSView *v in [self.dockContentView.subviews copy])
+            [v removeFromSuperview];
+    }
 
+    NSVisualEffectView *ve = self.dockContentView;
     self.dockButtons = [NSMutableArray new];
+    self.dockDynamicPids = [dynPids subarrayWithRange:NSMakeRange(0, dynCount)];
     CGFloat x = padX;
+
+    void (^addSep)(void) = ^{
+        NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(x + 5.0, 14.0, 1.0, kDockHeight - 28.0)];
+        sep.wantsLayer = YES;
+        sep.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.28].CGColor;
+        [ve addSubview:sep];
+    };
+
+    // 1. Pinned apps (all non-About specs)
     for (size_t i = 0; i < kDockSpecCount; i++) {
         const XnuDockItemSpec *sp = &kDockSpecs[i];
-        if (sp->isAbout) {
-            NSView *sep = [[NSView alloc] initWithFrame:NSMakeRect(x + 5.0, 14.0, 1.0, kDockHeight - 28.0)];
-            sep.wantsLayer = YES;
-            sep.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.28].CGColor;
-            [ve addSubview:sep];
-            x += sepW;
-        }
+        if (sp->isAbout)
+            continue;
         XnuDockItemButton *btn = [[XnuDockItemButton alloc] initWithFrame:NSMakeRect(x, 4.0, slotW, kDockHeight - 6.0)];
         btn.specIndex = (NSInteger)i;
+        btn.dynamicPid = 0;
+        btn.host = self;
+        btn.bordered = NO;
+        btn.imagePosition = NSImageOnly;
+        btn.imageScaling = NSImageScaleProportionallyUpOrDown;
+        NSImage *ic = [self iconForDockSpec:sp];
+        ic.size = NSMakeSize(kDockIconSize, kDockIconSize);
+        btn.image = ic;
+        btn.toolTip = [NSString stringWithUTF8String:sp->title];
+        btn.target = self;
+        btn.action = @selector(dockButtonClicked:);
+        [ve addSubview:btn];
+        [self.dockButtons addObject:btn];
+        x += slotW;
+    }
+
+    // 2. Dynamic running apps launched via Spotlight/Finder (not in pinned specs)
+    if (dynCount > 0) {
+        addSep();
+        x += sepW;
+        for (NSUInteger i = 0; i < dynCount; i++) {
+            pid_t pid = (pid_t)dynPids[i].intValue;
+            NSString *name = process_name_for_pid(pid) ?: @"App";
+            NSString *bundle = app_bundle_for_pid(pid);
+            NSImage *ic = bundle ? [[NSWorkspace sharedWorkspace] iconForFile:bundle]
+                                 : [NSImage imageNamed:NSImageNameApplicationIcon];
+            ic.size = NSMakeSize(kDockIconSize, kDockIconSize);
+            XnuDockItemButton *btn = [[XnuDockItemButton alloc] initWithFrame:NSMakeRect(x, 4.0, slotW, kDockHeight - 6.0)];
+            btn.specIndex = -1;
+            btn.dynamicPid = pid;
+            btn.dynamicTitle = name;
+            btn.appRunning = YES;
+            btn.host = self;
+            btn.bordered = NO;
+            btn.imagePosition = NSImageOnly;
+            btn.imageScaling = NSImageScaleProportionallyUpOrDown;
+            btn.image = ic;
+            btn.toolTip = name;
+            btn.target = self;
+            btn.action = @selector(dockButtonClicked:);
+            [ve addSubview:btn];
+            [self.dockButtons addObject:btn];
+            x += slotW;
+        }
+    }
+
+    // 3. Divider + About This Mac icon
+    addSep();
+    x += sepW;
+    for (size_t i = 0; i < kDockSpecCount; i++) {
+        const XnuDockItemSpec *sp = &kDockSpecs[i];
+        if (!sp->isAbout)
+            continue;
+        XnuDockItemButton *btn = [[XnuDockItemButton alloc] initWithFrame:NSMakeRect(x, 4.0, slotW, kDockHeight - 6.0)];
+        btn.specIndex = (NSInteger)i;
+        btn.dynamicPid = 0;
         btn.host = self;
         btn.bordered = NO;
         btn.imagePosition = NSImageOnly;
@@ -1692,6 +2228,151 @@ static void write_appearance_file(BOOL dark)
     }
 
     [self.dockWin orderFrontRegardless];
+}
+
+- (void)buildDockForScreen:(NSRect)scr
+{
+    (void)scr;
+    [self populateDockWithDynamicPids:@[]];
+}
+
+- (void)syncDynamicDockApps
+{
+    NSMutableArray<NSNumber *> *extra = [NSMutableArray array];
+    for (NSNumber *n in list_hooked_gui_pids()) {
+        NSString *name = process_name_for_pid((pid_t)n.intValue);
+        if (name.length && ![self isPinnedProcName:name])
+            [extra addObject:n];
+    }
+    NSUInteger lim = MIN(extra.count, (NSUInteger)6);
+    NSArray<NSNumber *> *trimmed = [extra subarrayWithRange:NSMakeRange(0, lim)];
+    if (![trimmed isEqualToArray:(self.dockDynamicPids ?: @[])])
+        [self populateDockWithDynamicPids:trimmed];
+}
+
+// ---------------------------------------------------------------------------
+// Native "Force Quit Applications" Window (Cmd+Opt+Esc / Apple menu)
+// ---------------------------------------------------------------------------
+
+- (void)forceQuitActionClicked:(NSButton *)sender
+{
+    pid_t pid = (pid_t)sender.tag;
+    if (pid <= 1)
+        return;
+    NSString *name = process_name_for_pid(pid);
+    if ([name isEqualToString:@"Finder"]) {
+        kill(pid, SIGTERM);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            self.lastFinderSpawnTime = 0;
+            [self ensureFinderRunning];
+            [self refreshForceQuitList];
+        });
+    } else {
+        kill(pid, SIGKILL);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self refreshForceQuitList];
+        });
+    }
+}
+
+- (void)refreshForceQuitList
+{
+    if (!self.forceQuitListView)
+        return;
+    for (NSView *v in [self.forceQuitListView.subviews copy])
+        [v removeFromSuperview];
+
+    NSArray<NSNumber *> *pids = list_hooked_gui_pids();
+    CGFloat w = self.forceQuitListView.bounds.size.width;
+    CGFloat topY = self.forceQuitListView.bounds.size.height;
+    CGFloat rowH = 38.0;
+
+    if (pids.count == 0) {
+        NSTextField *empty = [NSTextField labelWithString:@"No running GUI applications."];
+        empty.font = [NSFont systemFontOfSize:13.0];
+        empty.textColor = [NSColor secondaryLabelColor];
+        empty.alignment = NSTextAlignmentCenter;
+        empty.frame = NSMakeRect(16, topY * 0.5 - 10, w - 32, 20);
+        [self.forceQuitListView addSubview:empty];
+        return;
+    }
+
+    for (NSUInteger i = 0; i < pids.count && i < 6; i++) {
+        pid_t pid = (pid_t)pids[i].intValue;
+        NSString *name = process_name_for_pid(pid) ?: @"App";
+        NSString *bundle = app_bundle_for_pid(pid);
+        NSImage *icon = bundle ? [[NSWorkspace sharedWorkspace] iconForFile:bundle]
+                               : [NSImage imageNamed:NSImageNameApplicationIcon];
+        CGFloat y = topY - ((CGFloat)i + 1.0) * rowH;
+
+        NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(10, y + 2, w - 20, rowH - 4)];
+        row.wantsLayer = YES;
+        row.layer.cornerRadius = 8.0;
+        row.layer.backgroundColor = [NSColor colorWithWhite:0.5 alpha:0.12].CGColor;
+
+        NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 4, 26, 26)];
+        iv.image = icon;
+        iv.imageScaling = NSImageScaleProportionallyUpOrDown;
+        [row addSubview:iv];
+
+        NSTextField *lbl = [NSTextField labelWithString:[NSString stringWithFormat:@"%@  (PID %d)", name, (int)pid]];
+        lbl.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+        lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        lbl.frame = NSMakeRect(42, 8, w - 156, 18);
+        [row addSubview:lbl];
+
+        BOOL isFinder = [name isEqualToString:@"Finder"];
+        NSButton *btn = [NSButton buttonWithTitle:(isFinder ? @"Relaunch" : @"Force Quit")
+                                           target:self
+                                           action:@selector(forceQuitActionClicked:)];
+        btn.bezelStyle = NSBezelStyleRounded;
+        btn.tag = (NSInteger)pid;
+        btn.frame = NSMakeRect(w - 112, 4, 86, 26);
+        [row addSubview:btn];
+
+        [self.forceQuitListView addSubview:row];
+    }
+}
+
+- (void)showForceQuitPanel:(id)sender
+{
+    (void)sender;
+    [self dismissPopovers];
+    if (!self.forceQuitWin) {
+        NSRect scr = NSScreen.mainScreen ? NSScreen.mainScreen.frame : NSMakeRect(0, 0, 1280, 800);
+        CGFloat w = 390.0, h = 300.0;
+        NSRect f = NSMakeRect(floor((scr.size.width - w) * 0.5), floor((scr.size.height - h) * 0.55), w, h);
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:f
+                                                    styleMask:(NSWindowStyleMaskTitled |
+                                                               NSWindowStyleMaskClosable)
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        win.title = @"Force Quit Applications";
+        win.canBecomeVisibleWithoutLogin = YES;
+        win.releasedWhenClosed = NO;
+        win.level = NSNormalWindowLevel + 3;
+        win.appearance = [NSAppearance appearanceNamed:(self.darkMode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+
+        NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+        ve.material = NSVisualEffectMaterialWindowBackground;
+        ve.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        ve.state = NSVisualEffectStateActive;
+        win.contentView = ve;
+
+        NSTextField *hdr = [NSTextField labelWithString:@"Select an application to force quit or relaunch:"];
+        hdr.font = [NSFont systemFontOfSize:12.0];
+        hdr.textColor = [NSColor secondaryLabelColor];
+        hdr.frame = NSMakeRect(14, h - 52, w - 28, 16);
+        [ve addSubview:hdr];
+
+        self.forceQuitListView = [[NSView alloc] initWithFrame:NSMakeRect(0, 12, w, h - 70)];
+        [ve addSubview:self.forceQuitListView];
+        self.forceQuitWin = win;
+    }
+    [self refreshForceQuitList];
+    [self.forceQuitWin orderFrontRegardless];
 }
 
 // ---------------------------------------------------------------------------
@@ -1730,8 +2411,8 @@ static void write_appearance_file(BOOL dark)
 - (void)showAboutThisMac:(id)sender
 {
     (void)sender;
+    [self dismissPopovers];
     if (self.aboutWin && self.aboutWin.isVisible) {
-        [self.aboutWin makeKeyAndOrderFront:nil];
         [self.aboutWin orderFrontRegardless];
         return;
     }
@@ -1749,6 +2430,7 @@ static void write_appearance_file(BOOL dark)
     win.canBecomeVisibleWithoutLogin = YES;
     win.releasedWhenClosed = NO;
     win.level = NSNormalWindowLevel + 2;
+    win.appearance = [NSAppearance appearanceNamed:(self.darkMode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
 
     NSVisualEffectView *ve = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
     ve.material = NSVisualEffectMaterialWindowBackground;
@@ -1900,13 +2582,23 @@ static void write_appearance_file(BOOL dark)
                 [self toggleSpotlight:nil];
                 continue;
             }
+            // Global shortcut: Cmd+Opt+Esc -> Force Quit Applications
+            if (cmd && alt && code == 1 && val == 1) {
+                [self showForceQuitPanel:nil];
+                continue;
+            }
             // Global shortcut: Cmd+Tab -> Application Switcher HUD
             if (cmd && code == 15 && val != 0) {
                 [self stepAppSwitcherBackward:shift];
                 continue;
             }
-            // Esc closes Control Center / Switcher / Spotlight
+            // Esc closes Menu Popovers / Control Center / Switcher / Spotlight
             if (code == 1 && val == 1) {
+                if ((self.menuPopoverWin && self.menuPopoverWin.isVisible) ||
+                    (self.menuSubPopoverWin && self.menuSubPopoverWin.isVisible)) {
+                    [self dismissMenuPopovers];
+                    continue;
+                }
                 if (self.switcherActive) {
                     self.switcherActive = NO;
                     [self.switcherWin orderOut:nil];
@@ -2011,8 +2703,14 @@ static void write_appearance_file(BOOL dark)
     [self refreshDynamicMenuBarForPid:fp];
     if (self.controlCenterWin && self.controlCenterWin.isVisible)
         [self refreshControlCenterLabels];
+    if (self.forceQuitWin && self.forceQuitWin.isVisible)
+        [self refreshForceQuitList];
+
+    [self syncDynamicDockApps];
 
     for (XnuDockItemButton *btn in self.dockButtons) {
+        if (btn.specIndex < 0)
+            continue;
         const XnuDockItemSpec *sp = &kDockSpecs[btn.specIndex];
         BOOL running = NO;
         if (sp->isAbout)
@@ -2054,9 +2752,24 @@ static void write_appearance_file(BOOL dark)
     }
 }
 
+- (void)postDisplayWakePokeForScreen:(NSRect)scr
+{
+    IOPMAssertionID wakeId = 0;
+    (void)IOPMAssertionDeclareUserActivity(CFSTR("xnulinux desktop wake"),
+                                           kIOPMUserActiveLocal, &wakeId);
+    CGPoint pt = CGPointMake(floor(scr.size.width * 0.5), floor(scr.size.height * 0.5));
+    CGWarpMouseCursorPosition(pt);
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+    if (ev) {
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)n
 {
     (void)n;
+    cleanup_stale_ipc_files();
     NSRect scr = NSScreen.mainScreen ? NSScreen.mainScreen.frame : NSMakeRect(0, 0, 1280, 800);
     self.darkMode = NO;
     write_appearance_file(NO);
@@ -2072,9 +2785,7 @@ static void write_appearance_file(BOOL dark)
                                     &aid) == kIOReturnSuccess) {
         self.displaySleepAssertion = aid;
     }
-    IOPMAssertionID wakeId = 0;
-    (void)IOPMAssertionDeclareUserActivity(CFSTR("xnulinux desktop wake"),
-                                           kIOPMUserActiveLocal, &wakeId);
+    [self postDisplayWakePokeForScreen:scr];
 
     self.metalDevice = MTLCreateSystemDefaultDevice();
     self.gpuFullName = self.metalDevice ? self.metalDevice.name : @"Metal";
@@ -2098,18 +2809,21 @@ static void write_appearance_file(BOOL dark)
     // 2. Translucent macOS Menu Bar + Floating Glass Dock with real Apple icons
     [self buildMenuBarForScreen:scr];
     [self buildDockForScreen:scr];
+    [self buildSpotlightIndex];
     [self connectXnuInput];
     [self updateClockAndStatus];
 
     // 3. Auto-launch real native Apple Finder.app so real macOS desktop icons appear
     [self ensureFinderRunning];
 
-    // Re-declare user activity once more after 1.0s in case WindowServer was still finishing reconfig
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+    // Re-declare user activity at 0.5s and 1.5s in case WindowServer was still finishing display reconfig
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        IOPMAssertionID w2 = 0;
-        (void)IOPMAssertionDeclareUserActivity(CFSTR("xnulinux desktop ready"),
-                                               kIOPMUserActiveLocal, &w2);
+        [self postDisplayWakePokeForScreen:scr];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self postDisplayWakePokeForScreen:scr];
     });
 
     [NSTimer scheduledTimerWithTimeInterval:0.016 repeats:YES block:^(NSTimer *t) {
