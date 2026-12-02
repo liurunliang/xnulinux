@@ -206,5 +206,11 @@ x86_host noload; x86_boot; s=$?
 [ $s = 3 ] || cat "$T/out" >&2
 check 'x86 --wait reports an early module failure and keeps its log' [ $s = 3 ]
 check 'x86 records the early insmod error' grep -q 'Unknown symbol in module' "$R"/var/log/xnulinux/x86-run-*.log
+# Stock Linux cmdline (no nokaslr / no5lvl / ibt=off / pti=off / memmap=): dynamic alloc_contig_pages path
+x86_host 'restart 1'
+printf 'root=UUID=fake ro quiet\n' > "$R/proc/cmdline"
+x86_boot; s=$?
+[ $s = 4 ] || cat "$T/out" >&2
+check 'x86 --wait boots with stock Linux cmdline (no nokaslr/ibt/pti/memmap)' [ $s = 4 ]
 pkill -f "$T/bin/insmod" 2>/dev/null
 finish

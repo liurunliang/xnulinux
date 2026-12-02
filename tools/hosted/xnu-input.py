@@ -13,7 +13,7 @@
       sleep SECONDS
 Several commands can follow one another: xnu-input.py click 640 400 type hello key return
 """
-import struct, sys, time
+import os, struct, sys, time
 
 EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
 BTN = {'left': 0x110, 'right': 0x111, 'middle': 0x112}
@@ -80,7 +80,8 @@ class Input:
 
 
 def main(argv):
-    path, screen = '/var/tmp/xnu-input', '1280x800'
+    default_path = '/dev/xnu-input' if (os.path.exists('/dev/xnu-input') and os.access('/dev/xnu-input', os.W_OK)) else '/var/tmp/xnu-input'
+    path, screen = default_path, '1280x800'
     while argv and argv[0].startswith('--'):
         opt, value = argv[0], argv[1]
         argv = argv[2:]

@@ -33,7 +33,7 @@ static int idle_max = 64;
 module_param(idle_max, int, 0444);
 static int assert_fatal = 1;
 module_param(assert_fatal, int, 0444);
-static char *boot_args = "debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=1 startup_debug=1";
+static char *boot_args = "debug=0x14e serial=3 -v cpus=1 startup_debug=1";
 module_param(boot_args, charp, 0444);
 static char *hostdisk;
 module_param(hostdisk, charp, 0444);
@@ -55,10 +55,28 @@ static char *input_in;
 module_param(input_in, charp, 0444);
 static char *keystore;
 module_param(keystore, charp, 0444);
+static char *nvram;
+module_param(nvram, charp, 0444);
+static char *model = "iMac20,1";
+module_param(model, charp, 0444);
+static char *serial = "XNULINUX0001";
+module_param(serial, charp, 0444);
+static char *system_id;
+module_param(system_id, charp, 0444);
+static char *gpu_model;
+module_param(gpu_model, charp, 0444);
+static unsigned int gpu_vendor;
+module_param(gpu_vendor, uint, 0444);
+static unsigned int gpu_vram_mb;
+module_param(gpu_vram_mb, uint, 0444);
 static int fb_width;
 module_param(fb_width, int, 0444);
 static int fb_height;
 module_param(fb_height, int, 0444);
+static int fb_hz = 60;
+module_param(fb_hz, int, 0444);
+static int fb_scale;
+module_param(fb_scale, int, 0444);
 static char *fb_dump;
 module_param(fb_dump, charp, 0444);
 static int fb_dump_ms = 500;
@@ -91,9 +109,16 @@ static fki_u64 in_off;
 static int in_lock;
 static void *ks_file;
 static fki_u64 ks_size;
+static void *nv_file;
+static fki_u64 nv_size;
+static unsigned char *nv_dt_ptr;
 static void *fb_thread;
 static u64_t fb_off;
 static u64_t fb_bytes;
+static u64_t audio_off;
+static u64_t audio_bytes;
+static u64_t clip_off;
+static u64_t clip_bytes;
 static int cons_lock;
 static int tables_lock;
 static int ncpus_active = 1;
@@ -574,11 +599,15 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_CONSOLE_READ) {
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
+		long n;
 		if (!q)
 			return 0;
 		q->result = 0;
-		if (ci_file && __atomic_exchange_n(&ci_lock, 1, __ATOMIC_ACQUIRE) == 0) {
-			long n = fki_file_rw(ci_file, 0, q->buf, (unsigned long)q->len, ci_off);
+		n = q->len ? fki_console_read(q->buf, (unsigned long)q->len) : 0;
+		if (n > 0) {
+			q->result = n;
+		} else if (ci_file && __atomic_exchange_n(&ci_lock, 1, __ATOMIC_ACQUIRE) == 0) {
+			n = fki_file_rw(ci_file, 0, q->buf, (unsigned long)q->len, ci_off);
 			if (n > 0) {
 				ci_off += (fki_u64)n;
 				q->result = n;
@@ -626,12 +655,17 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_INPUT_READ) {
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
+		unsigned long want;
+		long n;
 		if (!q)
 			return 0;
 		q->result = 0;
-		if (in_file && __atomic_exchange_n(&in_lock, 1, __ATOMIC_ACQUIRE) == 0) {
-			unsigned long want = (unsigned long)(q->len & ~7ULL);
-			long n = want ? fki_file_rw(in_file, 0, q->buf, want, in_off) : 0;
+		want = (unsigned long)(q->len & ~7ULL);
+		n = want ? fki_input_read(q->buf, want) : 0;
+		if (n >= 8) {
+			q->result = n;
+		} else if (in_file && __atomic_exchange_n(&in_lock, 1, __ATOMIC_ACQUIRE) == 0) {
+			n = want ? fki_file_rw(in_file, 0, q->buf, want, in_off) : 0;
 			if (n >= 8) {
 				n &= ~7L;
 				in_off += (fki_u64)n;
@@ -651,6 +685,103 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		struct linux64_hostcall_req *q = (struct linux64_hostcall_req *)a1;
 		if (q)
 			q->result = fki_hostcall(q->req, (unsigned long)q->len, q->reply, (unsigned long)q->max);
+		return 0;
+	}
+	if (call == LINUX64_CALL_FB_FLUSH) {
+		unsigned int w = (unsigned int)(a1 >> 32);
+		unsigned int h = (unsigned int)(a1 & 0xffffffffULL);
+		unsigned int stride = (unsigned int)a2;
+
+		fki_fb_notify(w, h, stride);
+		return 0;
+	}
+	if (call == LINUX64_CALL_AUDIO_WAKE) {
+		fki_audio_notify();
+		return 0;
+	}
+	if (call == LINUX64_CALL_POWER_READ && a1) {
+		struct linux64_power_info *dst = (struct linux64_power_info *)a1;
+		struct fki_power_info src;
+
+		x_zero(&src, sizeof(src));
+		if (fki_power_read(&src) == 0) {
+			dst->ac_online = src.ac_online;
+			dst->battery_present = src.battery_present;
+			dst->charging = src.charging;
+			dst->charged = src.charged;
+			dst->capacity_pct = src.capacity_pct;
+			dst->current_mah = src.current_mah;
+			dst->max_mah = src.max_mah;
+			dst->voltage_mv = src.voltage_mv;
+			dst->amperage_ma = src.amperage_ma;
+			dst->cycle_count = src.cycle_count;
+			dst->time_remaining_min = src.time_remaining_min;
+			dst->adapter_watts = src.adapter_watts;
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_SYNC) {
+		if (dk_file)
+			fki_file_sync(dk_file);
+		if (hd_file && hostdisk_rw)
+			fki_file_sync(hd_file);
+		return 0;
+	}
+	if (call == LINUX64_CALL_CLIP_WAKE) {
+		fki_clip_notify();
+		return 0;
+	}
+	if (call == LINUX64_CALL_EXTDISK_STATE && a1) {
+		struct linux64_extdisk_state *st = (struct linux64_extdisk_state *)a1;
+		fki_u64 sz = 0;
+		unsigned int gen = 0, ro = 0;
+
+		st->present = (unsigned int)fki_extdisk_state(&sz, &gen, &ro);
+		st->size = sz;
+		st->generation = gen;
+		st->readonly = ro;
+		st->reserved = 0;
+		return 0;
+	}
+	if (call == LINUX64_CALL_EXTDISK_RW && a1) {
+		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
+
+		q->result = fki_extdisk_rw((int)q->write, q->buf, (unsigned long)q->len, q->off);
+		return 0;
+	}
+	if (call == LINUX64_CALL_EXTDISK_SYNC) {
+		fki_extdisk_sync();
+		return 0;
+	}
+	if (call == LINUX64_CALL_EXTDISK_EJECT) {
+		fki_extdisk_eject();
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_DISCARD) {
+		if (dk_file)
+			fki_file_discard(dk_file, a1, a2);
+		else if (hd_file && hostdisk_rw)
+			fki_file_discard(hd_file, a1, a2);
+		return 0;
+	}
+	if (call == LINUX64_CALL_EXTDISK_DISCARD) {
+		fki_extdisk_discard(a1, a2);
+		return 0;
+	}
+	if (call == LINUX64_CALL_BACKLIGHT_GET && a1) {
+		struct linux64_backlight_info *dst = (struct linux64_backlight_info *)a1;
+		struct fki_backlight_info src;
+
+		x_zero(&src, sizeof(src));
+		fki_backlight_get(&src);
+		dst->present = src.present;
+		dst->current_val = src.current_val;
+		dst->max_val = src.max_val;
+		dst->reserved = 0;
+		return 0;
+	}
+	if (call == LINUX64_CALL_BACKLIGHT_SET) {
+		fki_backlight_set((unsigned int)a1, (unsigned int)a2);
 		return 0;
 	}
 	if (call == LINUX64_CALL_KPRINTF) {
@@ -677,6 +808,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_CONSOLE_WRITE && a1 && a2) {
 		const char *b = (const char *)a1;
+		fki_console_write(b, a2);
 		xnu_spin_lock(&cons_lock);
 		for (unsigned long i = 0; i < a2; i++) {
 			char c = b[i];
@@ -948,14 +1080,54 @@ static int run_m2b_window_test(void)
 
 /* ---- M2: Full x86_64 hosted XNU boot (linux64_i386_init -> i386_init -> kernel_bootstrap) ---- */
 
-static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned long *out_len)
+static int parse_hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static int parse_uuid16(const char *s, unsigned char out[16])
+{
+	unsigned int idx = 0;
+
+	if (!s || !s[0])
+		return 0;
+	while (*s && idx < 16) {
+		if (*s == '-') {
+			s++;
+			continue;
+		}
+		int hi = parse_hex_nibble(s[0]);
+		int lo = s[1] ? parse_hex_nibble(s[1]) : -1;
+		if (hi < 0 || lo < 0)
+			return 0;
+		out[idx++] = (unsigned char)((hi << 4) | lo);
+		s += 2;
+	}
+	return idx == 16;
+}
+
+static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa,
+			 u64_t audio_gpa, u64_t audio_sz,
+			 u64_t clip_gpa, u64_t clip_sz, unsigned long *out_len)
 {
 	struct adt a;
 	unsigned char seed[64];
-	static const char compat[] = "iMac20,1\0ACPI";
+	char compat[80];
+	const char *mdl = (model && model[0]) ? model : "iMac20,1";
+	const char *ser = (serial && serial[0]) ? serial : "XNULINUX0001";
+	unsigned long mlen = x_strlen(mdl);
 	u64_t tsc_hz = fki_counter_frequency();
 	u64_t art_hz = 24000000ULL;
 	u64_t init_tsc = fki_counter();
+
+	if (mlen > 64)
+		mlen = 64;
+	x_memcpy(compat, mdl, mlen);
+	compat[mlen] = '\0';
+	x_memcpy(compat + mlen + 1, "ACPI", 5);
 
 	fki_random(seed, sizeof(seed));
 	adt_init(&a, buf, cap);
@@ -963,16 +1135,22 @@ static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned lo
 	/* Root node: 4 props, 4 children (chosen, product, options, efi) */
 	adt_node(&a, 4, 4);
 	adt_prop_str(&a, "name", "device-tree");
-	adt_prop_str(&a, "model", "iMac20,1");
-	adt_prop(&a, "compatible", compat, sizeof(compat));
-	adt_prop_str(&a, "serial-number", "XNULINUX0001");
+	adt_prop_str(&a, "model", mdl);
+	adt_prop(&a, "compatible", compat, (unsigned)(mlen + 1 + 5));
+	adt_prop_str(&a, "serial-number", ser);
 
-	/* /chosen: 6 (+ optional UUID props), 3 children (memory-map, manifest-properties, asmb) */
+	/* /chosen: 6 (+ optional UUID/shm props), 3 children (memory-map, manifest-properties, asmb) */
 	{
 		char root_matching[256] = "";
 		int has_boot = (boot_uuid && boot_uuid[0]) ? 1 : 0;
 		int has_preboot = (preboot_uuid && preboot_uuid[0]) ? 1 : 0;
 		int has_root = 0;
+
+		int has_audio = (audio_sz > 0) ? 1 : 0;
+		int has_clip = (clip_sz > 0) ? 1 : 0;
+		int has_gpu_model = (gpu_model && gpu_model[0]) ? 1 : 0;
+		int has_gpu_vendor = (gpu_vendor != 0) ? 1 : 0;
+		int has_gpu_vram = (gpu_vram_mb != 0) ? 1 : 0;
 
 		if (root_uuid && x_strlen(root_uuid) == 36) {
 			static const char pre[] = "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
@@ -983,21 +1161,41 @@ static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned lo
 			x_memcpy(root_matching + sizeof(pre) - 1 + 36, post, sizeof(post));
 			has_root = 1;
 		}
-		adt_node(&a, 6 + has_root + has_boot + has_preboot, 3);
+		adt_node(&a, 6 + has_root + has_boot + has_preboot + has_audio + has_clip +
+			 has_gpu_model + has_gpu_vendor + has_gpu_vram, 3);
 		if (has_root)
 			adt_prop_str(&a, "root-matching", root_matching);
 		if (has_boot)
 			adt_prop_str(&a, "boot-uuid", boot_uuid);
 		if (has_preboot)
 			adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
+		if (has_audio) {
+			u64_t ash[2] = { audio_gpa, audio_sz };
+			adt_prop(&a, "xnu-audio-shm", ash, sizeof(ash));
+		}
+		if (has_clip) {
+			u64_t csh[2] = { clip_gpa, clip_sz };
+			adt_prop(&a, "xnu-clip-shm", csh, sizeof(csh));
+		}
+		if (has_gpu_model)
+			adt_prop_str(&a, "xnu-gpu-model", gpu_model);
+		if (has_gpu_vendor)
+			adt_prop_u32(&a, "xnu-gpu-vendor", gpu_vendor);
+		if (has_gpu_vram)
+			adt_prop_u32(&a, "xnu-gpu-vram-mb", gpu_vram_mb);
 		adt_prop_str(&a, "name", "chosen");
 		adt_prop(&a, "random-seed", seed, sizeof(seed));
 		{
-			static unsigned char nvram[0x10000];
-			adt_prop_u32(&a, "nvram-bank-size", sizeof(nvram));
+			static unsigned char nvram_buf[0x10000];
+			x_zero(nvram_buf, sizeof(nvram_buf));
+			if (nv_file)
+				fki_file_pread(nv_file, nvram_buf, sizeof(nvram_buf), 0);
+			adt_prop_u32(&a, "nvram-bank-size", sizeof(nvram_buf));
 			adt_prop_u32(&a, "nvram-bank-count", 1);
 			adt_prop_u32(&a, "nvram-current-bank", 0);
-			adt_prop(&a, "nvram-proxy-data", nvram, sizeof(nvram));
+			/* Record the live DT location of nvram-proxy-data so shutdown can persist updates. */
+			nv_dt_ptr = a.p + 36;
+			adt_prop(&a, "nvram-proxy-data", nvram_buf, sizeof(nvram_buf));
 		}
 	}
 
@@ -1022,7 +1220,7 @@ static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned lo
 	/* /product: 2 props, 0 children */
 	adt_node(&a, 2, 0);
 	adt_prop_str(&a, "name", "product");
-	adt_prop_str(&a, "product-name", "iMac20,1");
+	adt_prop_str(&a, "product-name", mdl);
 
 	/* /options: 1 prop, 0 children (IODTNVRAM node required by kernelmanagerd and AppleImage4) */
 	adt_node(&a, 1, 0);
@@ -1039,10 +1237,11 @@ static int build_x86_adt(void *buf, unsigned long cap, u64_t tc_gpa, unsigned lo
 	adt_prop_u64(&a, "ARTFrequency", art_hz);
 	adt_prop_u64(&a, "InitialTSC", init_tsc);
 	{
-		static const unsigned char sysid[16] = {
+		unsigned char sysid[16] = {
 			0x58, 0x4e, 0x55, 0x4c, 0x49, 0x4e, 0x55, 0x58,
 			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
 		};
+		parse_uuid16(system_id, sysid);
 		adt_prop(&a, "system-id", sysid, sizeof(sysid));
 	}
 
@@ -1134,14 +1333,24 @@ static int run_m2_boot(void)
 		cursor = (cursor + (u64_t)tc_size + 8ULL + 0xfffULL) & ~0xfffULL;
 	fb_off = 0;
 	fb_bytes = 0;
+	audio_off = 0;
+	audio_bytes = 0;
 	if (fb_width > 0 && fb_height > 0) {
 		u64_t fbsz = (u64_t)(unsigned int)fb_width * (u64_t)(unsigned int)fb_height * 4ULL;
-		if (fbsz <= (64ULL << 20)) {
+		if (fbsz <= (128ULL << 20)) {
 			fb_off = cursor;
 			fb_bytes = fbsz;
 			cursor = (cursor + fbsz + 0xfffULL) & ~0xfffULL;
 		}
 	}
+	/* Reserve 256 KiB physically contiguous shared audio ring buffer (exposed via /dev/xnu-audio). */
+	audio_off = cursor;
+	audio_bytes = 256ULL * 1024ULL;
+	cursor = (cursor + audio_bytes + 0xfffULL) & ~0xfffULL;
+	/* Reserve 1 MiB physically contiguous shared clipboard buffer (exposed via /dev/xnu-clip). */
+	clip_off = cursor;
+	clip_bytes = 1024ULL * 1024ULL;
+	cursor = (cursor + clip_bytes + 0xfffULL) & ~0xfffULL;
 	u64_t top_gpa = cursor;
 
 	if (top_gpa + 0x2000000ULL > img.region.size) {
@@ -1165,7 +1374,9 @@ static int run_m2_boot(void)
 		logkv("xnu: static trustcache placed at GPA", tc_gpa);
 	}
 
-	err = build_x86_adt(dt, dt_cap, tc_gpa, &dt_len);
+	x_zero((void *)(XNU_X86_VA_LO + audio_off), audio_bytes);
+	x_zero((void *)(XNU_X86_VA_LO + clip_off), clip_bytes);
+	err = build_x86_adt(dt, dt_cap, tc_gpa, audio_off, audio_bytes, clip_off, clip_bytes, &dt_len);
 	if (err) {
 		logs("xnu: build_x86_adt failed");
 		return err;
@@ -1297,13 +1508,32 @@ static int run_m2_boot(void)
 		logkv("xnu: secondary CPU threads ready", (u64_t)(ncpus_active - 1));
 	}
 
-	if (fb_bytes && fb_dump && fb_dump_ms > 0 && img.region.va) {
+	if (audio_bytes && img.region.va) {
+		if (fki_audio_register(img.region.pa + audio_off, (unsigned long)audio_bytes) == 0)
+			logkv("xnu: /dev/xnu-audio registered, pa", img.region.pa + audio_off);
+	}
+	if (clip_bytes && img.region.va) {
+		if (fki_clip_register(img.region.pa + clip_off, (unsigned long)clip_bytes) == 0)
+			logkv("xnu: /dev/xnu-clip registered, pa", img.region.pa + clip_off);
+	}
+	if (fb_bytes && img.region.va) {
+		unsigned int hz = (fb_hz >= 24 && fb_hz <= 240) ? (unsigned int)fb_hz : 60U;
+		unsigned int sc = (fb_scale >= 0 && fb_scale <= 2) ? (unsigned int)fb_scale : 0U;
+
+		if (fki_fb_register(img.region.pa + fb_off, (unsigned long)fb_bytes,
+		    (unsigned int)fb_width, (unsigned int)fb_height,
+		    (unsigned int)fb_width * 4U, hz, sc) == 0)
+			logkv("xnu: /dev/xnu-fb registered, pa", img.region.pa + fb_off);
+	}
+	if (fb_bytes && fb_dump && fb_dump[0] && fb_dump_ms > 0 && img.region.va) {
 		int fcpu = (ncpus_active < fki_num_cpus()) ? ncpus_active : 0;
 		fb_thread = fki_thread_start(fb_fn, 0, fcpu, "xnu-fb");
 		if (fb_thread)
 			logkv("xnu: fb_dump thread started on cpu", (u64_t)fcpu);
 	}
 
+	fki_input_reset();
+	fki_console_reset();
 	logkv("xnu: entering _linux64_i386_init at", s_entry);
 	logkv("xnu:   boot_args VA", (u64_t)ba);
 	logkv("xnu:   boot_args GPA", ba_gpa);
@@ -1316,6 +1546,15 @@ static int run_m2_boot(void)
 	if (fb_thread) {
 		fki_thread_stop(fb_thread);
 		fb_thread = 0;
+	}
+	fki_fb_unregister();
+	fki_audio_unregister();
+	fki_clip_unregister();
+	fki_input_reset();
+	fki_console_reset();
+	if (nv_file && nv_dt_ptr) {
+		fki_file_pwrite(nv_file, nv_dt_ptr, 0x10000, 0);
+		nv_dt_ptr = 0;
 	}
 	for (int c = 1; c < XNU_MAX_CPUS; c++) {
 		if (cpu_threads[c]) {
@@ -1371,8 +1610,19 @@ static void xnu_cleanup(void)
 		fki_thread_stop(fb_thread);
 		fb_thread = 0;
 	}
+	fki_fb_unregister();
+	fki_audio_unregister();
+	fki_clip_unregister();
+	fki_input_reset();
+	fki_console_reset();
+	if (nv_file && nv_dt_ptr) {
+		fki_file_pwrite(nv_file, nv_dt_ptr, 0x10000, 0);
+		nv_dt_ptr = 0;
+	}
 	fb_off = 0;
 	fb_bytes = 0;
+	audio_off = 0;
+	audio_bytes = 0;
 	if (ci_file) {
 		fki_file_close(ci_file);
 		ci_file = 0;
@@ -1388,6 +1638,14 @@ static void xnu_cleanup(void)
 		ks_file = 0;
 		ks_size = 0;
 	}
+	if (nv_file) {
+		fki_file_close(nv_file);
+		nv_file = 0;
+		nv_size = 0;
+		nv_dt_ptr = 0;
+	}
+	clip_off = 0;
+	clip_bytes = 0;
 	xnu_W.xnu_cr3 = 0;
 	xnu_W.xnu_gsbase = 0;
 	xnu_W.xnu_fsbase = 0;
@@ -1492,6 +1750,15 @@ static int __init xnu_init(void)
 			goto fail;
 		}
 		logkv("xnu: keystore opened, size", ks_size);
+	}
+	if (nvram) {
+		nv_file = fki_file_open(nvram, 1, &nv_size);
+		if (!nv_file) {
+			logs("xnu: cannot open nvram");
+			err = -2;
+			goto fail;
+		}
+		logkv("xnu: nvram opened, size", nv_size);
 	}
 	if (trustcache) {
 		err = fki_blob_get(trustcache, &tc_data, &tc_size, &tc_blob);

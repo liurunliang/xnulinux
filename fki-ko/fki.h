@@ -238,14 +238,73 @@ fki_u64 fki_phys_peek(fki_u64 pa);
  */
 void *fki_file_open(const char *path, int writable, fki_u64 *size);
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
+int fki_file_sync(void *file);
+int fki_file_discard(void *file, fki_u64 off, fki_u64 len);
 void fki_file_close(void *file);
-/* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */
+/* Read/write a host file from ordinary Linux context (not inside fki_enter()); bytes moved or -errno. */
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off);
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);
 /*
  * A host call (from inside fki_enter()): len bytes at req to the Linux service reading /dev/xnu-hostcall, its reply into
  * reply (at most max bytes). Returns the reply's length or a negative errno (-ETIMEDOUT: no service answered).
  */
 long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
+/*
+ * Zero-copy host framebuffer device (/dev/xnu-fb): register the physically contiguous VRAM range inside the foreign
+ * kernel's carve-out so Linux DRM/KMS or viewer clients can mmap() it directly and wake on new frames.
+ */
+int fki_fb_register(fki_u64 pa, unsigned long size, unsigned int width, unsigned int height,
+		    unsigned int stride, unsigned int refresh_hz, unsigned int scale_hint);
+void fki_fb_unregister(void);
+void fki_fb_notify(unsigned int width, unsigned int height, unsigned int stride);
+/*
+ * Zero-copy host audio ring device (/dev/xnu-audio): register the physically contiguous shared audio buffer inside
+ * the foreign kernel's carve-out so the host audio daemon (xnu-audiod) can mmap() it read-write directly.
+ */
+int fki_audio_register(fki_u64 pa, unsigned long size);
+void fki_audio_unregister(void);
+void fki_audio_notify(void);
+/* Host AC/battery telemetry (plain integers, no Linux structs). */
+struct fki_power_info {
+	unsigned int ac_online;
+	unsigned int battery_present;
+	unsigned int charging;
+	unsigned int charged;
+	unsigned int capacity_pct;
+	unsigned int current_mah;
+	unsigned int max_mah;
+	unsigned int voltage_mv;
+	int amperage_ma;
+	unsigned int cycle_count;
+	int time_remaining_min;
+	unsigned int adapter_watts;
+};
+int fki_power_read(struct fki_power_info *out);
+/* Zero-copy shared-memory clipboard device (/dev/xnu-clip). */
+int fki_clip_register(fki_u64 pa, unsigned long size);
+void fki_clip_unregister(void);
+void fki_clip_notify(void);
+/* Hotplug external block device (/dev/xnu-extdisk). */
+int fki_extdisk_state(fki_u64 *size_out, unsigned int *gen_out, unsigned int *ro_out);
+long fki_extdisk_rw(int write, void *buf, unsigned long len, fki_u64 off);
+int fki_extdisk_sync(void);
+int fki_extdisk_discard(fki_u64 off, fki_u64 len);
+void fki_extdisk_eject(void);
+/* Host laptop panel backlight control (/sys/class/backlight/ entries). */
+struct fki_backlight_info {
+	unsigned int present;
+	unsigned int current_val;
+	unsigned int max_val;
+	unsigned int reserved;
+};
+int fki_backlight_get(struct fki_backlight_info *out);
+int fki_backlight_set(unsigned int val, unsigned int max_scale);
+/* Event-driven HID input (/dev/xnu-input) and bidirectional console (/dev/xnu-console) char devices. */
+long fki_input_read(void *buf, unsigned long len);
+void fki_input_reset(void);
+long fki_console_read(void *buf, unsigned long len);
+void fki_console_write(const void *buf, unsigned long len);
+void fki_console_reset(void);
 #ifdef __cplusplus
 }
 #endif

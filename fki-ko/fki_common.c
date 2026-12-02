@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/etherdevice.h>
+#include <linux/falloc.h>
 #include <linux/firmware.h>
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
@@ -313,11 +314,20 @@ EXPORT_SYMBOL(fki_realtime);
 static struct net_device *fki_netdev;
 static struct sk_buff_head fki_net_rxq;	/* Linux -> foreign */
 
-static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
+void fki_kick_idle_cpu0(void)
 {
-	int first = fki_cpu_map(0);	/* the foreign kernel's first CPU: Linux's CPU 0, or the first of cpu_list */
+	int first = fki_cpu_map(0);
 	struct task_struct *t;
 
+	if (first < 0 || first >= nr_cpu_ids)
+		return;
+	t = READ_ONCE(fki_idle_task[first]);
+	if (t)
+		wake_up_process(t);
+}
+
+static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
+{
 	if (skb_queue_len(&fki_net_rxq) >= FKI_NET_QLEN) {
 		dev->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
@@ -326,9 +336,7 @@ static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += skb->len;
 	skb_queue_tail(&fki_net_rxq, skb);
-	t = first >= 0 && first < nr_cpu_ids ? READ_ONCE(fki_idle_task[first]) : NULL;
-	if (t)
-		wake_up_process(t);	/* the foreign kernel's first CPU is idle: let it see the frame now */
+	fki_kick_idle_cpu0();	/* the foreign kernel's first CPU is idle: let it see the frame now */
 	return NETDEV_TX_OK;
 }
 
@@ -401,6 +409,9 @@ long fki_net_recv(void *buf, unsigned long len)
 {
 	struct fki_net_io io = { .out = buf, .len = len };
 
+	/* Fast path: avoid alt-stack switch and FPU save/forget when RX queue is empty. */
+	if (skb_queue_empty_lockless(&fki_net_rxq))
+		return 0;
 	fki_linux_runs(fki_net_recv_body, &io);
 	return io.result;
 }
@@ -491,6 +502,16 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 	return ret < 0 && !done ? ret : (long)done;
 }
 
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+{
+	loff_t pos = off;
+
+	if (!file)
+		return -EBADF;
+	return kernel_read(file, buf, len, &pos);
+}
+EXPORT_SYMBOL(fki_file_pread);
+
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {
 	loff_t pos = off;
@@ -500,6 +521,61 @@ long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off
 	return kernel_write(file, buf, len, &pos);
 }
 EXPORT_SYMBOL(fki_file_pwrite);
+
+struct fki_sync_args { void *file; int ret; };
+static void fki_file_sync_body(void *p)
+{
+	struct fki_sync_args *a = p;
+
+	local_irq_enable();
+	preempt_enable();
+	a->ret = vfs_fsync((struct file *)a->file, 0);
+	preempt_disable();
+	local_irq_disable();
+}
+
+int fki_file_sync(void *file)
+{
+	struct fki_sync_args a = { file, -EBADF };
+
+	if (!file || !(((struct file *)file)->f_mode & FMODE_WRITE))
+		return -EBADF;
+	fki_linux_runs(fki_file_sync_body, &a);
+	return a.ret;
+}
+EXPORT_SYMBOL(fki_file_sync);
+
+struct fki_discard_args { void *file; fki_u64 off; fki_u64 len; int ret; };
+static void fki_file_discard_body(void *p)
+{
+	struct fki_discard_args *a = p;
+	struct file *f = a->file;
+	int r;
+
+	local_irq_enable();
+	preempt_enable();
+	/* Works for both sparse regular files (hole punch) and block devices (TRIM/discard). */
+	r = vfs_fallocate(f, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+			  (loff_t)a->off, (loff_t)a->len);
+	if (r == -EOPNOTSUPP || r == -EINVAL)
+		r = 0;	/* harmless no-op on filesystems/devices without discard support */
+	a->ret = r;
+	preempt_disable();
+	local_irq_disable();
+}
+
+int fki_file_discard(void *file, fki_u64 off, fki_u64 len)
+{
+	struct fki_discard_args a = { file, off, len, -EBADF };
+
+	if (!file || !(((struct file *)file)->f_mode & FMODE_WRITE))
+		return -EBADF;
+	if (!len)
+		return 0;
+	fki_linux_runs(fki_file_discard_body, &a);
+	return a.ret;
+}
+EXPORT_SYMBOL(fki_file_discard);
 
 void fki_file_close(void *file)
 {
@@ -524,6 +600,24 @@ static int __init fki_init(void)
 	err = fki_hostcall_init();
 	if (err)
 		pr_warn("fki: no /dev/xnu-hostcall (%d)\n", err);
+	err = fki_fb_init();
+	if (err)
+		pr_warn("fki: no /dev/xnu-fb (%d)\n", err);
+	err = fki_audio_init();
+	if (err)
+		pr_warn("fki: no /dev/xnu-audio (%d)\n", err);
+	err = fki_clip_init();
+	if (err)
+		pr_warn("fki: no /dev/xnu-clip (%d)\n", err);
+	err = fki_extdisk_init();
+	if (err)
+		pr_warn("fki: no /dev/xnu-extdisk (%d)\n", err);
+	err = fki_input_init();
+	if (err)
+		pr_warn("fki: no /dev/xnu-input (%d)\n", err);
+	err = fki_console_init();
+	if (err)
+		pr_warn("fki: no /dev/xnu-console (%d)\n", err);
 	dev = alloc_etherdev(0);
 	if (!dev)
 		return 0;	/* no link; the rest of fki still works */
@@ -544,6 +638,12 @@ static int __init fki_init(void)
 
 static void __exit fki_exit(void)
 {
+	fki_console_exit();
+	fki_input_exit();
+	fki_extdisk_exit();
+	fki_clip_exit();
+	fki_audio_exit();
+	fki_fb_exit();
 	fki_hostcall_exit();
 	if (fki_netdev) {
 		unregister_netdev(fki_netdev);

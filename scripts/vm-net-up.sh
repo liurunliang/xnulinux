@@ -5,6 +5,14 @@
 # DNS on xnu0. The hosted system: en0 192.168.77.2/24, router and DNS 192.168.77.1.
 set -u
 ip link show xnu0 >/dev/null 2>&1 || { echo "vm-net-up: no xnu0 (fki.ko without the link)"; exit 0; }
+if [ -n "${NET_BRIDGE:-}" ]; then
+  ip link show "$NET_BRIDGE" >/dev/null 2>&1 || { echo "vm-net-up: bridge $NET_BRIDGE not found" >&2; exit 1; }
+  sudo ip addr flush dev xnu0 2>/dev/null || true
+  sudo ip link set xnu0 master "$NET_BRIDGE"
+  sudo ip link set xnu0 up
+  echo "vm-net-up: xnu0 bridged onto $NET_BRIDGE (L2 LAN mode; router DHCP/mDNS/Bonjour active)"
+  exit 0
+fi
 sudo ip addr replace 192.168.77.1/24 dev xnu0
 sudo ip link set xnu0 up
 sudo sysctl -q -w net.ipv4.ip_forward=1

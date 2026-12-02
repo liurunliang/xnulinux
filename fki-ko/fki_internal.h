@@ -14,6 +14,19 @@ void fki_fpsimd_forget(void);
 
 int fki_cpu_map(int cpu);
 int fki_lcpu_to_xnu_cpu(int lcpu);
+void fki_kick_idle_cpu0(void);
 int fki_hostcall_init(void);
 void fki_hostcall_exit(void);
+int fki_fb_init(void);
+void fki_fb_exit(void);
+int fki_audio_init(void);
+void fki_audio_exit(void);
+int fki_clip_init(void);
+void fki_clip_exit(void);
+int fki_extdisk_init(void);
+void fki_extdisk_exit(void);
+int fki_input_init(void);
+void fki_input_exit(void);
+int fki_console_init(void);
+void fki_console_exit(void);
 #endif

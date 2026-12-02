@@ -15,8 +15,10 @@
 .endm
 
 /*
- * Switch CR3 / GSBASE / FSBASE from Linux to XNU. %r11 = &world; clobbers %rax, %rcx.
+ * Switch CR3 / GSBASE / FSBASE from Linux to XNU. %r11 = &world; clobbers %rax, %rcx, %rdx.
  * Hardware IF remains 0 (masked) while in XNU kernel mode.
+ * When XNU runs with a disjoint user PCID (>= 16), set CR3_NOFLUSH (bit 63) so
+ * re-entering XNU preserves its TLB entries.
  */
 .macro TO_XNU_STATE
 	movq	%cr3, %rax
@@ -31,6 +33,12 @@
 	jz	101f
 	cmpq	%rax, %rcx
 	je	101f
+	movl	%ecx, %edx
+	andl	$0xfff, %edx
+	cmpl	$16, %edx
+	jb	100f
+	btsq	$63, %rcx		/* XNU user PCID (>= 16): CR3_NOFLUSH */
+100:
 	movq	%rcx, %cr3
 101:
 	movq	144(%r11), %rax		/* xnu_gsbase */
@@ -47,9 +55,11 @@
 .endm
 
 /*
- * Switch CR3 / GSBASE / FSBASE from XNU back to Linux. %r11 = &world; clobbers %rax, %rcx.
+ * Switch CR3 / GSBASE / FSBASE from XNU back to Linux. %r11 = &world; clobbers %rax, %rcx, %rdx.
  * Always captures the live XNU CR3/GSBASE/FSBASE (even if XNU switched them itself via
  * set_cr3_raw or wrgsbase) and restores Linux's exact state.
+ * Linux dynamic kernel ASIDs (1..6) are disjoint from XNU PCIDs (0, 16..2047), so set
+ * CR3_NOFLUSH (bit 63) when restoring a Linux dynamic kernel PCID to preserve Linux's TLB.
  */
 .macro TO_LINUX_STATE
 	pushfq
@@ -62,6 +72,13 @@
 	movq	120(%r11), %rcx		/* linux_cr3 */
 	cmpq	%rax, %rcx
 	je	201f
+	movl	%ecx, %edx
+	andl	$0xfff, %edx
+	jz	200f
+	cmpl	$7, %edx
+	jae	200f
+	btsq	$63, %rcx		/* Linux kernel PCID (1..6): CR3_NOFLUSH */
+200:
 	movq	%rcx, %cr3
 201:
 	rdgsbase %rax

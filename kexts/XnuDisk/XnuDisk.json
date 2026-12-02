@@ -21,6 +21,13 @@
       "IOProviderClass": "IOResources",
       "IOResourceMatch": "IOKit",
       "IOMatchCategory": "XnuDisk"
+    },
+    "XnuExtDisk": {
+      "CFBundleIdentifier": "org.xnulinux.driver.XnuDisk",
+      "IOClass": "XnuExtDisk",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOBSD",
+      "IOMatchCategory": "XnuExtDisk"
     }
   }
 }

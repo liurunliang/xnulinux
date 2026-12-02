@@ -2539,10 +2539,26 @@ static uint64_t gRegistryID = 0x584e554350550001ULL;
 static id gSingletonDevice = nil;
 
 static NSString *xcmDev_name(id, SEL) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static const void *cachedDev = nullptr;
+    static NSString *cachedName = nil;
+    const void *d = gXm2vDevice;
+    if (!d) return @"XnuMetal";
+    os_unfair_lock_lock(&lock);
+    if (cachedDev == d && cachedName) {
+        NSString *res = cachedName;
+        os_unfair_lock_unlock(&lock);
+        return res;
+    }
+    os_unfair_lock_unlock(&lock);
     char buf[256] = {};
-    if (gXm2vDevice && xm2v_device_name(gXm2vDevice, buf, sizeof(buf)) > 0)
-        return [NSString stringWithUTF8String:buf];
-    return @"XnuMetal";
+    NSString *name = (xm2v_device_name(gXm2vDevice, buf, sizeof(buf)) > 0 && buf[0])
+        ? [NSString stringWithUTF8String:buf]
+        : @"XnuMetal";
+    os_unfair_lock_lock(&lock);
+    if (gXm2vDevice == d) { cachedDev = d; cachedName = name; }
+    os_unfair_lock_unlock(&lock);
+    return name;
 }
 static uint64_t xcmDev_registryID(id, SEL) { return gRegistryID; }
 static BOOL xcmDev_isLowPower(id, SEL) { return NO; }
@@ -2550,12 +2566,59 @@ static BOOL xcmDev_isHeadless(id, SEL) { return NO; }
 static BOOL xcmDev_isRemovable(id, SEL) { return NO; }
 static BOOL xcmDev_hasUnifiedMemory(id, SEL) { return YES; }
 static NSUInteger xcmDev_maxBufferLength(id, SEL) {
-    return gXm2vDevice ? (NSUInteger)xm2v_device_max_buffer_length(gXm2vDevice) : (256 * 1024 * 1024);
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static const void *cachedDev = nullptr;
+    static NSUInteger cachedMax = 0;
+    const void *d = gXm2vDevice;
+    if (!d) return 256 * 1024 * 1024;
+    os_unfair_lock_lock(&lock);
+    if (cachedDev == d && cachedMax) {
+        NSUInteger v = cachedMax;
+        os_unfair_lock_unlock(&lock);
+        return v;
+    }
+    os_unfair_lock_unlock(&lock);
+    NSUInteger v = (NSUInteger)xm2v_device_max_buffer_length(gXm2vDevice);
+    if (!v) v = 256 * 1024 * 1024;
+    os_unfair_lock_lock(&lock);
+    if (gXm2vDevice == d) { cachedDev = d; cachedMax = v; }
+    os_unfair_lock_unlock(&lock);
+    return v;
+}
+static uint64_t xcmDev_recommendedMaxWorkingSetSize(id self, SEL) {
+    static uint64_t cached = 0;
+    if (cached) return cached;
+    uint64_t mem = 0;
+    size_t sz = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &sz, nullptr, 0) != 0 || mem == 0)
+        mem = 2ULL << 30;
+    uint64_t ws = mem / 2;
+    if (ws < (512ULL << 20)) ws = 512ULL << 20;
+    uint64_t mb = xcmDev_maxBufferLength(self, nullptr);
+    if (mb >= (512ULL << 20) && ws > mb) ws = mb;
+    cached = ws;
+    return ws;
 }
 static MTLSize xcmDev_maxThreadsPerThreadgroup(id, SEL) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static const void *cachedDev = nullptr;
+    static MTLSize cachedSize = {256, 256, 256};
+    const void *d = gXm2vDevice;
+    if (!d) return MTLSizeMake(256, 256, 256);
+    os_unfair_lock_lock(&lock);
+    if (cachedDev == d) {
+        MTLSize s = cachedSize;
+        os_unfair_lock_unlock(&lock);
+        return s;
+    }
+    os_unfair_lock_unlock(&lock);
     uint64_t v[3] = {256, 256, 256};
-    if (gXm2vDevice) xm2v_device_max_threads_per_threadgroup(gXm2vDevice, v);
-    return MTLSizeMake((NSUInteger)v[0], (NSUInteger)v[1], (NSUInteger)v[2]);
+    xm2v_device_max_threads_per_threadgroup(gXm2vDevice, v);
+    MTLSize s = MTLSizeMake((NSUInteger)v[0], (NSUInteger)v[1], (NSUInteger)v[2]);
+    os_unfair_lock_lock(&lock);
+    if (gXm2vDevice == d) { cachedDev = d; cachedSize = s; }
+    os_unfair_lock_unlock(&lock);
+    return s;
 }
 static NSUInteger xcmDev_maxTex2D(id, SEL) { return 16384; }
 static NSUInteger xcmDev_maxTex3D(id, SEL) { return 2048; }
@@ -3604,6 +3667,7 @@ static Class createBackendDeviceClass(void) {
             {"isHeadless", (IMP)xcmDev_isHeadless, "B16@0:8"},
             {"isRemovable", (IMP)xcmDev_isRemovable, "B16@0:8"},
             {"hasUnifiedMemory", (IMP)xcmDev_hasUnifiedMemory, "B16@0:8"},
+            {"recommendedMaxWorkingSetSize", (IMP)xcmDev_recommendedMaxWorkingSetSize, "Q16@0:8"},
             {"maxBufferLength", (IMP)xcmDev_maxBufferLength, "Q16@0:8"},
             {"maxThreadsPerThreadgroup", (IMP)xcmDev_maxThreadsPerThreadgroup, "{?=QQQ}16@0:8"},
             {"maxTextureWidth2D", (IMP)xcmDev_maxTex2D, "Q16@0:8"},

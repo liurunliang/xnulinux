@@ -19,6 +19,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -34,8 +35,6 @@ DISABLED_DESKTOP_DAEMONS = [
     # Hardware/firmware services absent on hosted x86_64
     "com.apple.watchdogd",
     "com.apple.iomfb_bics_daemon",
-    "com.apple.audiomxd",
-    "com.apple.audio.coreaudiod",
     "com.apple.PerfPowerServices",
     "com.apple.PerfPowerServicesExtended",
     "com.apple.oahd",
@@ -181,6 +180,9 @@ def build_desktop_overlay(
 
     disabled = read_plist("disabled.plist")
     disabled.update({label: True for label in DISABLED_DESKTOP_DAEMONS})
+    audio_driver_dir = bundle_dir.parent / "XnuAudio.driver"
+    for label in ("com.apple.audio.coreaudiod", "com.apple.audiomxd"):
+        disabled[label] = False if audio_driver_dir.is_dir() else True
     for label in ("com.apple.metadata.mds", "com.apple.Spotlight"):
         disabled[label] = False if enable_spotlight else disabled.get(label, True)
     disabled_bytes = plistlib.dumps(disabled)
@@ -255,6 +257,33 @@ def build_desktop_overlay(
     })
     kbd_bytes = plistlib.dumps({"keyboardtype": {"22529-4617-0": 40}})
     sysctl_bytes = b"kern.memorystatus_highwater_enabled=0\n"
+    ws_prefs = read_plist("com.apple.windowserver.plist")
+    ws_prefs["DisplayResolutionEnabled"] = True
+    ws_prefs_bytes = plistlib.dumps(ws_prefs, fmt=plistlib.FMT_BINARY)
+    hidpi_logical = [
+        (960, 540), (1280, 720), (1440, 810), (1600, 900), (1920, 1080),
+        (2048, 1152), (2304, 1296), (2560, 1440), (2880, 1620), (3008, 1692),
+        (3200, 1800), (1280, 800), (1440, 900), (1680, 1050), (1920, 1200),
+    ]
+    scale_res = []
+    seen_res = set()
+    for w, h in hidpi_logical:
+        for entry in (
+            (w, h, True),
+            (w * 2, h * 2, True),
+            (w * 2, h * 2, False),
+        ):
+            if entry in seen_res:
+                continue
+            seen_res.add(entry)
+            ew, eh, is_hi = entry
+            scale_res.append(struct.pack(">IIII", ew, eh, 1, 0x00200000) if is_hi else struct.pack(">II", ew, eh))
+    hidpi_override_bytes = plistlib.dumps({
+        "DisplayVendorID": 0x61d5,
+        "DisplayProductID": 0x2600,
+        "DisplayProductName": "XnuRetina Display",
+        "scale-resolutions": scale_res,
+    }, fmt=plistlib.FMT_XML)
 
     with tarfile.open(out_tar, "w", format=tarfile.GNU_FORMAT) as tf:
         add_tar_dir(tf, home, 0o755, uid, 20)
@@ -272,6 +301,18 @@ def build_desktop_overlay(
         add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.awake.plist", awake_bytes, 0o644)
         add_tar_bytes(tf, "Library/LaunchAgents/xnulinux.nosaver.plist", nosaver_bytes, 0o644)
         add_tar_bytes(tf, "Library/Preferences/com.apple.keyboardtype.plist", kbd_bytes, 0o644)
+        add_tar_bytes(tf, "Library/Preferences/com.apple.windowserver.plist", ws_prefs_bytes, 0o644)
+        add_tar_dir(tf, "Library/Displays", 0o755)
+        add_tar_dir(tf, "Library/Displays/Contents", 0o755)
+        add_tar_dir(tf, "Library/Displays/Contents/Resources", 0o755)
+        add_tar_dir(tf, "Library/Displays/Contents/Resources/Overrides", 0o755)
+        add_tar_dir(tf, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-61d5", 0o755)
+        add_tar_bytes(
+            tf,
+            "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-61d5/DisplayProductID-2600",
+            hidpi_override_bytes,
+            0o644,
+        )
         add_tar_bytes(tf, "private/var/db/com.apple.xpc.launchd/disabled.plist", disabled_bytes, 0o644)
         add_tar_bytes(tf, "private/etc/sysctl.conf", sysctl_bytes, 0o644)
 
@@ -286,6 +327,53 @@ def build_desktop_overlay(
                     mode = 0o755 if os.access(p, os.X_OK) else 0o644
                     add_tar_bytes(tf, arc, p.read_bytes(), mode)
             print(f"  Staged Metal bundle: {bundle_dir} -> /Library/GPUBundles/XnuCpuMetal.bundle")
+
+        # Stage XnuAudio.driver CoreAudio HAL plugin into /Library/Audio/Plug-Ins/HAL/XnuAudio.driver
+        if audio_driver_dir.is_dir():
+            add_tar_dir(tf, "Library/Audio", 0o755)
+            add_tar_dir(tf, "Library/Audio/Plug-Ins", 0o755)
+            add_tar_dir(tf, "Library/Audio/Plug-Ins/HAL", 0o755)
+            add_tar_dir(tf, "Library/Audio/Plug-Ins/HAL/XnuAudio.driver", 0o755)
+            for p in sorted(audio_driver_dir.rglob("*")):
+                rel = p.relative_to(audio_driver_dir.parent)
+                arc = f"Library/Audio/Plug-Ins/HAL/{rel.as_posix()}"
+                if p.is_dir():
+                    add_tar_dir(tf, arc, 0o755)
+                elif p.is_file():
+                    mode = 0o755 if os.access(p, os.X_OK) else 0o644
+                    add_tar_bytes(tf, arc, p.read_bytes(), mode)
+            print(f"  Staged CoreAudio plugin: {audio_driver_dir} -> /Library/Audio/Plug-Ins/HAL/XnuAudio.driver")
+
+        # Stage xnu-clip-agent LaunchAgent for bidirectional Linux <-> macOS clipboard
+        clip_agent = bundle_dir.parent / "xnu-clip-agent"
+        if clip_agent.is_file():
+            clip_plist_bytes = plistlib.dumps({
+                "Label": "xnulinux.clipboard",
+                "LimitLoadToSessionType": "Aqua",
+                "RunAtLoad": True,
+                "KeepAlive": True,
+                "ProgramArguments": ["/Library/Application Support/xnulinux/xnu-clip-agent"],
+            })
+            add_tar_dir(tf, "Library/Application Support", 0o755)
+            add_tar_dir(tf, "Library/Application Support/xnulinux", 0o755)
+            add_tar_bytes(tf, "Library/Application Support/xnulinux/xnu-clip-agent", clip_agent.read_bytes(), 0o755)
+            add_tar_bytes(tf, "Library/LaunchAgents/xnulinux.clipboard.plist", clip_plist_bytes, 0o644)
+            print(f"  Staged clipboard agent: {clip_agent} -> /Library/Application Support/xnulinux/xnu-clip-agent")
+
+        # Stage Linux <-> macOS Finder shared folder auto-mounter (mount_webdav /Volumes/Linux)
+        share_helper = ROOT / "tools/hosted/xnu-share-mount.sh"
+        if share_helper.is_file():
+            share_plist_bytes = plistlib.dumps({
+                "Label": "xnulinux.share",
+                "RunAtLoad": True,
+                "KeepAlive": True,
+                "ProgramArguments": ["/bin/sh", "/Library/Application Support/xnulinux/xnu-share-mount.sh"],
+            })
+            add_tar_dir(tf, "Library/Application Support", 0o755)
+            add_tar_dir(tf, "Library/Application Support/xnulinux", 0o755)
+            add_tar_bytes(tf, "Library/Application Support/xnulinux/xnu-share-mount.sh", share_helper.read_bytes(), 0o755)
+            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.share.plist", share_plist_bytes, 0o644)
+            print("  Staged shared folder auto-mounter: /Library/LaunchDaemons/xnulinux.share.plist")
 
         # Stage native xnu-desktop shell + prelogin helper + LaunchDaemons if requested
         desktop_bin = bundle_dir.parent / "xnu-desktop"
@@ -340,6 +428,7 @@ cp /mnt/System/Library/CoreServices/SystemVersion.plist /share/SystemVersion.pli
 cp /mnt/private/var/db/dslocal/nodes/Default/groups/admin.plist /share/admin.plist 2>/dev/null || true
 cp /mnt/private/var/db/dslocal/nodes/Default/groups/staff.plist /share/staff.plist 2>/dev/null || true
 cp /mnt/Library/Preferences/com.apple.loginwindow.plist /share/com.apple.loginwindow.plist 2>/dev/null || true
+cp /mnt/Library/Preferences/com.apple.windowserver.plist /share/com.apple.windowserver.plist 2>/dev/null || true
 cp /mnt/private/var/db/com.apple.xpc.launchd/disabled.plist /share/disabled.plist 2>/dev/null || true
 for name in com.apple.loginwindow.plist .GlobalPreferences.plist; do
   cp "/mnt/Users/{args.user}/Library/Preferences/$name" "/share/user-$name" 2>/dev/null || true
@@ -402,6 +491,20 @@ ls -ld /mnt/private/var/db/dslocal/nodes/Default /mnt/Users/{args.user}
             sys.exit(r.returncode)
 
     shutil.rmtree(work)
+    # Keep build/macos26-intel/macos26-os.tc synchronized with the staged signed Mach-O binaries
+    tc_tool = ROOT / "scripts/x86-trustcache.py"
+    tc_out = bundle_dir.parent / "macos26-os.tc"
+    tc_base = bundle_dir.parent / "macos26-os.apple.tc"
+    if tc_tool.is_file() and (tc_base.is_file() or tc_out.is_file()):
+        tc_targets = [str(bundle_dir)]
+        for extra in ("XnuAudio.driver", "xnu-clip-agent", "xnu-desktop", "libxnu_prelogin_win.dylib"):
+            ep = bundle_dir.parent / extra
+            if ep.exists():
+                tc_targets.append(str(ep))
+        subprocess.run(
+            [sys.executable, str(tc_tool), "merge", "--base", str(tc_base), "--out", str(tc_out), *tc_targets],
+            check=True,
+        )
     print(f"=== Desktop setup complete: user={args.user} (uid={args.uid}), auto-login enabled, XnuCpuMetal.bundle installed ===")
 
 

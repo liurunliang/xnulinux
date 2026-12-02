@@ -56,8 +56,21 @@ enum linux64_call {
 	LINUX64_CALL_DISK_SIZE      = 821,	/* a1 = u64 *: the system disk's size in bytes, 0 when there is none */
 	LINUX64_CALL_RANDOM         = 822,	/* a1 = buffer, a2 = length: bytes from the host's cryptographic generator */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
+	LINUX64_CALL_FB_FLUSH       = 831,	/* a1 = (w << 32) | h (0 = unchanged), a2 = stride: wake /dev/xnu-fb waiters */
+	LINUX64_CALL_AUDIO_WAKE     = 832,	/* wake /dev/xnu-audio host audio daemon */
+	LINUX64_CALL_POWER_READ     = 833,	/* a1 = struct linux64_power_info *: host AC/battery status */
+	LINUX64_CALL_DISK_SYNC      = 834,	/* fsync backing disk/hostdisk image to host storage */
+	LINUX64_CALL_CLIP_WAKE      = 835,	/* wake /dev/xnu-clip host clipboard daemon */
+	LINUX64_CALL_EXTDISK_STATE  = 836,	/* a1 = struct linux64_extdisk_state *: hotplug external disk state */
+	LINUX64_CALL_EXTDISK_RW     = 837,	/* a1 = struct linux64_rw_req *: hotplug external disk read/write */
+	LINUX64_CALL_EXTDISK_SYNC   = 838,	/* fsync hotplug external disk */
+	LINUX64_CALL_EXTDISK_EJECT  = 839,	/* eject & close hotplug external disk */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
+	LINUX64_CALL_DISK_DISCARD   = 842,	/* a1 = byte offset, a2 = byte length: TRIM / punch hole in system disk */
+	LINUX64_CALL_EXTDISK_DISCARD = 843,	/* a1 = byte offset, a2 = byte length: TRIM / punch hole in external disk */
+	LINUX64_CALL_BACKLIGHT_GET  = 844,	/* a1 = struct linux64_backlight_info *: read host panel backlight */
+	LINUX64_CALL_BACKLIGHT_SET  = 845,	/* a1 = value, a2 = max_scale: set host panel backlight */
 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
 	LINUX64_CALL_CONSOLE_READ   = 993,	/* a1 = struct linux64_buf_req: console input bytes */
 	LINUX64_CALL_RAMDISK_RW     = 994,	/* a1 = struct linux64_rw_req on the host-file md disk */
@@ -210,6 +223,39 @@ struct linux64_input_event {
 	unsigned short type;
 	unsigned short code;
 	int value;
+};
+
+/* Host AC/battery telemetry (LINUX64_CALL_POWER_READ). */
+struct linux64_power_info {
+	__UINT32_TYPE__ ac_online;
+	__UINT32_TYPE__ battery_present;
+	__UINT32_TYPE__ charging;
+	__UINT32_TYPE__ charged;
+	__UINT32_TYPE__ capacity_pct;
+	__UINT32_TYPE__ current_mah;
+	__UINT32_TYPE__ max_mah;
+	__UINT32_TYPE__ voltage_mv;
+	__INT32_TYPE__  amperage_ma;
+	__UINT32_TYPE__ cycle_count;
+	__INT32_TYPE__  time_remaining_min;
+	__UINT32_TYPE__ adapter_watts;
+};
+
+/* Hotplug external disk status (LINUX64_CALL_EXTDISK_STATE). */
+struct linux64_extdisk_state {
+	__UINT64_TYPE__ size;
+	__UINT32_TYPE__ present;
+	__UINT32_TYPE__ generation;
+	__UINT32_TYPE__ readonly;
+	__UINT32_TYPE__ reserved;
+};
+
+/* Host laptop panel backlight state (LINUX64_CALL_BACKLIGHT_GET). */
+struct linux64_backlight_info {
+	__UINT32_TYPE__ present;
+	__UINT32_TYPE__ current_val;
+	__UINT32_TYPE__ max_val;
+	__UINT32_TYPE__ reserved;
 };
 
 /*

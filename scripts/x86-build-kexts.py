@@ -35,6 +35,9 @@ DEFAULT_KEXTS = {
     "XnuDrm": [ROOT / "kexts/XnuDrm/XnuDrm.cpp"],
     "XnuCpuMetal": [ROOT / "kexts/XnuCpuMetal/XnuCpuMetal.cpp"],
     "XnuSmcNub": [ROOT / "kexts/XnuSmcNub/XnuSmcNub.cpp"],
+    "XnuAudio": [ROOT / "kexts/XnuAudio/XnuAudio.cpp"],
+    "XnuPower": [ROOT / "kexts/XnuPower/XnuPower.cpp"],
+    "XnuClipboard": [ROOT / "kexts/XnuClipboard/XnuClipboard.cpp"],
 }
 
 

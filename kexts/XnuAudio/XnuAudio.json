@@ -1,0 +1,24 @@
+{
+  "name": "XnuAudio",
+  "bundle": "org.xnulinux.driver.XnuAudio",
+  "version": "1.0.0",
+  "objects": "out/x12377/native-kexts/XnuAudio/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "XnuAudio": {
+      "CFBundleIdentifier": "org.xnulinux.driver.XnuAudio",
+      "IOClass": "XnuAudio",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "XnuAudio"
+    }
+  }
+}

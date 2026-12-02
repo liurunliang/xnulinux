@@ -26,6 +26,7 @@ clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -dynamiclib -DXR_SWITCH \
   "$ROOT/gpu/xnu-m2v-remote/switch.c" \
   -framework IOKit -framework CoreFoundation \
   -install_name @rpath/libxnu_m2v.dylib \
+  -Wl,-adhoc_codesign \
   -Wno-incompatible-pointer-types-discards-qualifiers \
   -o "$OUT/Contents/Frameworks/libxnu_m2v.dylib"
 
@@ -38,6 +39,7 @@ clang++ -target x86_64-apple-macos15 -fuse-ld=lld -bundle -O2 -std=c++20 -fobjc-
   "$ROOT/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm" \
   -L"$OUT/Contents/Frameworks" -lxnu_m2v \
   -Wl,-rpath,@loader_path/../Frameworks \
+  -Wl,-adhoc_codesign \
   -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework IOGPU \
   -Wno-deprecated-declarations \
   -o "$OUT/Contents/MacOS/XnuCpuMetal"
@@ -48,13 +50,63 @@ file "$OUT/Contents/MacOS/XnuCpuMetal" "$OUT/Contents/Frameworks/libxnu_m2v.dyli
 
 # 3. Build native x86_64 macOS desktop shell & pre-login window helper alongside the bundle
 OUT_DIR="$(dirname "$OUT")"
+SIGNED_TARGETS=("$OUT")
 if [ -f "$ROOT/tools/hosted/xnu-desktop.m" ] && [ -f "$ROOT/tools/hosted/xnu-prelogin-win.m" ]; then
   clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -fobjc-arc -Wall -Wextra -Werror \
     -isysroot "$SDK" -framework Cocoa -framework ImageIO -framework Metal -framework IOKit -lutil \
+    -Wl,-adhoc_codesign \
     "$ROOT/tools/hosted/xnu-desktop.m" -o "$OUT_DIR/xnu-desktop"
   clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -fobjc-arc -dynamiclib -Wall -Wextra -Werror \
     -isysroot "$SDK" -framework Cocoa \
+    -Wl,-adhoc_codesign \
     "$ROOT/tools/hosted/xnu-prelogin-win.m" -o "$OUT_DIR/libxnu_prelogin_win.dylib"
   echo "=== Built x86_64 macOS desktop shell: $OUT_DIR/xnu-desktop ==="
   ls -lh "$OUT_DIR/xnu-desktop" "$OUT_DIR/libxnu_prelogin_win.dylib"
+  SIGNED_TARGETS+=("$OUT_DIR/xnu-desktop" "$OUT_DIR/libxnu_prelogin_win.dylib")
+fi
+
+# 4. Build x86_64 CoreAudio HAL AudioServerPlugIn (XnuAudio.driver)
+if [ -f "$ROOT/tools/hosted/xnu-audio-plugin.c" ] && [ -f "$ROOT/tools/hosted/XnuAudio-Info.plist" ]; then
+  AUDIO_DRV="$OUT_DIR/XnuAudio.driver"
+  rm -rf "$AUDIO_DRV"
+  mkdir -p "$AUDIO_DRV/Contents/MacOS"
+  cp -f "$ROOT/tools/hosted/XnuAudio-Info.plist" "$AUDIO_DRV/Contents/Info.plist"
+  clang -target x86_64-apple-macos15 -fuse-ld=lld -bundle -O2 -Wall -Wextra -Werror \
+    -isysroot "$SDK" \
+    -I"$ROOT/tools/hosted" \
+    -Wl,-adhoc_codesign \
+    "$ROOT/tools/hosted/xnu-audio-plugin.c" \
+    -framework CoreAudio -framework CoreFoundation -framework IOKit \
+    -o "$AUDIO_DRV/Contents/MacOS/XnuAudio"
+  echo "=== Built x86_64 CoreAudio HAL plugin: $AUDIO_DRV ==="
+  ls -lh "$AUDIO_DRV/Contents/MacOS/XnuAudio"
+  SIGNED_TARGETS+=("$AUDIO_DRV")
+fi
+
+# 5. Build x86_64 bidirectional clipboard LaunchAgent (xnu-clip-agent)
+if [ -f "$ROOT/tools/hosted/xnu-clip-agent.m" ]; then
+  clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -fobjc-arc -Wall -Wextra -Werror \
+    -isysroot "$SDK" \
+    -I"$ROOT/tools/hosted" \
+    -Wl,-adhoc_codesign \
+    "$ROOT/tools/hosted/xnu-clip-agent.m" \
+    -framework AppKit -framework IOKit \
+    -o "$OUT_DIR/xnu-clip-agent"
+  echo "=== Built x86_64 clipboard agent: $OUT_DIR/xnu-clip-agent ==="
+  ls -lh "$OUT_DIR/xnu-clip-agent"
+  SIGNED_TARGETS+=("$OUT_DIR/xnu-clip-agent")
+fi
+
+# 6. Finalize Apple-compatible ad-hoc signatures (adds empty 8-byte CSSLOT_SIGNATURESLOT
+# required by x86_64 AMFI CoreTrust) and merge CDHashes into the v2 Static TrustCache.
+if [ -f "$ROOT/scripts/x86-trustcache.py" ]; then
+  echo "=== Finalizing Apple-compatible ad-hoc Mach-O signatures ==="
+  python3 "$ROOT/scripts/x86-trustcache.py" sign "${SIGNED_TARGETS[@]}"
+  TC_OUT="${TRUSTCACHE:-$OUT_DIR/macos26-os.tc}"
+  TC_BASE="${TRUSTCACHE_BASE:-${TC_OUT%.tc}.apple.tc}"
+  if [ -f "$TC_BASE" ] || [ -f "$TC_OUT" ]; then
+    echo "=== Merging local Mach-O CDHashes into Static TrustCache: $TC_OUT ==="
+    python3 "$ROOT/scripts/x86-trustcache.py" merge \
+      --base "$TC_BASE" --out "$TC_OUT" "${SIGNED_TARGETS[@]}"
+  fi
 fi

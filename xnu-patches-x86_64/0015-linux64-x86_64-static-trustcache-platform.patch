@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: APSL-2.0
+# x86_64 Static TrustCache platform-binary promotion:
+# Unlike Apple Silicon arm64, Intel x86_64 AMFI does not promote kTCTypeStatic
+# TrustCache matches to CS_PLATFORM_BINARY during vnode_check_signature.
+# When a verified Mach-O binary's SHA-256 CDHash matches an entry pinned in the
+# immutable boot-time Static TrustCache (kTCQueryTypeStatic), grant
+# CS_PLATFORM_BINARY | CS_VALID and CS_VALIDATION_CATEGORY_PLATFORM so Apple
+# platform daemons with Library Validation (WindowServer, coreaudiod) can load
+# host-signed plugins under strict AMFI enforcement without amfi_get_out_of_my_way=1.
+
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 79bf0cb..c533a14 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -83,6 +83,8 @@
+ #include <stdbool.h>
+ #include <stdatomic.h>
+ #include <libkern/amfi/amfi.h>
++#include <sys/trust_caches.h>
++#include <linux64/linux64.h>
+ 
+ extern void Debugger(const char *message);
+ 
+@@ -4875,6 +4877,22 @@ ubc_cs_blob_add(
+ 		goto out;
+ 	}
+ 
++	/*
++	 * LINUX64 (xnulinux): x86_64 AMFI does not promote static TrustCache hits
++	 * to CS_PLATFORM_BINARY (unlike arm64).  When a verified Mach-O's SHA-256
++	 * CDHash matches an entry pinned in the immutable boot-time static
++	 * TrustCache (kTCQueryTypeStatic), grant platform-binary status so Apple
++	 * platform processes with Library Validation (WindowServer, coreaudiod)
++	 * can load host-signed plugins under strict AMFI enforcement.
++	 */
++	if (linux64_hook && !(cs_flags & CS_PLATFORM_BINARY)) {
++		TrustCacheQueryToken_t tc_tok = {0};
++		if (query_trust_cache(kTCQueryTypeStatic, tmp_blob.csb_cdhash, &tc_tok) == KERN_SUCCESS) {
++			cs_flags |= CS_PLATFORM_BINARY | CS_VALID;
++			tmp_blob.csb_validation_category = CS_VALIDATION_CATEGORY_PLATFORM;
++		}
++	}
++
+ #if HAS_APPLE_PAC
+ 	signed_entitlements = ptrauth_sign_unauthenticated(
+ 		tmp_blob.csb_entitlements,

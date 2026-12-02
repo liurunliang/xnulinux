@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 #ifdef XR_SWITCH	// built into the library that is either (switch.c): these are the remote ones, under other names
 #include "gen_rename.h"
@@ -31,13 +32,16 @@
 static io_connect_t xr_conn;	// the bridge's user client, when that is the way to the renderer (a sandbox has no sockets)
 static uint8_t *xr_kout, *xr_kin; static size_t xr_kpos, xr_klen;
 enum { XR_KCHUNK = 4 << 20 };
-// One message through kexts/XnuDrm to xm2v-relay: arg0 1 sends n bytes, 2 receives into xr_kin. The reply's payload length, or -1.
+// One message through kexts/XnuDrm to xm2v-relay: arg0 1 sends n bytes, 2 receives non-blocking into xr_kin,
+// 3 receives with short bounded wait (high 32 bits of arg1 = timeout us). Returns payload length, -2 on ENOSYS, or -1.
 static long xr_kcall(uint8_t *buf, uint64_t nr, uint64_t arg1, const void *p, size_t n) {
     struct xnudrm_hdr *h = (void *)buf;
     *h = (struct xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = XNUDRM_IOCTL, .arg0 = nr, .arg1 = arg1 };
     if (n) memcpy(h + 1, p, n);
     uint64_t in[4] = { (uintptr_t)buf, sizeof *h + n, (uintptr_t)buf, sizeof *h + XNUDRM_MAX_MSG }, out = 0; uint32_t nout = 1;
-    if (IOConnectCallScalarMethod(xr_conn, 0, in, 4, &out, &nout) != KERN_SUCCESS || h->status) return -1;
+    if (IOConnectCallScalarMethod(xr_conn, 0, in, 4, &out, &nout) != KERN_SUCCESS) return -1;
+    if (h->status == -38 || h->status == -ENOSYS) return -2;
+    if (h->status) return -1;
     return (long)h->payload_len;
 }
 #endif
@@ -69,10 +73,14 @@ static uint64_t xr_next_req = 1, xr_cur_req;
 static pthread_cond_t xr_pending = PTHREAD_COND_INITIALIZER;
 unsigned long xm2v_remote_answers, xm2v_remote_bytes_out, xm2v_remote_bytes_in, xm2v_remote_buffer_bytes, xm2v_remote_hashed;
 
-struct waiter { uint64_t req; uint8_t *data; uint64_t len; bool done; pthread_cond_t cv; struct waiter *next; uint64_t status_of, status_serial; };	// status_of: nobody waits, the answer is the status of the command buffer with that id and serial
+enum { W_BUILDING = 0, W_QUEUED = 1, W_SENT = 2 };
+struct waiter { uint64_t req; uint8_t *data; uint64_t len; bool done; uint8_t state; pthread_cond_t cv; struct waiter *next; uint64_t status_of, status_serial; };	// status_of: nobody waits, the answer is the status of the command buffer with that id and serial
 static pthread_mutex_t rp_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rp_active = PTHREAD_COND_INITIALIZER;
 static struct waiter *rp_waiters;
-static int xr_nwait;	// answers being waited for
+static int xr_nwait;	// flushed synchronous answers being waited for
+static int xr_nstatus;	// flushed async command_buffer_status queries
+static int xr_nnotifies;	// registered shared-event notify callbacks
 struct notify { uint64_t token; Xm2vSharedEventNotifyFn fn; void *ctx; uint64_t value; struct notify *next; };
 static struct notify *rp_notifies; static uint64_t rp_next_token = 1;
 
@@ -81,6 +89,7 @@ static void xr_die(const char *what) {
     xr_dead = true;
     pthread_mutex_lock(&rp_mu);
     for (struct waiter *w = rp_waiters; w; w = w->next) { w->done = true; pthread_cond_signal(&w->cv); }
+    pthread_cond_broadcast(&rp_active);
     pthread_mutex_unlock(&rp_mu);
 }
 static void xr_write(const void *p, size_t n) {
@@ -103,7 +112,20 @@ static void xr_write(const void *p, size_t n) {
         p = (const char *)p + r; n -= r; xm2v_remote_bytes_out += r;
     }
 }
-static void xr_flush(void) { if (xr_outn) { xr_write(xr_out, xr_outn); xr_outn = 0; } }
+static void xr_mark_sent(void) {
+    pthread_mutex_lock(&rp_mu);
+    bool woke = false;
+    for (struct waiter *w = rp_waiters; w; w = w->next) {
+        if (w->state == W_QUEUED) {
+            w->state = W_SENT;
+            if (w->status_of) xr_nstatus++; else xr_nwait++;
+            woke = true;
+        }
+    }
+    if (woke) pthread_cond_signal(&rp_active);
+    pthread_mutex_unlock(&rp_mu);
+}
+static void xr_flush(void) { if (xr_outn) { xr_write(xr_out, xr_outn); xr_outn = 0; xr_mark_sent(); } }
 static void xr_lock(void) { pthread_mutex_lock(&xr_mu); }
 static void xr_unlock(void) { pthread_mutex_unlock(&xr_mu); }
 #define XID(p) ((p) ? ((const struct xh *)(p))->id : 0)
@@ -150,10 +172,17 @@ static uint8_t *xr_str(uint8_t *m, const char *s) {
 static void xr_end_raw(uint8_t *m, const void *raw, uint64_t n) {	// the message ends with n bytes from elsewhere
     uint64_t len = (uint64_t)(m - xr_msg) - sizeof(struct xr_hdr) + n;
     memcpy(xr_msg + 8, &len, 8);
+    uint64_t msg_req = 0;
+    memcpy(&msg_req, xr_msg + 16, 8);
     xr_outn = m - xr_out;
+    if (msg_req) {
+        pthread_mutex_lock(&rp_mu);
+        for (struct waiter *w = rp_waiters; w; w = w->next) if (w->req == msg_req) { w->state = W_QUEUED; break; }
+        pthread_mutex_unlock(&rp_mu);
+    }
     if (!n) return;
     if (n <= 4096 && xr_outn + n <= XR_OUT) { memcpy(xr_out + xr_outn, raw, n); xr_outn += n; return; }
-    xr_flush(); xr_write(raw, n);
+    xr_write(xr_out, xr_outn); xr_outn = 0; xr_write(raw, n); xr_mark_sent();
 }
 static void xr_end(uint8_t *m) { xr_end_raw(m, 0, 0); }
 static uint64_t xr_req(void) {
@@ -161,7 +190,8 @@ static uint64_t xr_req(void) {
     pthread_cond_init(&w->cv, 0);
     pthread_mutex_lock(&rp_mu);
     w->req = xr_cur_req = xr_next_req++;
-    w->next = rp_waiters; rp_waiters = w; xr_nwait++;
+    w->state = W_BUILDING;
+    w->next = rp_waiters; rp_waiters = w;
     pthread_mutex_unlock(&rp_mu);
     return w->req;
 }
@@ -173,7 +203,7 @@ static uint8_t *xr_wait(uint64_t req, uint64_t *len) {
     while ((w = *pw) && w->req != req) pw = &w->next;
     while (!w->done && !xr_dead) pthread_cond_wait(&w->cv, &rp_mu);
     for (pw = &rp_waiters; *pw != w; pw = &(*pw)->next) ;
-    *pw = w->next; xr_nwait--;
+    *pw = w->next; if (w->state == W_SENT) xr_nwait--;
     pthread_mutex_unlock(&rp_mu);
     uint8_t *d = w->data; if (len) *len = d ? w->len : 0;
     pthread_cond_destroy(&w->cv); free(w);
@@ -188,18 +218,46 @@ static uint64_t xr_wait_u64(uint64_t req) {
 
 static void xr_took_status_id(uint64_t id, uint64_t serial, uint8_t *d, uint64_t len);
 static void *xr_notify_thread(void *p) { struct notify *n = p; n->fn(n->ctx, n->value); free(n); return 0; }
-static bool xr_read(void *p, size_t n) {
+static bool xr_read(void *p, size_t n, bool mid_msg) {
 #ifdef __APPLE__
+    static bool use_wait_recv = true;
     unsigned idle = 0;
     while (xr_conn && n) {
         if (xr_kpos < xr_klen) { size_t k = xr_klen - xr_kpos < n ? xr_klen - xr_kpos : n; memcpy(p, xr_kin + sizeof(struct xnudrm_hdr) + xr_kpos, k); xr_kpos += k; p = (char *)p + k; n -= k; xm2v_remote_bytes_in += k; idle = 0; continue; }
-        long r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
+        bool has_wait = false, has_status = false, has_notify = false, dead = false;
+        pthread_mutex_lock(&rp_mu);
+        while (!mid_msg && !xr_dead && xr_nwait == 0 && xr_nstatus == 0 && xr_nnotifies == 0) {
+            idle = 0;
+            pthread_cond_wait(&rp_active, &rp_mu);
+        }
+        dead = xr_dead;
+        has_wait = xr_nwait > 0;
+        has_status = xr_nstatus > 0;
+        has_notify = xr_nnotifies > 0;
+        pthread_mutex_unlock(&rp_mu);
+        if (dead) return false;
+        long r;
+        if (use_wait_recv && (has_wait || mid_msg) && idle < 8) {
+            uint64_t arg1 = ((uint64_t)150 << 32) | (uint64_t)(XNUDRM_MAX_MSG - 4096);
+            r = xr_kcall(xr_kin, 3, arg1, 0, 0);
+            if (r == -2) {
+                use_wait_recv = false;
+                r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
+            }
+        } else {
+            r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
+        }
         if (r < 0) return false;
-        xr_kpos = 0; xr_klen = r;
-        // nothing there: ask again soon while somebody waits for an answer, now and then otherwise (a shared event's notification)
-        if (!r) { if (xr_nwait || idle < 20) { usleep(idle++ < 50 ? 30 : 200); } else usleep(4000); }
+        xr_kpos = 0; xr_klen = (size_t)r;
+        if (!r) {
+            if (has_wait || mid_msg) usleep(idle++ < 32 ? 50 : 250);
+            else if (has_status) usleep(idle++ < 16 ? 250 : 1000);
+            else if (has_notify) usleep(4000);
+        }
     }
     if (xr_conn) return true;
+#else
+    (void)mid_msg;
 #endif
     while (n) { ssize_t r = recv(xr_fd, p, n, 0); if (r < 0 && errno == EINTR) continue; if (r <= 0) return false; p = (char *)p + r; n -= r; xm2v_remote_bytes_in += r; }
     return true;
@@ -208,20 +266,20 @@ static void *xr_reader(void *unused) {
     (void)unused;
     for (;;) {
         struct xr_ans a;
-        if (!xr_read(&a, sizeof a)) break;
+        if (!xr_read(&a, sizeof a, false)) break;
         uint8_t *d = malloc(a.len + 8);
-        if (!xr_read(d, a.len)) break;
+        if (!xr_read(d, a.len, true)) break;
         pthread_mutex_lock(&rp_mu);
         if (a.req == XR_CALLBACK) {
             uint64_t token, value; memcpy(&token, d, 8); memcpy(&value, d + 8, 8); free(d);
             struct notify **pn = &rp_notifies, *n;
             while ((n = *pn) && n->token != token) pn = &n->next;
-            if (n) { *pn = n->next; n->value = value; pthread_t t; pthread_create(&t, 0, xr_notify_thread, n); pthread_detach(t); }
+            if (n) { *pn = n->next; xr_nnotifies--; n->value = value; pthread_t t; pthread_create(&t, 0, xr_notify_thread, n); pthread_detach(t); }
         } else {
             struct waiter **pw = &rp_waiters, *w;
             while ((w = *pw) && w->req != a.req) pw = &w->next;
             if (w && w->status_of) {	// asked without waiting (xm2v_command_buffer_status)
-                uint64_t id = w->status_of, serial = w->status_serial; *pw = w->next; pthread_cond_destroy(&w->cv); free(w);
+                uint64_t id = w->status_of, serial = w->status_serial; *pw = w->next; if (w->state == W_SENT) xr_nstatus--; pthread_cond_destroy(&w->cv); free(w);
                 pthread_mutex_unlock(&rp_mu);
                 xr_took_status_id(id, serial, d, a.len); free(d);
                 continue;
@@ -383,19 +441,29 @@ static bool xr_connect(void) {
 #endif
     if (e) snprintf(addr, sizeof addr, "%s", e);
     else { FILE *f = fopen("/etc/xnu-m2v-remote", "r"); if (f) { if (!fgets(addr, sizeof addr, f)) addr[0] = 0; fclose(f); } addr[strcspn(addr, "\r\n ")] = 0; }
-    char *c = strrchr(addr, ':');
-    if (!c) { snprintf(xr_err, sizeof xr_err, "no renderer address (XM2V_REMOTE or /etc/xnu-m2v-remote: host:port)"); return false; }
-    *c = 0;
-    struct addrinfo hints = { .ai_socktype = SOCK_STREAM }, *ai = 0;
-    if (getaddrinfo(addr, c + 1, &hints, &ai) || !ai) { snprintf(xr_err, sizeof xr_err, "renderer address %s: not found", addr); return false; }
-    int fd = socket(ai->ai_family, SOCK_STREAM, 0);
-    if (fd < 0 || connect(fd, ai->ai_addr, ai->ai_addrlen)) { snprintf(xr_err, sizeof xr_err, "renderer %s:%s: %s", addr, c + 1, strerror(errno)); if (fd >= 0) close(fd); freeaddrinfo(ai); return false; }
-    freeaddrinfo(ai);
-    int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    int fd = -1, one = 1;
+    if (strncmp(addr, "unix:", 5) == 0) {
+        const char *path = addr + 5;
+        struct sockaddr_un su = { .sun_family = AF_UNIX };
+        if (!path[0] || strlen(path) >= sizeof su.sun_path) { snprintf(xr_err, sizeof xr_err, "invalid unix renderer path: %s", addr); return false; }
+        strncpy(su.sun_path, path, sizeof su.sun_path - 1);
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0 || connect(fd, (void *)&su, sizeof su)) { snprintf(xr_err, sizeof xr_err, "renderer %s: %s", addr, strerror(errno)); if (fd >= 0) close(fd); return false; }
+    } else {
+        char *c = strrchr(addr, ':');
+        if (!c) { snprintf(xr_err, sizeof xr_err, "no renderer address (XM2V_REMOTE or /etc/xnu-m2v-remote: host:port or unix:path)"); return false; }
+        *c = 0;
+        struct addrinfo hints = { .ai_socktype = SOCK_STREAM }, *ai = 0;
+        if (getaddrinfo(addr, c + 1, &hints, &ai) || !ai) { snprintf(xr_err, sizeof xr_err, "renderer address %s: not found", addr); return false; }
+        fd = socket(ai->ai_family, SOCK_STREAM, 0);
+        if (fd < 0 || connect(fd, ai->ai_addr, ai->ai_addrlen)) { snprintf(xr_err, sizeof xr_err, "renderer %s:%s: %s", addr, c + 1, strerror(errno)); if (fd >= 0) close(fd); freeaddrinfo(ai); return false; }
+        freeaddrinfo(ai);
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    }
 #ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-    int sz = 4 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+    int sz = 8 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
     xr_fd = fd;
     xr_start_threads();
     return true;
@@ -738,7 +806,10 @@ uint32_t xm2v_command_buffer_status(const Xm2vCommandBuffer *c) {
         cb->asked = true;
         uint8_t *m = xr_begin(OP_xm2v_command_buffer_status, xr_req());
         pthread_mutex_lock(&rp_mu);
-        for (struct waiter *w = rp_waiters; w; w = w->next) if (w->req == xr_cur_req) { w->status_of = cb->id; w->status_serial = cb->serial; xr_nwait--; }
+        for (struct waiter *w = rp_waiters; w; w = w->next) if (w->req == xr_cur_req) {
+            w->status_of = cb->id; w->status_serial = cb->serial;
+            if (w->state == W_SENT) { xr_nwait--; xr_nstatus++; pthread_cond_signal(&rp_active); }
+        }
         pthread_mutex_unlock(&rp_mu);
         m = xr_u64(m, cb->id); xr_end(xr_written(m, cb));
     }
@@ -805,7 +876,7 @@ bool xm2v_shared_event_notify(const Xm2vSharedEvent *ev, uint64_t value, Xm2vSha
     if (!ev || !fn) return false;
     struct notify *n = calloc(1, sizeof *n);
     n->fn = fn; n->ctx = ctx;
-    pthread_mutex_lock(&rp_mu); n->token = rp_next_token++; n->next = rp_notifies; rp_notifies = n; uint64_t token = n->token; pthread_mutex_unlock(&rp_mu);
+    pthread_mutex_lock(&rp_mu); n->token = rp_next_token++; n->next = rp_notifies; rp_notifies = n; xr_nnotifies++; pthread_cond_signal(&rp_active); uint64_t token = n->token; pthread_mutex_unlock(&rp_mu);
     xr_lock();
     uint8_t *m = xr_begin(OP_xm2v_shared_event_notify, 0); m = xr_u64(m, XID(ev)); m = xr_u64(m, value); m = xr_u64(m, token); xr_end(m);
     xr_flush();

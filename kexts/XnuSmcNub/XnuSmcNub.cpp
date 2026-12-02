@@ -1,13 +1,26 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// XnuSmcNub: publishes an IOACPIPlatformDevice ("APP0001") backed by the
-// physical Apple SMC I/O ports (0x300..0x31f) when hosted on genuine Intel
-// Mac hardware (signaled by xnu_hw_smc=1 after the Linux host confirms
-// ACPI APP0001 and releases its applesmc driver).
+// XnuSmcNub: publishes an IOACPIPlatformDevice ("APP0001") for Apple's
+// unmodified AppleSMC.kext, which selects the transport itself:
 //
-// Never emulates or fakes SMC keys: Apple's own unmodified AppleSMC.kext
-// and Dont_Steal_Mac_OS_X.kext talk directly to the physical motherboard SMC
-// via IOACPIPlatformDevice::ioRead8/ioWrite8 (Ring 0 inb/outb).
+//   xnu_hw_smc=1  Pre-T2 Mac. Expose the physical SMC command window at I/O
+//                 ports 0x300..0x31f; AppleSMC drives the motherboard chip
+//                 through IOACPIPlatformDevice::ioRead8/ioWrite8 (inb/outb).
+//   xnu_hw_smc=2  T2 Mac. The key interface lives in the T2 SMC MMIO window
+//                 (xnu_hw_smc_mmio=<base>,<size>: data 0x0000, key 0x0078,
+//                 command 0x007f, status 0x4005). Probe it with a read-only
+//                 LDKN/#KEY handshake and, when the T2 firmware answers,
+//                 expose it as device memory index 1 so AppleSMC enters MMIO
+//                 mode. If the firmware refuses (old T2 machines on later
+//                 bridgeOS refuse newer AppleSMC requests), fall back to the
+//                 emulated SMC below.
+//   xnu_hw_smc=3  Never touch hardware: use the emulated SMC.
+//
+// The emulated SMC serves the v1 PMIO byte protocol on 0x300, including
+// OSK0/OSK1 for Dont_Steal_Mac_OS_X, and only exists as a fallback for T2
+// machines whose SMC firmware does not serve AppleSMC. It fabricates keys;
+// the two hardware modes above never do.
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOInterruptController.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -17,6 +30,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include <string.h>
 
 union IOACPIAddress {
   UInt64 addr64;
@@ -135,10 +149,276 @@ static inline uint8_t xnu_inb(uint16_t port)
   return val;
 }
 
+// The PMIO port window and the T2 MMIO key window share one layout: key data
+// starts at 0x0000, and the key name/size/attributes/command block sits at
+// 0x0078..0x007F (status registers at 0x4000, 0x4005). AppleSMC reads LDKN
+// over MMIO to decide between the two transports; VirtualSMC emulates the same
+// window, which is also what a T2 SMC exposes.
+enum {
+  kSmcPortBase = 0x300,
+  kSmcPortSize = 0x20,
+  kSmcPortOffsetData = 0x00,
+  kSmcPortOffsetCommand = 0x04,
+  kSmcPortOffsetStatus = 0x04,
+  kSmcPortOffsetResult = 0x1e,
+  kSmcPortOffsetEvent = 0x1f,
+
+  kSmcMmioMinSize = 0x4006,
+  kSmcMmioOffsetData = 0x0000,
+  kSmcMmioOffsetKey = 0x0078,
+  kSmcMmioOffsetDataSize = 0x007d,
+  kSmcMmioOffsetKeyAttributes = 0x007e,
+  kSmcMmioOffsetCommand = 0x007f,
+  kSmcMmioOffsetEventStatus = 0x4000,
+  kSmcMmioOffsetKeyStatus = 0x4005,
+};
+
+enum {
+  kSmcCmdReadValue = 0x10,
+  kSmcCmdWriteValue = 0x11,
+  kSmcCmdGetKeyFromIndex = 0x12,
+  kSmcCmdGetKeyInfo = 0x13,
+  kSmcCmdReset = 0x14,
+};
+
+enum {
+  kSmcStatusAwaitingData = 0x01,
+  kSmcStatusBusy = 0x04,
+  kSmcStatusGotCommand = 0x08,
+  kSmcStatusKeyDone = 0x20,
+  kSmcStatusReady = 0x40,
+};
+
+enum {
+  kSmcResultSuccess = 0,
+  kSmcResultCommCollision = 128,
+  kSmcResultSpuriousData = 129,
+  kSmcResultBadCommand = 130,
+  kSmcResultNotFound = 132,
+  kSmcResultNotReadable = 133,
+  kSmcResultNotWritable = 134,
+  kSmcResultSizeMismatch = 135,
+  kSmcResultKeyIndexRange = 184,
+};
+
+enum {
+  kSmcKeyAttrRead = 0x80,
+  kSmcKeyAttrWrite = 0x40,
+  kSmcKeyAttrFunction = 0x10,
+};
+
+struct XnuSmcKey {
+  char name[5];
+  char type[5];
+  uint8_t size;
+  uint8_t attr;
+  uint8_t value[32];
+};
+
+// Dont_Steal_Mac_OS_X asks the SMC for this 64-byte key; OSK0 and OSK1 hold
+// its halves. Only the emulated fallback serves it, never a hardware mode.
+static const char kXnuSmcOsk[65] =
+    "ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc";
+
+static XnuSmcKey gXnuSmcKeys[] = {
+    {"#KEY", "ui32", 4, kSmcKeyAttrRead | kSmcKeyAttrFunction, {0}},
+    {"OSK0", "ch8*", 32, kSmcKeyAttrRead, {0}},
+    {"OSK1", "ch8*", 32, kSmcKeyAttrRead, {0}},
+    {"LDKN", "ui8 ", 1, kSmcKeyAttrRead, {1}},
+    {"REV", "{rev", 2, kSmcKeyAttrRead, {0x01, 0x30}},
+    {"RPlt", "ch8*", 8, kSmcKeyAttrRead, {'j', '2', '9', '3', 't', '6', '7', 'f'}},
+    {"NATJ", "ui8 ", 1, kSmcKeyAttrRead | kSmcKeyAttrWrite, {0}},
+    {"NATi", "ui8 ", 1, kSmcKeyAttrRead | kSmcKeyAttrWrite, {0}},
+    {"NTOK", "ui32", 4, kSmcKeyAttrRead | kSmcKeyAttrWrite, {0}},
+    {"MSSD", "ui8 ", 1, kSmcKeyAttrRead | kSmcKeyAttrWrite, {1}},
+    {"MSSP", "ui8 ", 1, kSmcKeyAttrRead | kSmcKeyAttrWrite, {0}},
+    {"MSSW", "ui8 ", 1, kSmcKeyAttrRead | kSmcKeyAttrWrite, {0}},
+    {"FS! ", "ui16", 2, kSmcKeyAttrRead | kSmcKeyAttrWrite, {0}},
+    {"FNum", "ui8 ", 1, kSmcKeyAttrRead, {0}},
+    {"TC0P", "sp78", 2, kSmcKeyAttrRead, {0x28, 0x00}},
+    {"TG0P", "sp78", 2, kSmcKeyAttrRead, {0x28, 0x00}},
+    {"TB0T", "sp78", 2, kSmcKeyAttrRead, {0x1e, 0x00}},
+};
+
+static const size_t kXnuSmcKeyCount = sizeof(gXnuSmcKeys) / sizeof(gXnuSmcKeys[0]);
+
+static void xnuSmcInitKeys(void)
+{
+  static bool initialised;
+  if (initialised)
+    return;
+  initialised = true;
+  uint32_t count = (uint32_t)kXnuSmcKeyCount;
+  gXnuSmcKeys[0].value[0] = (uint8_t)(count >> 24);
+  gXnuSmcKeys[0].value[1] = (uint8_t)(count >> 16);
+  gXnuSmcKeys[0].value[2] = (uint8_t)(count >> 8);
+  gXnuSmcKeys[0].value[3] = (uint8_t)count;
+  memcpy(gXnuSmcKeys[1].value, kXnuSmcOsk, 32);
+  memcpy(gXnuSmcKeys[2].value, kXnuSmcOsk + 32, 32);
+}
+
+static inline uint32_t xnuSmcPackKey(const uint8_t *bytes)
+{
+  return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+         ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+}
+
+static inline uint8_t xnuSmcMmioRead8(volatile uint8_t *base, uint32_t offset)
+{
+  return *((volatile uint8_t *)((uintptr_t)base + offset));
+}
+
+static inline void xnuSmcMmioWrite8(volatile uint8_t *base, uint32_t offset, uint8_t value)
+{
+  *((volatile uint8_t *)((uintptr_t)base + offset)) = value;
+}
+
+static inline void xnuSmcMmioWrite32(volatile uint8_t *base, uint32_t offset, uint32_t value)
+{
+  *((volatile uint32_t *)((uintptr_t)base + offset)) = value;
+}
+
+// Read-only key fetch through the T2 SMC MMIO window, the same handshake
+// Linux's t2smc driver uses: load the key, start the command, poll KeyDone.
+static bool xnuSmcMmioReadKey(volatile uint8_t *base, const char *key,
+                              uint8_t *out, uint8_t size)
+{
+  uint8_t name[4] = {(uint8_t)key[0], (uint8_t)key[1], (uint8_t)key[2], (uint8_t)key[3]};
+  if (xnuSmcMmioRead8(base, kSmcMmioOffsetKeyStatus))
+    xnuSmcMmioWrite8(base, kSmcMmioOffsetKeyStatus, 0);
+  xnuSmcMmioWrite32(base, kSmcMmioOffsetKey, xnuSmcPackKey(name));
+  xnuSmcMmioWrite8(base, kSmcMmioOffsetKeyAttributes, 0);
+  xnuSmcMmioWrite8(base, kSmcMmioOffsetCommand, kSmcCmdReadValue);
+
+  for (int ms = 0; ms < 1000; ms++) {
+    if (xnuSmcMmioRead8(base, kSmcMmioOffsetKeyStatus) & kSmcStatusKeyDone) {
+      if (xnuSmcMmioRead8(base, kSmcMmioOffsetCommand) != 0)
+        return false;
+      if (xnuSmcMmioRead8(base, kSmcMmioOffsetDataSize) != size)
+        return false;
+      for (uint8_t i = 0; i < size; i++)
+        out[i] = xnuSmcMmioRead8(base, kSmcMmioOffsetData + i);
+      return true;
+    }
+    IOSleep(1);
+  }
+  return false;
+}
+
+static bool xnuSmcParseHex(const char **cursor, uint64_t *out)
+{
+  const char *s = *cursor;
+  if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+    s += 2;
+  uint64_t value = 0;
+  int digits = 0;
+  for (;; s++, digits++) {
+    int c = *s;
+    int d;
+    if (c >= '0' && c <= '9')
+      d = c - '0';
+    else if (c >= 'a' && c <= 'f')
+      d = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F')
+      d = c - 'A' + 10;
+    else
+      break;
+    value = (value << 4) | (uint64_t)d;
+  }
+  if (!digits)
+    return false;
+  *cursor = s;
+  *out = value;
+  return true;
+}
+
+// xnu_hw_smc_mmio=<base>,<size>, written by scripts/x86-boot.sh from the
+// APP0001 _CRS memory32fixed entry.
+static bool xnuSmcParseMmioArg(uint64_t *base, uint64_t *size)
+{
+  char buf[64];
+  if (!PE_parse_boot_arg_str("xnu_hw_smc_mmio", buf, sizeof(buf)))
+    return false;
+  const char *cursor = buf;
+  if (!xnuSmcParseHex(&cursor, base))
+    return false;
+  if (*cursor != ',' && *cursor != ':')
+    return false;
+  cursor++;
+  return xnuSmcParseHex(&cursor, size);
+}
+
+static bool xnuSmcProbeT2(uint64_t base, uint64_t size, uint8_t *ldkn,
+                          uint32_t *keyCount, const char **why)
+{
+  if (!base || !size || size < kSmcMmioMinSize) {
+    *why = "no usable MMIO window";
+    return false;
+  }
+  IOMemoryDescriptor *desc =
+      IOMemoryDescriptor::withPhysicalAddress(base, (IOByteCount)size, kIODirectionInOut);
+  if (!desc) {
+    *why = "MMIO descriptor allocation failed";
+    return false;
+  }
+  IOMemoryMap *map = desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+  desc->release();
+  if (!map) {
+    *why = "MMIO mapping failed";
+    return false;
+  }
+  volatile uint8_t *window = (volatile uint8_t *)map->getVirtualAddress();
+  uint8_t count[4] = {};
+  bool ok = false;
+  if (xnuSmcMmioRead8(window, kSmcMmioOffsetKeyStatus) == 0xff) {
+    *why = "SMC status reads 0xff";
+  } else if (!xnuSmcMmioReadKey(window, "LDKN", ldkn, 1)) {
+    *why = "LDKN read failed";
+  } else if (*ldkn < 2) {
+    *why = "LDKN is too old for AppleSMC MMIO";
+  } else if (!xnuSmcMmioReadKey(window, "#KEY", count, 4)) {
+    *why = "#KEY read failed";
+  } else {
+    *keyCount = xnuSmcPackKey(count);
+    ok = true;
+  }
+  map->release();
+  return ok;
+}
+
 class XnuSmcDevice : public IOACPIPlatformDevice {
   OSDeclareDefaultStructors(XnuSmcDevice)
 
+  // Emulated SMC state (xnu_hw_smc=3, or the T2 fallback). Unused when the
+  // device is backed by real hardware ports.
+  bool fEmulated = false;
+  uint8_t fStatus = kSmcStatusReady;
+  uint8_t fResult = kSmcResultSuccess;
+  uint8_t fCommand = 0;
+  uint32_t fKey = 0;
+  uint32_t fKeyIndex = 0;
+  uint8_t fSize = 0;
+  uint8_t fIn[32] = {};
+  uint8_t fInLen = 0;
+  uint8_t fOut[32] = {};
+  uint8_t fOutLen = 0;
+  uint8_t fOutIndex = 0;
+
+  void smcResetState();
+  void smcWriteCommand(uint8_t command);
+  void smcWriteData(uint8_t value);
+  uint8_t smcReadData();
+  int smcFindKey(uint32_t key) const;
+  void smcLoadValue();
+  void smcLoadKeyName();
+  void smcLoadKeyInfo();
+  void smcStoreValue();
+
 public:
+  void setEmulated(bool emulated) { fEmulated = emulated; }
+  void ioWrite8(UInt16 offset, UInt8 value, IOMemoryMap *map = nullptr) override;
+  UInt8 ioRead8(UInt16 offset, IOMemoryMap *map = nullptr) override;
+
   bool attachToParent(IORegistryEntry *parent, const IORegistryPlane *plane) override;
   void detachFromParent(IORegistryEntry *parent, const IORegistryPlane *plane) override;
   bool compareName(OSString *name, OSString **matched = nullptr) const override;
@@ -215,6 +495,247 @@ IOReturn XnuSmcDevice::evaluateInteger(const char *, UInt32 *, OSObject *[], IOI
 IOReturn XnuSmcDevice::evaluateInteger(const OSSymbol *, UInt64 *, OSObject *[], IOItemCount, IOOptionBits) { return kIOReturnUnsupported; }
 IOReturn XnuSmcDevice::evaluateInteger(const char *, UInt64 *, OSObject *[], IOItemCount, IOOptionBits) { return kIOReturnUnsupported; }
 
+// Emulated SMC: AppleSMC's v1 PMIO byte protocol. The host writes the command
+// to 0x304, then the key/size payload (or the new value) to 0x300, and reads
+// the status at 0x304, the result at 0x31E and the data back from 0x300.
+
+void XnuSmcDevice::smcResetState()
+{
+  fStatus = kSmcStatusReady;
+  fResult = kSmcResultSuccess;
+  fCommand = 0;
+  fKey = 0;
+  fKeyIndex = 0;
+  fSize = 0;
+  fInLen = 0;
+  fOutLen = 0;
+  fOutIndex = 0;
+  memset(fIn, 0, sizeof(fIn));
+  memset(fOut, 0, sizeof(fOut));
+}
+
+int XnuSmcDevice::smcFindKey(uint32_t key) const
+{
+  for (size_t i = 0; i < kXnuSmcKeyCount; i++) {
+    if (xnuSmcPackKey((const uint8_t *)gXnuSmcKeys[i].name) == key)
+      return (int)i;
+  }
+  return -1;
+}
+
+void XnuSmcDevice::smcLoadValue()
+{
+  fOutIndex = 0;
+  fOutLen = 0;
+  memset(fOut, 0, sizeof(fOut));
+  if (fSize > sizeof(fOut))
+    fSize = (uint8_t)sizeof(fOut);
+
+  int index = smcFindKey(fKey);
+  if (index < 0) {
+    fResult = kSmcResultNotFound;
+  } else if (gXnuSmcKeys[index].size != fSize) {
+    fResult = kSmcResultSizeMismatch;
+  } else {
+    memcpy(fOut, gXnuSmcKeys[index].value, fSize);
+    fOutLen = fSize;
+    fResult = kSmcResultSuccess;
+  }
+  if (fResult != kSmcResultSuccess) {
+    // AppleSMC drains the size it asked for even when the read failed.
+    fOutLen = fSize;
+    memset(fOut, 0, sizeof(fOut));
+  }
+}
+
+void XnuSmcDevice::smcLoadKeyName()
+{
+  fOutIndex = 0;
+  memset(fOut, 0, sizeof(fOut));
+  fOutLen = 4;
+  if (fKeyIndex < kXnuSmcKeyCount) {
+    memcpy(fOut, gXnuSmcKeys[fKeyIndex].name, 4);
+    fResult = kSmcResultSuccess;
+  } else {
+    fResult = kSmcResultKeyIndexRange;
+  }
+}
+
+void XnuSmcDevice::smcLoadKeyInfo()
+{
+  fOutIndex = 0;
+  memset(fOut, 0, sizeof(fOut));
+  fOutLen = 6;
+  int index = smcFindKey(fKey);
+  if (index < 0) {
+    fResult = kSmcResultNotFound;
+    return;
+  }
+  memcpy(fOut, gXnuSmcKeys[index].type, 4);
+  fOut[4] = gXnuSmcKeys[index].size;
+  fOut[5] = gXnuSmcKeys[index].attr;
+  fResult = kSmcResultSuccess;
+}
+
+void XnuSmcDevice::smcStoreValue()
+{
+  int index = smcFindKey(fKey);
+  if (index < 0) {
+    fResult = kSmcResultNotFound;
+    return;
+  }
+  if (!(gXnuSmcKeys[index].attr & kSmcKeyAttrWrite)) {
+    fResult = kSmcResultNotWritable;
+    return;
+  }
+  if (fInLen != gXnuSmcKeys[index].size) {
+    fResult = kSmcResultSizeMismatch;
+    return;
+  }
+  memcpy(gXnuSmcKeys[index].value, fIn, fInLen);
+  fResult = kSmcResultSuccess;
+}
+
+void XnuSmcDevice::smcWriteCommand(uint8_t command)
+{
+  if (fStatus == kSmcStatusKeyDone)
+    fStatus = kSmcStatusReady;
+  if (fStatus != kSmcStatusReady) {
+    // AppleSMC recovers a wedged SMC by issuing a command; do the same.
+    smcResetState();
+    fResult = kSmcResultCommCollision;
+    return;
+  }
+  smcResetState();
+  switch (command) {
+    case kSmcCmdReadValue:
+    case kSmcCmdWriteValue:
+    case kSmcCmdGetKeyFromIndex:
+    case kSmcCmdGetKeyInfo:
+    case kSmcCmdReset:
+      fStatus = kSmcStatusReady | kSmcStatusBusy | kSmcStatusGotCommand;
+      fCommand = command;
+      break;
+    default:
+      fResult = kSmcResultBadCommand;
+      break;
+  }
+}
+
+void XnuSmcDevice::smcWriteData(uint8_t value)
+{
+  fStatus &= ~kSmcStatusGotCommand;
+  if (fInLen >= sizeof(fIn)) {
+    fResult = kSmcResultSpuriousData;
+    return;
+  }
+  if (fStatus != (kSmcStatusReady | kSmcStatusBusy)) {
+    fResult = kSmcResultCommCollision;
+    return;
+  }
+  fIn[fInLen++] = value;
+
+  switch (fCommand) {
+    case kSmcCmdReadValue:
+      if (fInLen == 5) {
+        fKey = xnuSmcPackKey(fIn);
+        fSize = fIn[4];
+        smcLoadValue();
+        fStatus |= kSmcStatusAwaitingData;
+      }
+      break;
+    case kSmcCmdWriteValue:
+      if (fSize == 0 && fInLen == 5) {
+        fKey = xnuSmcPackKey(fIn);
+        fSize = fIn[4];
+        fInLen = 0;
+        if (fSize == 0) {
+          fStatus = kSmcStatusReady;
+          fResult = kSmcResultSuccess;
+        }
+      } else if (fSize != 0 && fInLen == fSize) {
+        smcStoreValue();
+        fStatus = kSmcStatusReady;
+      }
+      break;
+    case kSmcCmdGetKeyFromIndex:
+      if (fInLen == 4) {
+        fKeyIndex = xnuSmcPackKey(fIn);
+        smcLoadKeyName();
+        fStatus |= kSmcStatusAwaitingData;
+      }
+      break;
+    case kSmcCmdGetKeyInfo:
+      if (fInLen == 4) {
+        fKey = xnuSmcPackKey(fIn);
+        smcLoadKeyInfo();
+        fStatus |= kSmcStatusAwaitingData;
+      }
+      break;
+    case kSmcCmdReset:
+      if (fInLen == 1) {
+        fStatus = kSmcStatusReady;
+        fResult = kSmcResultSuccess;
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+uint8_t XnuSmcDevice::smcReadData()
+{
+  fStatus &= ~kSmcStatusGotCommand;
+  if (fOutIndex >= fOutLen) {
+    fResult = kSmcResultSpuriousData;
+    return 0;
+  }
+  uint8_t value = fOut[fOutIndex++];
+  if (fStatus != (kSmcStatusReady | kSmcStatusAwaitingData | kSmcStatusBusy)) {
+    fResult = kSmcResultCommCollision;
+    return 0;
+  }
+  if (fOutIndex == fOutLen)
+    fStatus = kSmcStatusReady;
+  return value;
+}
+
+void XnuSmcDevice::ioWrite8(UInt16 offset, UInt8 value, IOMemoryMap *map)
+{
+  if (!fEmulated) {
+    IOACPIPlatformDevice::ioWrite8(offset, value, map);
+    return;
+  }
+  UInt16 relative = offset >= kSmcPortBase ? (UInt16)(offset - kSmcPortBase) : offset;
+  if (relative >= kSmcPortSize)
+    return;
+  if (relative == kSmcPortOffsetCommand)
+    smcWriteCommand(value);
+  else if (relative == kSmcPortOffsetData)
+    smcWriteData(value);
+}
+
+UInt8 XnuSmcDevice::ioRead8(UInt16 offset, IOMemoryMap *map)
+{
+  if (!fEmulated)
+    return IOACPIPlatformDevice::ioRead8(offset, map);
+  UInt16 relative = offset >= kSmcPortBase ? (UInt16)(offset - kSmcPortBase) : offset;
+  if (relative >= kSmcPortSize)
+    return 0xff;
+  switch (relative) {
+    case kSmcPortOffsetData:
+      return smcReadData();
+    case kSmcPortOffsetStatus:
+      return fStatus;
+    case kSmcPortOffsetResult:
+      return fResult;
+    case kSmcPortOffsetEvent:
+      return 0;
+    default:
+      return 0;
+  }
+}
+
 class XnuSmcInterruptController : public IOInterruptController {
   OSDeclareDefaultStructors(XnuSmcInterruptController)
 
@@ -277,13 +798,42 @@ bool XnuSmcNub::start(IOService *provider)
     return false;
 
   uint32_t hwSmc = 0;
-  if (!PE_parse_boot_argn("xnu_hw_smc", &hwSmc, sizeof(hwSmc)) || hwSmc != 1)
+  if (!PE_parse_boot_argn("xnu_hw_smc", &hwSmc, sizeof(hwSmc)))
     return false;
 
-  // Non-destructive hardware presence sanity check on SMC command/status port 0x304.
-  uint8_t status = xnu_inb(0x304);
-  if (status == 0xff) {
-    IOLog("XnuSmcNub: port 0x304 reads 0xff (no physical SMC responding), aborting\n");
+  bool emulated = false;
+  uint64_t mmioBase = 0;
+  uint64_t mmioSize = 0;
+
+  if (hwSmc == 1) {
+    // Pre-T2 Mac: the command/status window at 0x300 must answer.
+    uint8_t status = xnu_inb(kSmcPortBase + kSmcPortOffsetCommand);
+    if (status == 0xff) {
+      IOLog("XnuSmcNub: port 0x%x reads 0xff (no physical SMC responding), aborting\n",
+            kSmcPortBase + kSmcPortOffsetCommand);
+      return false;
+    }
+    IOLog("XnuSmcNub: PMIO SMC at 0x%x..0x%x (status=0x%02x)\n", kSmcPortBase,
+          kSmcPortBase + kSmcPortSize - 1, status);
+  } else if (hwSmc == 2) {
+    uint8_t ldkn = 0;
+    uint32_t keyCount = 0;
+    const char *why = "no MMIO window from the host";
+    if (xnuSmcParseMmioArg(&mmioBase, &mmioSize) &&
+        xnuSmcProbeT2(mmioBase, mmioSize, &ldkn, &keyCount, &why)) {
+      IOLog("XnuSmcNub: T2 SMC MMIO %#llx+%#llx answers (LDKN %u, %u keys)\n",
+            mmioBase, mmioSize, ldkn, keyCount);
+    } else {
+      // Older T2 firmware refuses the requests newer AppleSMC issues, and
+      // AppleSMC cannot fall back to PMIO on T2 hardware.
+      emulated = true;
+      IOLog("XnuSmcNub: T2 SMC unusable (%s), falling back to the emulated SMC\n", why);
+    }
+  } else if (hwSmc == 3) {
+    emulated = true;
+    IOLog("XnuSmcNub: emulated SMC requested\n");
+  } else {
+    IOLog("XnuSmcNub: unsupported xnu_hw_smc=%u\n", hwSmc);
     return false;
   }
 
@@ -308,23 +858,37 @@ bool XnuSmcNub::start(IOService *provider)
     return false;
   }
 
-  // Expose ONLY index 0 = PMIO range 0x300..0x31f so AppleSMC selects PMIO mode
-  // and issues ioRead8/ioWrite8 directly against the motherboard's Apple SMC chip.
-  IODeviceMemory *ioMem = IODeviceMemory::withRange(0x300, 0x20);
-  if (!ioMem) {
-    IOLog("XnuSmcNub: failed to create IODeviceMemory(0x300, 0x20)\n");
+  // AppleSMC maps device memory index 0 as the PMIO port window and index 1 as
+  // the SMC MMIO key window (VirtualSMC publishes the same pair), so only a
+  // working T2 window is handed over; otherwise AppleSMC stays on PMIO and
+  // the emulated protocol below answers on 0x300.
+  bool haveMmio = !emulated && mmioBase;
+  IODeviceMemory *pmioMem = IODeviceMemory::withRange(kSmcPortBase, kSmcPortSize);
+  IODeviceMemory *mmioMem = haveMmio
+      ? IODeviceMemory::withRange((IOPhysicalAddress)mmioBase, (IOPhysicalLength)mmioSize)
+      : nullptr;
+  if (!pmioMem || (haveMmio && !mmioMem)) {
+    IOLog("XnuSmcNub: failed to create device memory descriptions\n");
+    if (pmioMem)
+      pmioMem->release();
+    if (mmioMem)
+      mmioMem->release();
     OSSafeReleaseNULL(fSmcDev);
     icName->release();
     return false;
   }
-  const OSObject *memObj = ioMem;
-  OSArray *memArr = OSArray::withObjects(&memObj, 1);
-  ioMem->release();
+  const OSObject *memObjs[2] = { pmioMem, mmioMem };
+  OSArray *memArr = OSArray::withObjects(memObjs, haveMmio ? 2 : 1);
+  pmioMem->release();
+  if (mmioMem)
+    mmioMem->release();
   if (!memArr) {
     OSSafeReleaseNULL(fSmcDev);
     icName->release();
     return false;
   }
+  fSmcDev->setEmulated(emulated);
+  xnuSmcInitKeys();
   fSmcDev->setDeviceMemory(memArr);
   memArr->release();
 
@@ -362,8 +926,13 @@ bool XnuSmcNub::start(IOService *provider)
   }
 
   fSmcDev->registerService();
-  IOLog("XnuSmcNub: published real hardware AppleSMC APP0001 at 0x300..0x31f (status=0x%02x)\n",
-        status);
+  if (emulated)
+    IOLog("XnuSmcNub: published APP0001 with the emulated SMC (v1 PMIO protocol)\n");
+  else if (haveMmio)
+    IOLog("XnuSmcNub: published APP0001 with the physical SMC (PMIO + T2 MMIO %#llx)\n",
+          mmioBase);
+  else
+    IOLog("XnuSmcNub: published APP0001 with the physical SMC (PMIO only)\n");
   return true;
 }
 

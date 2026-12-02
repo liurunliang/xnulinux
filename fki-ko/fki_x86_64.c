@@ -384,9 +384,58 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 	return 0;
 }
 
+static struct page *fki_alloc_contig_nodes(unsigned long cnt, gfp_t gfp)
+{
+	int cur = numa_node_id();
+	int nid;
+	struct page *pg;
+
+	if (cur >= 0 && node_online(cur)) {
+		pg = p_alloc_contig(cnt, gfp, cur, NULL);
+		if (pg)
+			return pg;
+	}
+	for_each_online_node(nid) {
+		if (nid == cur)
+			continue;
+		pg = p_alloc_contig(cnt, gfp, nid, NULL);
+		if (pg)
+			return pg;
+	}
+	return NULL;
+}
+
+static struct page *fki_alloc_contig_2m(unsigned long cnt)
+{
+	const unsigned long align_pages = SZ_2M >> PAGE_SHIFT;
+	const gfp_t gfp = GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN;
+	struct page *pg;
+	unsigned long pfn, aligned_pfn, head, tail;
+
+	pg = fki_alloc_contig_nodes(cnt, gfp);
+	if (pg && !(page_to_phys(pg) & (SZ_2M - 1)))
+		return pg;
+	if (pg)
+		p_free_contig(page_to_pfn(pg), cnt);
+
+	/* Defensive over-allocation path if pageblock alignment is < 2 MiB. */
+	pg = fki_alloc_contig_nodes(cnt + align_pages, gfp);
+	if (!pg)
+		return NULL;
+	pfn = page_to_pfn(pg);
+	aligned_pfn = ALIGN(pfn, align_pages);
+	head = aligned_pfn - pfn;
+	tail = align_pages - head;
+	if (head)
+		p_free_contig(pfn, head);
+	if (tail)
+		p_free_contig(aligned_pfn + cnt, tail);
+	return pfn_to_page(aligned_pfn);
+}
+
 int fki_contig_alloc(unsigned long size, struct fki_region *r)
 {
-	unsigned long n = 1;
+	unsigned long cnt;
 	struct page *pg;
 	int err = fki_resolve();
 
@@ -397,19 +446,25 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		void *va;
 
 		err = fki_carve_check(carve_base, clen);
-		if (err)
-			return err;
-		va = memremap(carve_base, clen, MEMREMAP_WB);
-		if (va) {
-			carve_used = true;
-			r->va = va;
-			r->size = clen;
-			memset(r->va, 0, r->size);
-			r->pa = carve_base;
-			r->handle = (void *)4UL;
-			return 0;
+		if (!err) {
+			va = memremap(carve_base, clen, MEMREMAP_WB);
+			if (va) {
+				carve_used = true;
+				r->va = va;
+				r->size = clen;
+				memset(r->va, 0, r->size);
+				r->pa = carve_base;
+				r->handle = (void *)4UL;
+				pr_info("fki: allocated %lu MiB contiguous DRAM via memmap carve-out at %#lx\n",
+					clen >> 20, carve_base);
+				return 0;
+			}
+			pr_warn("fki: carve-out at %#lx not mappable, falling back to dynamic allocation\n",
+				carve_base);
+		} else {
+			pr_warn("fki: carve-out at %#lx unavailable (%d), falling back to dynamic allocation\n",
+				carve_base, err);
 		}
-		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
 	}
 	if (resv_pg && !resv_used && ALIGN(size, SZ_2M) >> PAGE_SHIFT <= resv_cnt) {
 		resv_used = true;
@@ -418,10 +473,12 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		memset(r->va, 0, r->size);
 		r->pa = page_to_phys(resv_pg);
 		r->handle = (void *)((unsigned long)resv_pg | 2);
+		pr_info("fki: allocated %lu MiB contiguous DRAM via reserved CMA at %#llx\n",
+			(unsigned long)(r->size >> 20), (unsigned long long)r->pa);
 		return 0;
 	}
 	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
-		unsigned long cnt = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
+		cnt = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
 
 		pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
 		if (pg) {
@@ -430,20 +487,38 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 			r->pa = page_to_phys(pg);
 			r->size = cnt << PAGE_SHIFT;
 			r->handle = (void *)((unsigned long)pg | 1);
+			pr_info("fki: allocated %lu MiB contiguous DRAM via CMA at %#llx\n",
+				(unsigned long)(r->size >> 20), (unsigned long long)r->pa);
 			return 0;
 		}
 	}
 	if (!p_alloc_contig)
 		return -ENOENT;
-	while ((n << PAGE_SHIFT) < size)
-		n <<= 1;
-	pg = p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL);
+	if (size >= SZ_2M) {
+		cnt = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
+		pg = fki_alloc_contig_2m(cnt);
+		if (!pg) {
+			pr_err("fki: dynamic alloc_contig_pages(%lu MiB) failed (try freeing page cache, smaller ram_mb=, or memmap=)\n",
+			       cnt >> (20 - PAGE_SHIFT));
+			return -ENOMEM;
+		}
+		r->va = page_address(pg);
+		memset(r->va, 0, cnt << PAGE_SHIFT);
+		r->pa = page_to_phys(pg);
+		r->size = cnt << PAGE_SHIFT;
+		r->handle = pg;
+		pr_info("fki: allocated %lu MiB contiguous DRAM dynamically (alloc_contig_pages) at %#llx\n",
+			(unsigned long)(r->size >> 20), (unsigned long long)r->pa);
+		return 0;
+	}
+	cnt = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	pg = p_alloc_contig(cnt, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL);
 	if (!pg)
 		return -ENOMEM;
 	r->va = page_address(pg);
-	memset(r->va, 0, n << PAGE_SHIFT);
+	memset(r->va, 0, cnt << PAGE_SHIFT);
 	r->pa = page_to_phys(pg);
-	r->size = n << PAGE_SHIFT;
+	r->size = cnt << PAGE_SHIFT;
 	r->handle = pg;
 	return 0;
 }
@@ -662,6 +737,9 @@ extern u8 fki_x86_idt_stubs[];
 static gate_desc fki_x86_user_idt[257] __page_aligned_bss;
 static struct desc_ptr fki_x86_user_idtr;
 static struct fki_x86_user_ctx *fki_user_ctx[NR_CPUS];
+int fki_x86_ibt_active;
+u64 fki_x86_linux_s_cet;
+int fki_x86_pcid_active;
 
 static void fki_x86_init_user_idt(void)
 {
@@ -770,6 +848,16 @@ int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *s
 	ctx->regs_ptr = (u64)regs;
 	ctx->stop_ptr = (u64)stop;
 	ctx->linux_cr3 = __read_cr3();
+	if (fki_x86_pcid_active) {
+		u64 lpcid = ctx->linux_cr3 & 0xfffULL;
+
+		/* Linux kernel dynamic ASIDs (1..6) are disjoint from XNU PCIDs (0, 16..2047). */
+		if (lpcid >= 1ULL && lpcid < 16ULL)
+			ctx->linux_cr3 |= X86_CR3_PCID_NOFLUSH;
+	} else {
+		/* Host CR4.PCIDE is off: strip PCID/NOFLUSH bits before hardware mov CR3. */
+		regs->cr3 &= PHYSICAL_PAGE_MASK;
+	}
 	ctx->linux_gsbase = rdgsbase();
 	ctx->linux_fsbase = rdfsbase();
 	rdmsrl(MSR_KERNEL_GS_BASE, ctx->linux_kgsbase);
@@ -881,12 +969,19 @@ int fki_arch_init(void)
 		pr_err("fki: 5-level paging (LA57) is enabled; XNU x86_64 requires 4-level paging (boot with no5lvl)\n");
 		return -ENODEV;
 	}
+	fki_x86_ibt_active = 0;
+	fki_x86_linux_s_cet = 0;
 #ifdef X86_FEATURE_IBT
 	if (cpu_feature_enabled(X86_FEATURE_IBT)) {
-		pr_err("fki: hardware Kernel IBT (CET) is active; foreign XNU code lacks endbr64 (boot with ibt=off)\n");
-		return -ENODEV;
+		rdmsrl(MSR_IA32_S_CET, fki_x86_linux_s_cet);
+		if (fki_x86_linux_s_cet & CET_ENDBR_EN) {
+			fki_x86_ibt_active = 1;
+			pr_info("fki: hardware Kernel IBT (CET) active (S_CET=%#llx); toggling across XNU Ring 0\n",
+				(unsigned long long)fki_x86_linux_s_cet);
+		}
 	}
 #endif
+	fki_x86_pcid_active = (__read_cr4() & X86_CR4_PCIDE) ? 1 : 0;
 	if (!cpu_feature_enabled(X86_FEATURE_FSGSBASE)) {
 		pr_err("fki: CPU/kernel lacks FSGSBASE support required for fast GSBASE world switch\n");
 		return -ENODEV;
@@ -897,7 +992,7 @@ int fki_arch_init(void)
 	}
 #ifdef X86_FEATURE_PTI
 	if (static_cpu_has(X86_FEATURE_PTI))
-		pr_warn("fki: Linux PTI (KPTI) is enabled; M2/M3 hosted XNU recommends booting with pti=off\n");
+		pr_info("fki: Linux KPTI active (kernel PGD + disjoint PCID space supported)\n");
 #endif
 	fki_x86_init_user_idt();
 	for_each_possible_cpu(cpu) {
@@ -918,7 +1013,8 @@ int fki_arch_init(void)
 		fki_user_ctx[cpu] = page_address(upg);
 	}
 	fki_reserve();
-	pr_info("fki: x86_64 Ring 0/3 backend ready (tsc_khz=%u, 4-level paging, FSGSBASE, RDTSCP)\n", tsc_khz);
+	pr_info("fki: x86_64 Ring 0/3 backend ready (tsc_khz=%u, 4-level paging, FSGSBASE, RDTSCP, pcid=%d, ibt=%d)\n",
+		tsc_khz, fki_x86_pcid_active, fki_x86_ibt_active);
 	return 0;
 }
 

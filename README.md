@@ -3,12 +3,14 @@
 Run macOS userspace on Linux by loading the macOS kernel into it.
 
 xnulinux builds XNU, the open-source kernel of macOS, from Apple's published sources and runs it as a loadable kernel
-module (`xnu.ko`) inside an unmodified arm64 Linux kernel. The hosted XNU drives the CPU and MMU directly, so macOS
-processes run natively next to Linux processes on the same CPUs, with no hypervisor between them. Linux lends XNU its
-memory, timers, files, network and GPU through a small interface module (`fki.ko`).
+module (`xnu.ko`) inside an unmodified **arm64** or **x86_64** Linux kernel. The hosted XNU drives the CPU and MMU
+directly, so macOS processes run natively next to Linux processes on the same CPUs, with no hypervisor between them.
+Linux lends XNU its memory, timers, files, network, display, audio, input and GPU through a small interface module
+(`fki.ko`).
 
-With a stock Ubuntu kernel, `insmod xnu.ko` boots a macOS 27 system disk made by Apple's own installer to the
-desktop: loginwindow, WindowServer, Dock, Finder, Safari and Chrome.
+With a stock Linux kernel, `insmod xnu.ko` boots a macOS system disk made by Apple's own installer directly to the
+desktop — **macOS 27** on arm64 Linux and **Intel macOS 26.7.3 (Tahoe)** on x86_64 Linux: loginwindow, WindowServer,
+Dock, Finder, Safari and Chrome.
 
 ![macOS and Linux userspace side by side](docs/images/macos-and-linux.jpg)
 
@@ -58,15 +60,18 @@ alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`
   XNU code to XNU's handlers.
 - **Memory**: XNU gets one physically contiguous block from Linux (CMA) and manages it with its own pmap; XNU and Linux
   share the user half of the address space layout (4K pages).
-- **Devices**: kexts in `kexts/` give macOS a disk (a file on the Linux side), a display (a framebuffer Linux reads), a
-  keyboard and pointer, an Ethernet link (a Linux network interface), a keystore and a GPU bridge.
+- **Devices**: kexts in `kexts/` give macOS a disk and hotplug external USB disks (`XnuDisk`/`XnuExtDisk`), a display
+  (`XnuDisplay` / `XnuFramebuffer`, with optional zero-copy DRM/KMS direct fullscreen scanout and Retina HiDPI), a
+  keyboard and pointer (`XnuInput`), an Ethernet link (`XnuEthernet`, NAT or L2 bridge), bidirectional CoreAudio
+  (`XnuAudio`), host power/battery telemetry (`XnuPower`), bidirectional clipboard (`XnuClipboard`), a keystore, a GPU
+  bridge (`XnuDrm` / `XnuCpuMetal`), and physical Apple SMC passthrough on Intel Macs (`XnuSmcNub`).
 - **GPU**: Metal in the hosted macOS runs on `gpu/xnu-cpu-metal` (metal2vulkan over Vulkan). Vulkan reaches the Linux
   host's GPU through the DRM bridge (`kexts/XnuDrm` → host call → `gpu/xnu-drm/xnudrmd` → the Linux render node), using
   Mesa's Venus driver; without a supported DRM bridge backend it falls back to Mesa lavapipe on the CPU.
 
 ## Status
 
-Working on two arm64 Linux setups:
+Working across both **arm64** and **x86_64** Linux setups:
 
 - **Apple Silicon Mac in an arm64 Linux VM (`krunkit`, 1 to 6 hosted CPUs)**:
   - macOS 27.2.1 boots to the desktop with auto-login in 31–48 s (an Apple Virtualization macOS VM on the same Mac:
@@ -83,6 +88,34 @@ Working on two arm64 Linux setups:
   - Renders on the GB10 (`Virtio-GPU Venus (NVIDIA GB10)`, `GPU=auto`) through `xnudrmd`'s virglrenderer backend for a
     render node that is not virtio-gpu (`gpu/xnu-drm/xnudrmd_virgl.c`, virglrenderer 1.2.0: `tools/dgx-spark/README.md`),
     or on the CPU (Mesa lavapipe, `GPU=off`).
+- **Bare-metal x86_64 Linux & Genuine Intel Macs (Debian 13 x86_64, Linux `6.12`, Intel macOS 26.7.3 Tahoe)**:
+  - Full zero-hypervisor Ring 0 / Ring 3 SMP execution (`1..32` CPUs, hardware **PCID + INVPCID + `CR3_NOFLUSH`**,
+    AVX/AVX2/AVX-512 `XSAVE64`), built 100% locally on x86_64 Linux with no macOS build machine required.
+  - **Runs on stock 4-level x86_64 Linux kernels** — **KASLR, KPTI, and Intel CET Kernel IBT** stay enabled, and
+    contiguous guest RAM is allocated dynamically via `alloc_contig_pages()` (no `nokaslr`, `ibt=off`, `pti=off`, or
+    `memmap=` GRUB parameters required; `install-grub` remains optional for static large carve-outs or `LA57` CPUs).
+  - Event-driven kernel char devices (`/dev/xnu-input`, bidirectional `/dev/xnu-console`, `/dev/xnu-fb`,
+    `/dev/xnu-audio`, `/dev/xnu-clip`, `/dev/xnu-extdisk`, `/dev/xnu-hostcall`) and sub-millisecond `XnuEthernet`
+    (~0.1–0.2 ms host RTT).
+  - Hardware **`CompositorMetal`** GPU acceleration via `XnuCpuMetal.bundle` → `XnuDrm` → `xm2v-relay`/`xm2v-server`
+    over a local `0600` `AF_UNIX` socket (`/run/xnu-m2v.sock`) with persistent Vulkan shader caching, zero idle hostcall
+    polling, 150 µs active `ppoll` single-hop IPC, real host GPU identity/VRAM in IORegistry, and a 4-slot DisplayPipe
+    `SurfaceMap` cache on AMD (RADV), Intel (ANV), NVIDIA, or Mesa Lavapipe — paired with zero-copy `/dev/xnu-fb`
+    event-driven display output in both **DRM/KMS direct fullscreen scanout** (`DISPLAY_MODE=drm`, VSync page-flips,
+    native Retina HiDPI, zero idle blits) and the **windowed GTK3 viewer** (`xnu-viewer.py`, 60–120 Hz `poll()`, dynamic
+    resize, `Ctrl+Alt+F` fullscreen).
+  - Native desktop hardware subsystems: **bidirectional CoreAudio** (`XnuAudio` + `XnuAudio.driver` + `xnu-audiod` via
+    PipeWire/PulseAudio/ALSA), **host power/battery** (`XnuPower`), **laptop backlight brightness**
+    (`XnuBacklightHandler` ↔ `/sys/class/backlight/*`), **durable APFS/HFS+ disk sync + SSD TRIM hole-punching** +
+    **runtime hotplug external USB/disk passthrough** (`XnuExtDisk` with APFS/HFS+/exFAT/FAT32), **Linux ↔ macOS Finder
+    shared folder** (`SHARE_DIR` / `xnu-shared.py`), **bidirectional clipboard** (`XnuClipboard`), **HID media keys,
+    relative mouse & multi-touch trackpad gestures**, **persistent NVRAM**, **APFS UUID auto-probing**, and **optional
+    L2 LAN bridge** (`NET_BRIDGE=br0`).
+  - On genuine Intel Macs (verified end-to-end on `Macmini7,1`, with T2 MMIO SMC support in `XnuSmcNub`), unmodified
+    `AppleSMC.kext` and `Dont_Steal_Mac_OS_X.kext` attach directly to physical SMC hardware, booting a native APFS
+    rootfs with real DMI/SMBIOS identity straight into Apple's unmodified `loginwindow`, `WindowServer`, `Dock`, and
+    `Finder`.
+  - See the full **[x86_64 Architecture, Build & Deployment Guide (`docs/x86_64.md`)](docs/x86_64.md)**.
 
 Shipping it as a hosted service (what is distributed, what a user installs to run Apple's macOS) is in
 [`docs/hosted-service.md`](docs/hosted-service.md).
@@ -90,20 +123,24 @@ Shipping it as a hosted service (what is distributed, what a user installs to ru
 What is still a stopgap is listed in [`docs/production.md`](docs/production.md). Notably: the OS cryptex is merged into
 the system volume, AMFI is patched and SIP relaxed, and memory access is slower than a native VM (4K pages vs 16K).
 
-The Intel macOS 26 desktop port on x86_64 Linux has its own [build and test instructions](docs/x86_64.md).
-
 ## Requirements
 
-- An arm64 Linux host with PAC (`FEAT_PAuth`), 4K pages, and at least 16 GB of RAM (8 GB reserved for the hosted
-  kernel). Tested on:
-  - **NVIDIA DGX Spark** (bare-metal Ubuntu 24.04.5 LTS aarch64, Linux `7.0.0-1025-nvidia`; CPU rendering for now).
+- **arm64 Linux**: an arm64 Linux host with PAC (`FEAT_PAuth`), 4K pages, and at least 16 GB of RAM (8 GB reserved for
+  the hosted kernel), plus a Mac with Xcode to build the system disk and GPU parts and a macOS 27 installation of your
+  own. Tested on:
+  - **NVIDIA DGX Spark** (bare-metal Ubuntu 24.04.5 LTS aarch64, Linux `7.0.0-1025-nvidia`).
   - **Apple Silicon Mac (M1 or later)** running an arm64 Linux VM (`krunkit` for GPU access via virtio-gpu Venus, or
     `tart`).
-- A Mac with Xcode to make the system disk and build the GPU parts.
-- A macOS 27 installation (an Apple Virtualization VM disk) of your own. **No Apple binaries are in this repository or
-  distributed by it**: the kexts Apple ships, the macOS system disk and its trust cache come from your own installation.
+- **x86_64 Linux**: a stock 4-level x86_64 Linux 6.12 host (bare-metal PC or genuine Intel Mac; no special
+  `nokaslr`/`ibt=off`/`pti=off`/`memmap=` GRUB flags needed, with optional `scripts/x86-boot.sh install-grub` for a
+  static carve-out or `LA57` CPUs) and an Intel macOS 26.7.3 `InstallAssistant.pkg` or native APFS install of your own
+  — **no separate macOS machine is required to build**. See [`docs/x86_64.md`](docs/x86_64.md).
+- **No Apple binaries are in this repository or distributed by it**: the kexts Apple ships, the macOS system disk and
+  its trust cache always come from your own installation.
 
 ## Building and running
+
+### arm64 Linux (macOS 27)
 
 1. `scripts/vm-xnu-build.sh` (on the arm64 Linux host, once): sets up the macOS-DroidVM Linux toolchain and builds XNU
    (`xnu-12377.121.6`) natively on arm64.
@@ -131,6 +168,30 @@ The Intel macOS 26 desktop port on x86_64 Linux has its own [build and test inst
 6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
    Metal plugin (see its README).
 
+### x86_64 Linux (Intel macOS 26.7.3 Tahoe)
+
+All build steps run directly on x86_64 Linux without a macOS build host. Quick overview (see
+[`docs/x86_64.md`](docs/x86_64.md) for the complete pipeline, Intel Mac SMC/APFS notes, and options):
+
+1. Build toolchain, XNU, rootfs, 10 native kexts, linked `kc-x86_64.bin`, macOS userland components (`XnuCpuMetal.bundle`, `XnuAudio.driver`, `xnu-clip-agent`, `xnu-desktop`), and (optionally) a native multi-volume APFS image:
+   `scripts/x86-xnu-fetch.py` → `scripts/x86-xnu-build-toolchain.py` → `scripts/x86-xnu-build.py` → `scripts/x86-mk-rootfs.py` → `scripts/x86-build-kexts.py` → `scripts/x86-kclink.py` → `scripts/x86-build-metal-bundle.sh` → `scripts/x86-setup-desktop.py` → `scripts/x86-mk-apfs.py` (or `scripts/x86-prep-apfs.sh` for an existing Intel Mac APFS install).
+2. Add a standalone GRUB entry once (`scripts/x86-boot.sh install-grub`), reboot into it, verify with `scripts/x86-boot.sh check`, then launch:
+   - Windowed viewer: `sudo scripts/x86-boot.sh` + `python3 tools/hosted/xnu-viewer.py`
+   - Direct fullscreen DRM/KMS + Retina HiDPI: `DISPLAY_MODE=drm sudo -E scripts/x86-boot.sh`
+   - Runtime USB/disk hotplug: `sudo scripts/x86-boot.sh disk-attach /dev/sdX`
+
+## Documentation
+
+| Document | Topic |
+|---|---|
+| [`docs/x86_64.md`](docs/x86_64.md) | Intel macOS 26.7.3 (Tahoe) on x86_64 Linux: architecture, 10 native kexts, DRM/KMS HiDPI, CoreAudio, Power, Clipboard, Hotplug Disks, Intel Mac SMC/T2, APFS, build & deployment |
+| [`docs/hosted-service.md`](docs/hosted-service.md) | Shipping xnulinux as a hosted service and user-side Apple payload installation |
+| [`docs/production.md`](docs/production.md) | PoC-to-production roadmap, Venus GPU bridge status, and performance measurements |
+| [`docs/free-kc.md`](docs/free-kc.md) | Linking a kernel collection without a full XNU build |
+| [`docs/corecrypto.md`](docs/corecrypto.md) | Apple `corecrypto.kext` integration notes |
+| [`docs/smp.md`](docs/smp.md) | Multi-core SMP bring-up notes |
+| [`docs/m2.md`](docs/m2.md) | Apple M2 bare-metal/VM bring-up notes |
+
 ## Repository layout and licenses
 
 The Linux side and the XNU side are kept apart by license and meet only at FKI. Every source file carries an
@@ -138,17 +199,17 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI. 
 
 | Path | License | What |
 |---|---|---|
-| `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels, and the same as an in-tree driver |
+| `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels (CPUs, memory, faults, hostcall, `/dev/xnu-{fb,audio,clip,extdisk}`, power telemetry), and the in-tree driver |
 | `xnu-ko/` | APSL-2.0 | `xnu.ko`: loads XNU's kernel collection and runs it; calls Linux only through `fki_*` |
-| `xnu-patches/` | APSL-2.0 | The LINUX64 machine layer and the other changes to XNU's sources, and their shared headers |
-| `kexts/` | APSL-2.0 | The hosted system's kexts (CPU, disk, keystore, Metal accelerator, DRM bridge) |
+| `xnu-patches/`, `xnu-patches-x86_64/` | APSL-2.0 | The `LINUX64` machine layer and arm64/x86_64 XNU patches, plus shared `linux64_abi.h` headers |
+| `kexts/` | APSL-2.0 | Native hosted kexts (`XnuCPU`, `XnuDisk`/`XnuExtDisk`, `XnuFramebuffer`, `XnuDrm`, `XnuCpuMetal`, `XnuSmcNub`, `XnuAudio`, `XnuPower`, `XnuClipboard`, `XnuEAN`, `XnuSysCfg`) |
 | `kexts/XnuDisplay/`, `kexts/XnuEthernet/`, `kexts/XnuInput/` | BSD-2-Clause-Patent | Derived from [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)'s kexts |
 | `gpu/xnu-cpu-metal/` | GPL-2.0-or-later | The Metal plugin over metal2vulkan (GPL-2.0-or-later); `XnuCpuMetalShim.h` is BSD-2-Clause-Patent (from [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)) |
-| `gpu/xnu-m2v-remote/` | GPL-2.0-or-later | The Metal plugin's renderer on another machine: the bridge's interface over a network (optional, `GPU=remote`) |
+| `gpu/xnu-m2v-remote/` | GPL-2.0-or-later | The Metal plugin's renderer on another machine or local Vulkan host (`xm2v-server` / `xm2v-relay`) |
 | `gpu/xnu-drm/` | GPL-2.0-only, MIT | `xnudrmd` (the Linux end of the DRM bridge) is GPL; the protocol header and `darwin/` (built into Mesa) are MIT |
 | `gpu/venus/` | GPL-2.0-only; patches MIT | Build scripts and tests; the patches to Mesa and virglrenderer are under their upstream license (MIT) |
 | `gpu/xnu-cpu-metal/patches/` | upstream's | Patches to Mesa (MIT) and metal2vulkan (GPL-2.0-or-later) |
-| `scripts/`, `tools/`, `tests/`, `docs/` | GPL-2.0-only | Build, disk, boot, debugging and test tools; documentation |
+| `scripts/`, `tools/`, `tests/`, `docs/` | GPL-2.0-only (shm headers MIT) | Build, disk, boot, APFS probe, DRM kiosk, audio/clipboard/extdisk daemons, tests, documentation (`tools/hosted/xnu_{audio,clip}_shm.h` are MIT) |
 
 `xnu.ko` is on the XNU side of the line: it runs XNU's code in its own address space, so it is APSL-2.0 like XNU, and
 Linux reports it as a non-GPL module (`MODULE_LICENSE("Proprietary")`, which taints the kernel as ZFS does). It must not

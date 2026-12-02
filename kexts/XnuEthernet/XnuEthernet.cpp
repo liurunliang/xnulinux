@@ -36,8 +36,10 @@ class XnuEthernet : public IOEthernetController {
     IONetworkStats *fStats = nullptr;   // the interface's counts of packets and errors sent: the driver keeps them (netstat's Opkts, Oerrs)
     IOEthernetAddress fAddress = {{0x02, 0x58, 0x4e, 0x55, 0x00, 0x01}};   // locally administered, "XNU" (the kernel's en0 had it)
     IOLock *fTxLock = nullptr;
+    IOLock *fRxLock = nullptr;
+    bool fRxWake = false;
     uint8_t fTx[frameBytes + 64], fRx[frameBytes + 64];
-    volatile bool fEnabled = false, fActive = false;
+    volatile bool fEnabled = false, fActive = false, fStopping = false;
     UInt64 fRxPackets = 0, fTxPackets = 0, fRxDrops = 0, fTxDrops = 0;
 
     void pollReceive();
@@ -66,7 +68,8 @@ bool XnuEthernet::start(IOService *provider)
     if (!IOEthernetController::start(provider))
         return false;
     fTxLock = IOLockAlloc();
-    if (!fTxLock)
+    fRxLock = IOLockAlloc();
+    if (!fTxLock || !fRxLock)
         return false;
     OSDictionary *media = OSDictionary::withCapacity(1);
     IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex), linkSpeed);
@@ -100,6 +103,13 @@ bool XnuEthernet::start(IOService *provider)
 
 void XnuEthernet::stop(IOService *provider)
 {
+    fStopping = true;
+    if (fRxLock) {
+        IOLockLock(fRxLock);
+        fRxWake = true;
+        IOLockWakeup(fRxLock, &fRxWake, false);
+        IOLockUnlock(fRxLock);
+    }
     if (fInterface) {
         detachInterface(fInterface);
         OSSafeReleaseNULL(fInterface);
@@ -109,6 +119,9 @@ void XnuEthernet::stop(IOService *provider)
 
 void XnuEthernet::free()
 {
+    if (fRxLock)
+        IOLockFree(fRxLock);
+    fRxLock = nullptr;
     if (fTxLock)
         IOLockFree(fTxLock);
     fTxLock = nullptr;
@@ -156,6 +169,14 @@ UInt32 XnuEthernet::outputPacket(mbuf_t packet, void *param)
     }
     ++fTxPackets;
     fActive = true;
+    // Linux processes netif_rx() synchronously during linux64_net_send(); wake the RX loop
+    // immediately so replies (TCP/ICMP/WebDAV) do not wait out an idle sleep interval.
+    if (fRxLock) {
+        IOLockLock(fRxLock);
+        fRxWake = true;
+        IOLockWakeup(fRxLock, &fRxWake, true);
+        IOLockUnlock(fRxLock);
+    }
     return kIOReturnOutputSuccess;
 }
 
@@ -183,11 +204,11 @@ void XnuEthernet::pollReceive()
     }
 }
 
-// 1 ms polls for a second after traffic, 10 ms otherwise (as DroidVMEthernet).
+// 1 ms polls for a second after traffic, 10 ms otherwise; wakes immediately when TX runs.
 void XnuEthernet::pollThread(void *self, wait_result_t)
 {
     XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
-    for (unsigned quiet = fastPollTicks;;) {
+    for (unsigned quiet = fastPollTicks; !ethernet->fStopping;) {
         ethernet->pollReceive();
         if (ethernet->fActive) {
             ethernet->fActive = false;
@@ -195,7 +216,15 @@ void XnuEthernet::pollThread(void *self, wait_result_t)
         } else if (quiet < fastPollTicks) {
             ++quiet;
         }
-        IOSleep(quiet < fastPollTicks ? fastPollMs : idlePollMs);
+        unsigned sleepMs = (quiet < fastPollTicks) ? fastPollMs : idlePollMs;
+        IOLockLock(ethernet->fRxLock);
+        if (!ethernet->fStopping && !ethernet->fRxWake) {
+            AbsoluteTime deadline;
+            clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
+            IOLockSleepDeadline(ethernet->fRxLock, &ethernet->fRxWake, deadline, THREAD_UNINT);
+        }
+        ethernet->fRxWake = false;
+        IOLockUnlock(ethernet->fRxLock);
     }
 }
 

@@ -47,6 +47,12 @@ if [ "$TEST_MODE" = "m7" ]; then
 fi
 CARVE_BASE=${CARVE_BASE:-0x120000000}
 CARVE_MB=${CARVE_MB:-512}
+STOCK_CMDLINE=${STOCK_CMDLINE:-0}
+RAM_MB=${RAM_MB:-$CARVE_MB}
+if [ "$STOCK_CMDLINE" = "1" ]; then
+  CARVE_MB=0
+fi
+USE_CHARDEVS=${USE_CHARDEVS:-0}
 
 mkdir -p "$WORK"
 
@@ -170,9 +176,9 @@ TRUSTCACHE="${TRUSTCACHE:-}"
 SHARE_DIR="${SHARE_DIR:-}"
 M3B_DISK="${M3B_DISK:-x86_64SURamDisk.dmg}"
 XNU_CPUS="${XNU_CPUS:-1}"
-M3B_BOOT_ARGS="${M3B_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0}"
+M3B_BOOT_ARGS="${M3B_BOOT_ARGS:-debug=0x14e serial=3 -v cpus=$XNU_CPUS rd=md0}"
 M4A_SNAPSHOT="${M4A_SNAPSHOT:-1}"
-M4A_BOOT_ARGS="${M4A_BOOT_ARGS:-debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050}"
+M4A_BOOT_ARGS="${M4A_BOOT_ARGS:-debug=0x14e serial=3 -v cpus=$XNU_CPUS rd=md0 lp-sip0=2050}"
 M4C_DISK="${M4C_DISK:-$ROOT/build/macos26-intel/test-data.hfs}"
 M4C_SNAPSHOT="${M4C_SNAPSHOT:-1}"
 M5_FB_W="${M5_FB_W:-$([ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ] && echo 1280 || echo 640)}"
@@ -277,14 +283,20 @@ echo "=== xnulinux x86_64 QEMU test VM (TEST_MODE=$TEST_MODE) ==="
 uname -a
 cat /proc/cmdline
 
-echo "=== [1] insmod fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB ==="
-insmod /lib/modules/fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB
+if [ "$CARVE_MB" -gt 0 ]; then
+  echo "=== [1] insmod fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB ==="
+  insmod /lib/modules/fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB
+else
+  echo "=== [1] insmod fki.ko (dynamic alloc_contig_pages, no memmap=) ==="
+  insmod /lib/modules/fki.ko
+fi
 RC=\$?
 echo "fki.ko rc=\$RC"
 if [ "\$RC" -ne 0 ]; then
   dmesg | tail -n 30
   poweroff -f
 fi
+ls -l /dev/xnu-* 2>/dev/null || true
 
 if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; then
   echo "=== [2] $TEST_MODE full multi-user macOS 26.7.3 HFS+ boot test ==="
@@ -343,35 +355,51 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
     : > /tmp/xnu_input
     : > /tmp/xnu_fb.raw
     dd if=/dev/zero of=/tmp/xnu_keystore.bin bs=1024 count=1024 2>/dev/null
-    M5_ARGS="input_in=/tmp/xnu_input keystore=/tmp/xnu_keystore.bin fb_width=$M5_FB_W fb_height=$M5_FB_H fb_dump=/tmp/xnu_fb.raw fb_dump_ms=500"
+    IN_TARGET=/tmp/xnu_input
+    if [ "$USE_CHARDEVS" = "1" ] && [ -c /dev/xnu-input ]; then
+      IN_TARGET=/dev/xnu-input
+      M5_ARGS="keystore=/tmp/xnu_keystore.bin fb_width=$M5_FB_W fb_height=$M5_FB_H fb_dump=/tmp/xnu_fb.raw fb_dump_ms=500"
+    else
+      M5_ARGS="input_in=/tmp/xnu_input keystore=/tmp/xnu_keystore.bin fb_width=$M5_FB_W fb_height=$M5_FB_H fb_dump=/tmp/xnu_fb.raw fb_dump_ms=500"
+    fi
     if [ "$REMOTE_GPU" = 0 ]; then
-      (sleep 10; printf '\x03\x00\x00\x00\x00\x40\x00\x00\x03\x00\x01\x00\x00\x40\x00\x00\x01\x00\x10\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' >> /tmp/xnu_input) &
+      (sleep 10; printf '\x03\x00\x00\x00\x00\x40\x00\x00\x03\x00\x01\x00\x00\x40\x00\x00\x01\x00\x10\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x1e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' >> "\$IN_TARGET") &
     elif [ -f /tmp/m6_input.ev ]; then
-      (sleep ${M6_INPUT_DELAY:-75}; cat /tmp/m6_input.ev >> /tmp/xnu_input) &
+      (sleep ${M6_INPUT_DELAY:-75}; cat /tmp/m6_input.ev >> "\$IN_TARGET") &
     fi
   fi
   TC_ARG=""
   [ -f /lib/firmware/xnu/trustcache.tc ] && TC_ARG="trustcache=xnu/trustcache.tc"
   CI_ARG=""
   if [ -f /tmp/xnu_cmd.txt ]; then
-    : > /tmp/xnu_cons_in
-    CI_ARG="console_in=/tmp/xnu_cons_in"
+    CONS_TARGET=/tmp/xnu_cons_in
+    if [ "$USE_CHARDEVS" = "1" ] && [ -c /dev/xnu-console ]; then
+      CONS_TARGET=/dev/xnu-console
+    else
+      : > /tmp/xnu_cons_in
+      CI_ARG="console_in=/tmp/xnu_cons_in"
+    fi
     if [ "$TEST_MODE" = "m7" ]; then
       # Pace the lines as console-send-file.sh does so the input queue keeps the whole script.
       (sleep ${M4A_CONSOLE_DELAY:-20}; while IFS= read -r line; do
-        printf '%s\n' "\$line" >> /tmp/xnu_cons_in
+        printf '%s\n' "\$line" >> "\$CONS_TARGET"
         sleep 0.3
       done < /tmp/xnu_cmd.txt) &
     else
-      (sleep ${M4A_CONSOLE_DELAY:-20}; cat /tmp/xnu_cmd.txt >> /tmp/xnu_cons_in) &
+      (sleep ${M4A_CONSOLE_DELAY:-20}; cat /tmp/xnu_cmd.txt >> "\$CONS_TARGET") &
     fi
   fi
-  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS idle_max=${M4A_IDLE_MAX:-2000} \
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$RAM_MB cpus=$XNU_CPUS idle_max=${M4A_IDLE_MAX:-2000} \
     hostdisk=/dev/vda hostdisk_rw=1 \$DISK_ARG \$M5_ARGS \$TC_ARG \$CI_ARG \
     'boot_args="$M4A_BOOT_ARGS"' \
     $XNU_EXTRA
   RC4=\$?
   echo "xnu.ko mode=4 ($TEST_MODE) rc=\$RC4"
+  if [ "$USE_CHARDEVS" = "1" ] && [ -c /dev/xnu-console ]; then
+    dd if=/dev/xnu-console of=/tmp/xnu_cons_out.txt bs=1024 count=4 2>/dev/null || true
+    echo "xnu-console tx bytes=\$(stat -c %s /tmp/xnu_cons_out.txt 2>/dev/null || echo 0)"
+    tail -n 5 /tmp/xnu_cons_out.txt 2>/dev/null || true
+  fi
   if { [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; } && [ -d /sys/class/net/xnu0/statistics ]; then
     echo "xnu0 host stats: rx_packets=\$(cat /sys/class/net/xnu0/statistics/rx_packets) tx_packets=\$(cat /sys/class/net/xnu0/statistics/tx_packets)"
   fi
@@ -408,7 +436,7 @@ elif [ "$TEST_MODE" = "m3b" ]; then
     CI_ARG="console_in=/tmp/xnu_cons_in"
     (sleep ${M3B_CONSOLE_DELAY:-8}; cat /tmp/xnu_cmd.txt >> /tmp/xnu_cons_in) &
   fi
-  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS idle_max=500 \
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$RAM_MB cpus=$XNU_CPUS idle_max=500 \
     hostdisk=/mnt/$M3B_DISK \$TC_ARG \$CI_ARG \
     'boot_args="$M3B_BOOT_ARGS"' \
     $XNU_EXTRA
@@ -421,9 +449,9 @@ elif [ "$TEST_MODE" = "m3b" ]; then
   echo "=== DONE (mode4=\$RC4) ==="
 elif [ "$TEST_MODE" = "m3" ]; then
   echo "=== [2] M3a Ring 3 userspace boot test (mode=4 ram_mb=$CARVE_MB hostdisk=/lib/firmware/xnu/hostdisk.img $XNU_EXTRA) ==="
-  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS idle_max=500 \
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$RAM_MB cpus=$XNU_CPUS idle_max=500 \
     hostdisk=/lib/firmware/xnu/hostdisk.img \
-    'boot_args="debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$XNU_CPUS rd=md0"' \
+    'boot_args="debug=0x14e serial=3 -v cpus=$XNU_CPUS rd=md0"' \
     $XNU_EXTRA
   RC4=\$?
   echo "xnu.ko mode=4 (m3) rc=\$RC4"
@@ -433,8 +461,8 @@ elif [ "$TEST_MODE" = "m3" ]; then
   dmesg | grep -E "fki:|xnu:|xnu\]|xnu-cons\]|BUG|Oops|RIP:|Call Trace|general protection|page fault" | tail -n 300
   echo "=== DONE (mode4=\$RC4) ==="
 elif [ "$TEST_MODE" = "m2" ]; then
-  echo "=== [2] M2 boot test (mode=4 ram_mb=$CARVE_MB $XNU_EXTRA) ==="
-  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$CARVE_MB cpus=$XNU_CPUS $XNU_EXTRA
+  echo "=== [2] M2 boot test (mode=4 ram_mb=$RAM_MB $XNU_EXTRA) ==="
+  insmod /lib/modules/xnu.ko image=xnu/kernel.macho mode=4 ram_mb=$RAM_MB cpus=$XNU_CPUS $XNU_EXTRA
   RC4=\$?
   echo "xnu.ko mode=4 rc=\$RC4"
   rmmod xnu 2>/dev/null || true
@@ -483,12 +511,20 @@ if [ ! -f "$KIMG" ]; then
 fi
 
 QEMU_MEM=${QEMU_MEM:-6144}
-if [ "$CARVE_MB" -ge 3072 ] && [ "$QEMU_MEM" -lt 10240 ]; then
+if [ "$RAM_MB" -ge 3072 ] && [ "$QEMU_MEM" -lt 10240 ]; then
   QEMU_MEM=10240
-elif [ "$CARVE_MB" -ge 1536 ] && [ "$QEMU_MEM" -lt 8192 ]; then
+elif [ "$RAM_MB" -ge 1536 ] && [ "$QEMU_MEM" -lt 8192 ]; then
   QEMU_MEM=8192
 fi
 QEMU_SMP=${QEMU_SMP:-$([ "$REMOTE_GPU" = 1 ] && echo $((XNU_CPUS + 2)) || echo 4)}
+
+if [ -n "${VM_APPEND:-}" ]; then
+  APPEND_STR="$VM_APPEND"
+elif [ "$STOCK_CMDLINE" = "1" ]; then
+  APPEND_STR="console=ttyS0 panic=-1"
+else
+  APPEND_STR="console=ttyS0 nokaslr no5lvl ibt=off pti=off nmi_watchdog=0 memmap=${CARVE_MB}M\$${CARVE_BASE} panic=-1"
+fi
 
 QEMU_ARGS=(
   -accel kvm
@@ -497,7 +533,7 @@ QEMU_ARGS=(
   -m "$QEMU_MEM"
   -kernel "$KIMG"
   -initrd "$INITRD"
-  -append "console=ttyS0 nokaslr no5lvl ibt=off pti=off nmi_watchdog=0 memmap=${CARVE_MB}M\$${CARVE_BASE} panic=-1"
+  -append "$APPEND_STR"
   -nographic
   -no-reboot
 )

@@ -791,14 +791,25 @@ class NativeKextX86:
                         # Paired with the immediately following X86_64_RELOC_UNSIGNED
                         ri += 1
                         raddr2, info2 = struct.unpack_from("<iI", o.buf, s["reloff"] + ri * 8)
+                        r_sym2 = info2 & 0xffffff
+                        r_ext2 = (info2 >> 27) & 1
                         assert raddr2 == raddr and ((info2 >> 28) & 0xf) == X86_64_RELOC_UNSIGNED
-                        assert r_ext == 1 and ((info2 >> 27) & 1) == 1
-                        sub_va = sym_addr(o, r_sym)
-                        add_va = sym_addr(o, info2 & 0xffffff)
+                        if r_ext:
+                            sub_va = sym_addr(o, r_sym)
+                        else:
+                            ts = o.sects[r_sym - 1]
+                            tout, toff = o.where[r_sym - 1]
+                            sub_va = (tout.addr + toff) - ts["addr"]
+                        if r_ext2:
+                            add_va = sym_addr(o, r_sym2)
+                        else:
+                            ts2 = o.sects[r_sym2 - 1]
+                            tout2, toff2 = o.where[r_sym2 - 1]
+                            add_va = (tout2.addr + toff2) - ts2["addr"]
                         if sub_va is None:
                             unresolved.add(o.syms[r_sym][0])
                         elif add_va is None:
-                            unresolved.add(o.syms[info2 & 0xffffff][0])
+                            unresolved.add(o.syms[r_sym2][0])
                         else:
                             if r_len == 3:
                                 cur = struct.unpack_from("<q", out.data, pos)[0]
@@ -1135,6 +1146,16 @@ def main():
     # Transitive dependency closure of kept SystemKC kexts (and their BootKC deps)
     keep_sys = set()
     sys_stack = list(args.keep_sys)
+    if sys_kc is not None:
+        # Include zero-dependency filesystem kexts for Linux<->macOS shared folders
+        # (WebDAV) and external FAT32/exFAT USB flash drives (XnuExtDisk).
+        for fs_bid in (
+            "com.apple.filesystems.webdav",
+            "com.apple.filesystems.exfat",
+            "com.apple.filesystems.msdosfs",
+        ):
+            if fs_bid in sys_by_id and fs_bid not in by_id and fs_bid not in sys_stack:
+                sys_stack.append(fs_bid)
     for sp, _ in native_specs:
         for dep in sp.get("libraries", {}):
             if not dep.startswith("com.apple.kpi.") and dep not in by_id and dep in sys_by_id:
@@ -1499,6 +1520,25 @@ def main():
             if key in sd:
                 orig_u64 = sd[key] & 0xffffffffffffffff
                 sd[key] = signed64((orig_u64 + vd) & 0xffffffffffffffff)
+        if sk["id"] in (
+            "com.apple.filesystems.webdav",
+            "com.apple.filesystems.exfat",
+            "com.apple.filesystems.msdosfs",
+        ):
+            # Auto-start relocated BSD VFS kexts at IOBSD (kernelmanagerd is disabled
+            # on hosted boots so on-demand kmutil loading is not used).
+            sd["OSBundleRequired"] = "Local-Root"
+            pers = dict(sd.get("IOKitPersonalities") or {})
+            if not pers:
+                pers[sk["id"]] = {
+                    "CFBundleIdentifier": sk["id"],
+                    "IOClass": "IOService",
+                    "IOMatchCategory": sk["id"],
+                    "IOPersonalityPublisher": sk["id"],
+                    "IOProviderClass": "IOResources",
+                    "IOResourceMatch": "IOBSD",
+                }
+                sd["IOKitPersonalities"] = pers
         new_dicts.append(sd)
         dict_by_id[sk["id"]] = sd
     for nk in native_kexts:

@@ -2,14 +2,23 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Native / bare-metal x86_64 Linux runner for hosted macOS 26.x (Intel).
 #
-# Builds fki.ko and xnu.ko against the running x86_64 kernel, checks host
-# prerequisites (4-level paging, nokaslr, ibt=off, pti=off, memmap= carve-out),
-# loads fki.ko, configures xnu0 networking, installs the linked x86_64 kernel
+# Builds fki.ko and xnu.ko against the running x86_64 kernel, verifies 4-level
+# paging (no nokaslr / ibt=off / pti=off / memmap= boot parameters required on
+# 4-level hosts; optional static memmap= carve-out via install-grub), loads
+# fki.ko, configures xnu0 networking, installs the linked x86_64 kernel
 # collection and trustcache under /lib/firmware/xnu/, and boots macOS 26.x
 # natively in Ring 0 / Ring 3 with zero hypervisor.
 #
 # Usage:
 #   scripts/x86-boot.sh check        dry-run host & artifact check (no sudo needed)
+#   scripts/x86-boot.sh drm-probe    probe physical DRM monitor resolution/refresh/HiDPI
+#   scripts/x86-boot.sh drm-attach   attach fullscreen DRM/KMS direct scanout to running macOS
+#   scripts/x86-boot.sh disk-attach [--ro] PATH  hotplug a USB drive/image into running macOS (XnuExtDisk)
+#   scripts/x86-boot.sh disk-detach              detach hotplug external disk from running macOS
+#   scripts/x86-boot.sh disk-status              show hotplug external disk status
+#   scripts/x86-boot.sh share-start [--ro] DIR   expose a Linux directory to macOS Finder (/Volumes/Linux)
+#   scripts/x86-boot.sh share-stop               stop the Linux <-> macOS shared folder server
+#   scripts/x86-boot.sh share-status             show shared folder server status
 #   scripts/x86-boot.sh install-grub add a standalone GRUB entry + /etc/xnulinux-x86.conf (leaves default entry untouched)
 #   scripts/x86-boot.sh boot-once    arm one-shot GRUB next_entry for the xnulinux entry (next reboot only)
 #   scripts/x86-boot.sh remove-grub  remove the standalone GRUB entry + /etc/xnulinux-x86.conf
@@ -19,28 +28,57 @@
 #
 # Configuration (/etc/xnulinux-x86.conf, then environment overrides):
 #   KC          (build/macos26-intel/kc-x86_64.bin)    linked x86_64 MH_FILESET kernel collection
-#   ROOTFS      (build/macos26-intel/macos26-root.hfs) writable HFS+ macOS 26 rootfs (hostdisk=)
+#   ROOTFS      (build/macos26-intel/macos26-root.hfs) HFS+ image, APFS image, or raw APFS block device
+#   ROOT_UUID / BOOT_UUID / PREBOOT_UUID  (auto via scripts/apfs-probe.py or sibling .conf for APFS ROOTFS)
 #   TRUSTCACHE  (build/macos26-intel/macos26-os.tc)    merged static trustcache
 #   DATA_DISK   (empty; optional XnuDisk image/block device passed as disk=)
-#   CARVE_BASE  (0x120000000)   must match Linux boot param memmap=${CARVE_MB}M\$${CARVE_BASE}
-#   CARVE_MB    (2048)          physically contiguous DRAM carve-out (MiB)
-#   RAM_MB      ($CARVE_MB)     RAM handed to XNU (MiB, <= CARVE_MB)
+#   CARVE_BASE  (0x120000000)   optional static carve-out address when memmap=${CARVE_MB}M\$${CARVE_BASE} is active
+#   CARVE_MB    (2048)          optional static carve-out size (MiB); omit memmap= for dynamic alloc_contig_pages
+#   RAM_MB      ($CARVE_MB)     RAM handed to XNU (MiB)
 #   CPUS        (4)             hosted XNU SMP CPU count (1..32)
-#   FB_WIDTH    (1280)          XnuFramebuffer width (0 disables framebuffer)
-#   FB_HEIGHT   (800)           XnuFramebuffer height (0 disables framebuffer)
-#   FB_DUMP     (/dev/shm/xnu-x86-fb.raw)  RAM-backed raw BGRA framebuffer + 8-byte seqlock
-#   FB_DUMP_MS  (33)            framebuffer flush interval in ms (~30 FPS)
+#   DISPLAY_MODE (viewer|drm)   viewer = /dev/xnu-fb zero-copy + xnu-viewer.py; drm = fullscreen DRM/KMS direct scanout
+#   DRM_CARD    (auto)          DRM KMS card path for DISPLAY_MODE=drm (e.g. /dev/dri/card0)
+#   DRM_CONNECTOR (auto)        DRM connector name (e.g. HDMI-A-1, DP-1, eDP-1)
+#   DRM_MODE    (auto)          DRM mode override (e.g. 3840x2160@60, 2560x1440@60)
+#   FB_WIDTH    (1280|auto)     XnuFramebuffer width (0 disables; auto probes DRM in DISPLAY_MODE=drm)
+#   FB_HEIGHT   (800|auto)      XnuFramebuffer height (0 disables; auto probes DRM in DISPLAY_MODE=drm)
+#   FB_HZ       (60|auto)       display refresh rate in Hz (auto probes DRM in DISPLAY_MODE=drm)
+#   FB_HIDPI    (auto|1|0)      Retina HiDPI mode hint (auto = 1 when width >= 2560 or high-PPI panel)
+#   FB_MM_W     (0)             optional physical display width in mm (auto-probed in DISPLAY_MODE=drm)
+#   FB_MM_H     (0)             optional physical display height in mm (auto-probed in DISPLAY_MODE=drm)
+#   FB_DUMP     (/dev/shm/xnu-x86-fb.raw)  optional legacy raw BGRA dump (only when FB_DUMP_MS > 0)
+#   FB_DUMP_MS  (0)             legacy fb_dump interval in ms (0 = disabled; xnu-viewer/fb2png use zero-copy /dev/xnu-fb)
 #   CONSOLE_IN  (/var/tmp/xnu-x86-console-in)
 #   INPUT_IN    (/var/tmp/xnu-x86-input)
 #   KEYSTORE    (/var/tmp/xnu-x86-keystore.bin)
+#   NVRAM       (/var/tmp/xnu-x86-nvram.bin)   persistent 64 KiB NVRAM image across reboots
+#   MAC_MODEL / MAC_SERIAL / MAC_SYSTEM_ID  (auto = real Intel Mac /sys/class/dmi/id/*, or explicit override)
+#   XNU_SMC_MODE (auto|hw|t2|fake) AppleSMC transport: auto = T2 SMC MMIO window when
+#                                APP0001 has one, else the 0x300 port window; fake = emulated SMC
+#                                (also on a host with no APP0001 device at all)
 #   NET         (auto|off)      configure xnu0 + NAT/DHCP via scripts/vm-net-up.sh
+#   NET_BRIDGE  (empty)         optional Linux L2 bridge (e.g. br0) instead of NAT+dnsmasq
+#   AUDIO       (auto|on|off)   start xnu-audiod host audio bridge (PipeWire/PulseAudio -> ALSA fallback)
+#   AUDIO_BACKEND (auto|pulse|alsa)  host audio backend for xnu-audiod
+#   ALSA_DEV    (empty)         optional ALSA PCM device override (e.g. plughw:0,0)
+#   CLIPBOARD   (auto|off)      start xnu-clipd bidirectional Wayland/X11 clipboard bridge
+#   SHARE_DIR   (empty)         Linux host directory to auto-mount in macOS Finder (/Volumes/Linux)
+#   SHARE_PORT  (8765)          TCP port for xnu-shared.py WebDAV server
+#   SHARE_RO    (0)             set 1 to expose SHARE_DIR read-only
+#   DRM_REL_MOUSE (0)           set 1 to start DRM kiosk in relative mouse mode (toggle live: Ctrl+Alt+M)
+#   DRM_NATURAL_SCROLL (1)      set 0 to invert 2-finger touchpad scrolling direction
 #   GPU         (auto|local-vk|remote|off)  GPU bridge: local-vk runs host xm2v-server + xm2v-relay
 #   VK_ICD      (auto)          Vulkan ICD JSON for GPU=local-vk (auto-picks AMD/NVIDIA/Intel/Lavapipe)
-#   XM2V_PORT   (7001)          localhost TCP port for local xm2v-server <-> xm2v-relay
+#   XM2V_SOCK   (/run/xnu-m2v.sock)  local AF_UNIX socket for local-vk (set 'tcp' to use 127.0.0.1:$XM2V_PORT)
+#   XM2V_PORT   (7001)          localhost TCP port for local-vk when XM2V_SOCK=tcp
+#   M2V_CACHE_DIR (/var/cache/xnulinux/m2v-cache)  persistent Vulkan shader/pipeline cache directory
+#   GPU_MODEL / GPU_VENDOR / GPU_VRAM_MB (auto)    host GPU identity shown in macOS IORegistry / About This Mac
 #   GPU_REMOTE  (host:port)     remote xm2v-server address (required when GPU=remote)
 #   FSCK_AUTO   (1)             auto-check/repair HFS+ rootfs with fsck.hfsplus before boot
 #   MOK_KEY     (/var/lib/dkms/mok.key)  MOK private key for Secure Boot module signing
 #   MOK_CERT    (/var/lib/dkms/mok.pub)  MOK public certificate enrolled in UEFI Secure Boot
+#   AMFI        (on|off)        on = enforce AppleMobileFileIntegrity + Static TrustCache (default); off = add amfi_get_out_of_my_way=1
+#   SIP         (auto|strict|relaxed|<val>)  auto = 0x800 (2048, FS-protected) on split RO System+Data APFS, 0x802 (2050) on writable root
 #   BOOT_ARGS   (default serial/multi-user Intel boot args)
 #   XNU_ARGS    (extra xnu.ko module parameters)
 set -euo pipefail
@@ -56,46 +94,144 @@ ROOTFS=${ROOTFS:-$ROOT/build/macos26-intel/macos26-root.hfs}
 ROOT_UUID=${ROOT_UUID:-}
 BOOT_UUID=${BOOT_UUID:-}
 PREBOOT_UUID=${PREBOOT_UUID:-}
+DATA_UUID=${DATA_UUID:-}
+VOLUME_GROUP_UUID=${VOLUME_GROUP_UUID:-}
+APFS_LAYOUT=${APFS_LAYOUT:-}
 TRUSTCACHE=${TRUSTCACHE:-$ROOT/build/macos26-intel/macos26-os.tc}
 DATA_DISK=${DATA_DISK:-}
 CARVE_BASE=${CARVE_BASE:-0x120000000}
 CARVE_MB=${CARVE_MB:-2048}
 RAM_MB=${RAM_MB:-$CARVE_MB}
 CPUS=${CPUS:-4}
-FB_WIDTH=${FB_WIDTH:-1280}
-FB_HEIGHT=${FB_HEIGHT:-800}
+DISPLAY_MODE=${DISPLAY_MODE:-viewer}
+DRM_CARD=${DRM_CARD:-}
+DRM_CONNECTOR=${DRM_CONNECTOR:-}
+DRM_MODE=${DRM_MODE:-}
+_USER_FB_WIDTH=${FB_WIDTH:-}
+_USER_FB_HEIGHT=${FB_HEIGHT:-}
+_USER_FB_HZ=${FB_HZ:-}
+_USER_FB_DUMP_MS=${FB_DUMP_MS:-}
+FB_WIDTH=${FB_WIDTH:-$([ "$DISPLAY_MODE" = "drm" ] && echo auto || echo 1280)}
+FB_HEIGHT=${FB_HEIGHT:-$([ "$DISPLAY_MODE" = "drm" ] && echo auto || echo 800)}
+FB_HZ=${FB_HZ:-$([ "$DISPLAY_MODE" = "drm" ] && echo auto || echo 60)}
+FB_HIDPI=${FB_HIDPI:-auto}
+FB_MM_W=${FB_MM_W:-0}
+FB_MM_H=${FB_MM_H:-0}
 FB_DUMP=${FB_DUMP:-/dev/shm/xnu-x86-fb.raw}
-FB_DUMP_MS=${FB_DUMP_MS:-33}
+FB_DUMP_MS=${FB_DUMP_MS:-0}
+DRM_KIOSK_BIN="$ROOT/build/tools/xnu-drm-kiosk"
+AUDIOD_BIN="$ROOT/build/tools/xnu-audiod"
+CLIPD_BIN="$ROOT/build/tools/xnu-clipd"
+EXTDISK_BIN="$ROOT/build/tools/xnu-extdisk"
+_USER_CONSOLE_IN=${CONSOLE_IN:-}
+_USER_INPUT_IN=${INPUT_IN:-}
 CONSOLE_IN=${CONSOLE_IN:-/var/tmp/xnu-x86-console-in}
 INPUT_IN=${INPUT_IN:-/var/tmp/xnu-x86-input}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-x86-keystore.bin}
+NVRAM=${NVRAM:-/var/tmp/xnu-x86-nvram.bin}
+MAC_MODEL=${MAC_MODEL:-auto}
+MAC_SERIAL=${MAC_SERIAL:-auto}
+MAC_SYSTEM_ID=${MAC_SYSTEM_ID:-auto}
 NET=${NET:-auto}
+NET_BRIDGE=${NET_BRIDGE:-}
+AUDIO=${AUDIO:-auto}
+AUDIO_BACKEND=${AUDIO_BACKEND:-auto}
+ALSA_DEV=${ALSA_DEV:-}
+CLIPBOARD=${CLIPBOARD:-auto}
+SHARE_DIR=${SHARE_DIR:-}
+SHARE_PORT=${SHARE_PORT:-8765}
+SHARE_BIND=${SHARE_BIND:-auto}
+SHARE_RO=${SHARE_RO:-0}
+DRM_REL_MOUSE=${DRM_REL_MOUSE:-0}
+DRM_NATURAL_SCROLL=${DRM_NATURAL_SCROLL:-1}
 GPU=${GPU:-auto}
 VK_ICD=${VK_ICD:-}
+XM2V_SOCK=${XM2V_SOCK:-/run/xnu-m2v.sock}
 XM2V_PORT=${XM2V_PORT:-7001}
+M2V_CACHE_DIR=${M2V_CACHE_DIR:-/var/cache/xnulinux/m2v-cache}
+GPU_MODEL=${GPU_MODEL:-auto}
+GPU_VENDOR=${GPU_VENDOR:-auto}
+GPU_VRAM_MB=${GPU_VRAM_MB:-auto}
 GPU_REMOTE=${GPU_REMOTE:-}
 FSCK_AUTO=${FSCK_AUTO:-1}
 MOK_KEY=${MOK_KEY:-/var/lib/dkms/mok.key}
 MOK_CERT=${MOK_CERT:-/var/lib/dkms/mok.pub}
 SIGN_MODULES=${SIGN_MODULES:-auto}
+AMFI=${AMFI:-on}
+SIP=${SIP:-auto}
 _USER_BOOT_ARGS=${BOOT_ARGS:-}
-BOOT_ARGS=${BOOT_ARGS:-"debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$CPUS rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10"}
 XNU_ARGS=${XNU_ARGS:-}
 
 # Resolve relative paths against caller's working directory before cd $ROOT
-for v in KC ROOTFS TRUSTCACHE DATA_DISK; do
+for v in KC ROOTFS TRUSTCACHE DATA_DISK SHARE_DIR; do
   val=${!v:-}
   if [ -n "$val" ] && [[ "$val" != /* ]]; then
     printf -v "$v" %s "$PWD/$val"
   fi
 done
-# Auto-load sibling .conf (ROOT_UUID/BOOT_UUID/PREBOOT_UUID) for APFS disk images
-if [ -z "$ROOT_UUID" ] && [ -f "${ROOTFS%.*}.conf" ]; then
-  . "${ROOTFS%.*}.conf"
+# Auto-load sibling .conf (ROOT_UUID/BOOT_UUID/PREBOOT_UUID/DATA_UUID) or auto-probe APFS container UUIDs
+if [ -z "$ROOT_UUID" ]; then
+  if [ -f "${ROOTFS}.conf" ]; then
+    . "${ROOTFS}.conf"
+  elif [[ "$ROOTFS" != *.hfs ]] && [ -f "${ROOTFS%.*}.conf" ]; then
+    . "${ROOTFS%.*}.conf"
+  fi
 fi
-if [ -n "$ROOT_UUID" ] && [ -z "$_USER_BOOT_ARGS" ]; then
-  BOOT_ARGS="debug=0x14e serial=3 -v -no_shared_cr3 -pmap_pcid_disable -nomt_core cpus=$CPUS amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10"
+if [ -z "$ROOT_UUID" ] && [ -r "$ROOTFS" ] && [ -f "$ROOT/scripts/apfs-probe.py" ]; then
+  if _apfs_out=$(python3 "$ROOT/scripts/apfs-probe.py" "$ROOTFS" 2>/dev/null); then
+    eval "$_apfs_out"
+  fi
 fi
+if [ -z "$APFS_LAYOUT" ] && [ -n "$ROOT_UUID" ]; then
+  if [ -n "$DATA_UUID" ] && [ -n "$VOLUME_GROUP_UUID" ]; then
+    APFS_LAYOUT="split"
+  else
+    APFS_LAYOUT="single"
+  fi
+fi
+
+resolve_sip_value() {
+  case "$SIP" in
+    auto)
+      if [ "$APFS_LAYOUT" = "split" ]; then
+        echo 2048
+      else
+        echo 2050
+      fi
+      ;;
+    strict)  echo 2048 ;;
+    relaxed) echo 2050 ;;
+    0x*|0X*) printf '%d\n' "$((SIP))" ;;
+    *[!0-9]*|"")
+      echo "x86-boot: unsupported SIP=$SIP (use auto, strict, relaxed, or integer/hex)" >&2
+      return 1
+      ;;
+    *) echo "$SIP" ;;
+  esac
+}
+
+if [ -z "$_USER_BOOT_ARGS" ]; then
+  _SIP_VAL=$(resolve_sip_value)
+  _AMFI_FLAG=""
+  case "$AMFI" in
+    on|strict|1) _AMFI_FLAG="" ;;
+    off|relaxed|0)
+      _AMFI_FLAG="amfi_get_out_of_my_way=1"
+      # macOS 26 AMFI ignores amfi_get_out_of_my_way unless CSR_ALLOW_KERNEL_DEBUGGER (0x8) is set.
+      [ "$SIP" = "auto" ] && _SIP_VAL=$((_SIP_VAL | 8))
+      ;;
+    *)
+      echo "x86-boot: unsupported AMFI=$AMFI (use on or off)" >&2
+      exit 1
+      ;;
+  esac
+  if [ -n "$ROOT_UUID" ]; then
+    BOOT_ARGS="debug=0x14e serial=3 -v cpus=$CPUS ${_AMFI_FLAG:+$_AMFI_FLAG }lp-sip0=$_SIP_VAL bt-transport-override=10"
+  else
+    BOOT_ARGS="debug=0x14e serial=3 -v cpus=$CPUS rd=md0 ${_AMFI_FLAG:+$_AMFI_FLAG }lp-sip0=$_SIP_VAL bt-transport-override=10"
+  fi
+fi
+_CALLER_PWD="$PWD"
 cd "$ROOT"
 
 irqs_back() {
@@ -114,8 +250,155 @@ cpuidle_back() {
   done
 }
 
+nmi_watchdog_off() {
+  local f=/proc/sys/kernel/nmi_watchdog cur
+  [ -r "$f" ] || return 0
+  cur=$(cat "$f" 2>/dev/null || echo 0)
+  if [ "$cur" = "1" ]; then
+    echo "$cur" | sudo tee /run/xnu-x86-nmi-watchdog >/dev/null 2>&1 || true
+    echo 0 | sudo tee "$f" >/dev/null 2>&1 || true
+  fi
+}
+
+nmi_watchdog_back() {
+  local f=/proc/sys/kernel/nmi_watchdog prev
+  [ -s /run/xnu-x86-nmi-watchdog ] || return 0
+  prev=$(cat /run/xnu-x86-nmi-watchdog 2>/dev/null || true)
+  [ -n "$prev" ] && [ -w "$f" ] && echo "$prev" | sudo tee "$f" >/dev/null 2>&1 || true
+  sudo rm -f /run/xnu-x86-nmi-watchdog
+}
+
+host_has_5lvl() {
+  [ -r /proc/cpuinfo ] && grep -m1 "address sizes" /proc/cpuinfo 2>/dev/null | grep -q "57 bits virtual"
+}
+
+host_has_memmap() {
+  local cmdline
+  cmdline=$(cat /proc/cmdline 2>/dev/null || true)
+  grep -qiE "memmap=${CARVE_MB}M\\\$(${CARVE_BASE})" <<< "$cmdline"
+}
+
 gpu_stop() {
-  sudo systemctl stop xnudrmd xnudrm-server 2>/dev/null || true
+  sudo systemctl stop xnu-drm-kiosk xnu-audiod xnu-clipd xnu-shared xnudrmd xnudrm-server 2>/dev/null || true
+  if [ -n "${XM2V_SOCK:-}" ] && [ "$XM2V_SOCK" != "tcp" ]; then
+    sudo rm -f "$XM2V_SOCK" 2>/dev/null || true
+  fi
+}
+
+start_share_unit() {
+  local dir="$1" ro="${2:-0}" bind="$SHARE_BIND"
+  [ -d "$dir" ] || { echo "x86-boot: SHARE_DIR not found: $dir" >&2; return 1; }
+  if [ "$bind" = "auto" ]; then
+    local iface="${NET_BRIDGE:-xnu0}"
+    bind=$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
+    [ -n "$bind" ] || bind="10.77.0.1"
+  fi
+  sudo systemctl stop xnu-shared 2>/dev/null || true
+  sudo systemctl reset-failed xnu-shared 2>/dev/null || true
+  local args=(--root "$dir" --bind "$bind" --port "$SHARE_PORT")
+  [ "$ro" = "1" ] && args+=(--ro)
+  sudo systemd-run -q --unit xnu-shared --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
+    python3 "$ROOT/tools/hosted/xnu-shared.py" "${args[@]}"
+  echo "share: exposing $dir -> http://$bind:$SHARE_PORT/ (Finder /Volumes/Linux, ro=$ro, unit: xnu-shared)"
+}
+
+build_clipd() {
+  local src="$ROOT/tools/hosted/xnu-clipd.c"
+  mkdir -p "$(dirname "$CLIPD_BIN")"
+  if [ ! -x "$CLIPD_BIN" ] || [ "$src" -nt "$CLIPD_BIN" ] || [ "$ROOT/tools/hosted/xnu_clip_shm.h" -nt "$CLIPD_BIN" ]; then
+    cc -O2 -Wall -Wextra -Werror -I"$ROOT/tools/hosted" "$src" -o "$CLIPD_BIN"
+  fi
+}
+
+build_extdisk() {
+  local src="$ROOT/tools/hosted/xnu-extdisk.c"
+  mkdir -p "$(dirname "$EXTDISK_BIN")"
+  if [ ! -x "$EXTDISK_BIN" ] || [ "$src" -nt "$EXTDISK_BIN" ]; then
+    cc -O2 -Wall -Wextra -Werror "$src" -o "$EXTDISK_BIN"
+  fi
+}
+
+resolve_mac_identity() {
+  local vendor=""
+  [ -r /sys/class/dmi/id/sys_vendor ] && vendor=$(tr -d '\r\n' < /sys/class/dmi/id/sys_vendor 2>/dev/null || true)
+  if [ "$MAC_MODEL" = "auto" ]; then
+    if [[ "$vendor" == Apple* ]] && [ -r /sys/class/dmi/id/product_name ]; then
+      MAC_MODEL=$(tr -d '\r\n' < /sys/class/dmi/id/product_name 2>/dev/null || true)
+    else
+      MAC_MODEL="iMac20,1"
+    fi
+    [ -n "$MAC_MODEL" ] || MAC_MODEL="iMac20,1"
+  fi
+  if [ "$MAC_SERIAL" = "auto" ]; then
+    if [[ "$vendor" == Apple* ]]; then
+      MAC_SERIAL=$(sudo cat /sys/class/dmi/id/product_serial 2>/dev/null | tr -d '\r\n' || true)
+    else
+      MAC_SERIAL=""
+    fi
+    [ -n "$MAC_SERIAL" ] || MAC_SERIAL="XNULINUX0001"
+  fi
+  if [ "$MAC_SYSTEM_ID" = "auto" ]; then
+    MAC_SYSTEM_ID=$(sudo cat /sys/class/dmi/id/product_uuid 2>/dev/null | tr -d '\r\n' || true)
+  fi
+}
+
+build_audiod() {
+  local src="$ROOT/tools/hosted/xnu-audiod.c"
+  mkdir -p "$(dirname "$AUDIOD_BIN")"
+  if [ ! -x "$AUDIOD_BIN" ] || [ "$src" -nt "$AUDIOD_BIN" ] || [ "$ROOT/tools/hosted/xnu_audio_shm.h" -nt "$AUDIOD_BIN" ]; then
+    local cflags libs
+    cflags=$(pkg-config --cflags libpulse-simple alsa 2>/dev/null || true)
+    libs=$(pkg-config --libs libpulse-simple alsa 2>/dev/null || echo "-lpulse-simple -lpulse -lasound -pthread")
+    cc -O2 -Wall -Wextra -Werror -I"$ROOT/tools/hosted" $cflags "$src" $libs -pthread -o "$AUDIOD_BIN"
+  fi
+}
+
+build_drm_kiosk() {
+  local src="$ROOT/tools/hosted/xnu-drm-kiosk.c"
+  mkdir -p "$(dirname "$DRM_KIOSK_BIN")"
+  if [ ! -x "$DRM_KIOSK_BIN" ] || [ "$src" -nt "$DRM_KIOSK_BIN" ]; then
+    local cflags libs
+    cflags=$(pkg-config --cflags libdrm 2>/dev/null || echo "-I/usr/include/libdrm")
+    libs=$(pkg-config --libs libdrm 2>/dev/null || echo "-ldrm")
+    cc -O2 -Wall -Wextra -Werror $cflags "$src" $libs -o "$DRM_KIOSK_BIN"
+  fi
+}
+
+resolve_display_geometry() {
+  local want_probe=0
+  if [ "$DISPLAY_MODE" = "drm" ] || [ "$FB_WIDTH" = "auto" ] || [ "$FB_HEIGHT" = "auto" ] || [ "$FB_HZ" = "auto" ]; then
+    want_probe=1
+  fi
+  if [ "$want_probe" = 1 ]; then
+    build_drm_kiosk
+    local probe_out args=()
+    [ -n "$DRM_CARD" ] && args+=(--card "$DRM_CARD")
+    [ -n "$DRM_CONNECTOR" ] && args+=(--connector "$DRM_CONNECTOR")
+    [ -n "$DRM_MODE" ] && args+=(--mode "$DRM_MODE")
+    if ! probe_out=$("$DRM_KIOSK_BIN" --probe "${args[@]}"); then
+      echo "x86-boot: failed to probe DRM display (connect a monitor or set DISPLAY_MODE=viewer)" >&2
+      exit 1
+    fi
+    local DRM_WIDTH=0 DRM_HEIGHT=0 DRM_HZ=60 DRM_MM_WIDTH=0 DRM_MM_HEIGHT=0 DRM_HIDPI=0
+    eval "$probe_out"
+    [ "$FB_WIDTH" = "auto" ] && FB_WIDTH="$DRM_WIDTH"
+    [ "$FB_HEIGHT" = "auto" ] && FB_HEIGHT="$DRM_HEIGHT"
+    [ "$FB_HZ" = "auto" ] && FB_HZ="$DRM_HZ"
+    [ "$FB_MM_W" = "0" ] && FB_MM_W="$DRM_MM_WIDTH"
+    [ "$FB_MM_H" = "0" ] && FB_MM_H="$DRM_MM_HEIGHT"
+    if [ "$FB_HIDPI" = "auto" ]; then
+      FB_HIDPI="$DRM_HIDPI"
+    fi
+    echo "drm: probed $DRM_CARD $DRM_CONNECTOR (${DRM_WIDTH}x${DRM_HEIGHT}@${DRM_HZ}Hz, ${DRM_MM_WIDTH}x${DRM_MM_HEIGHT}mm, hidpi=$FB_HIDPI)"
+  else
+    if [ "$FB_HIDPI" = "auto" ]; then
+      if [ "$FB_WIDTH" -ge 2560 ]; then
+        FB_HIDPI=1
+      else
+        FB_HIDPI=0
+      fi
+    fi
+  fi
 }
 
 pick_vk_icd() {
@@ -161,6 +444,91 @@ resolve_gpu_mode() {
     fi
   else
     echo "$GPU"
+  fi
+}
+
+resolve_gpu_identity() {
+  local icd_path="${1:-}" want_vendor=""
+  case "$(basename "${icd_path:-}")" in
+    radeon_icd*.json) want_vendor="0x1002" ;;
+    nvidia_icd*.json|nouveau_icd*.json) want_vendor="0x10de" ;;
+    intel*_icd*.json) want_vendor="0x8086" ;;
+    lvp_icd*.json) want_vendor="lvp" ;;
+  esac
+  if [ "$want_vendor" = "lvp" ]; then
+    [ "$GPU_MODEL" = "auto" ] && GPU_MODEL="XnuCpuMetal (lavapipe)"
+    [ "$GPU_VENDOR" = "auto" ] && GPU_VENDOR="0"
+    [ "$GPU_VRAM_MB" = "auto" ] && GPU_VRAM_MB="0"
+    return 0
+  fi
+  local info
+  info=$(python3 -c '
+import glob, os, re, subprocess, sys
+
+want = sys.argv[1]
+best = None
+for dev in sorted(glob.glob("/sys/class/drm/renderD*/device")):
+    try:
+        v = open(os.path.join(dev, "vendor")).read().strip().lower()
+    except OSError:
+        continue
+    if want and v != want:
+        continue
+    real = os.path.realpath(dev)
+    bdf = os.path.basename(real)
+    vram_mb = 0
+    vp = os.path.join(dev, "mem_info_vram_total")
+    if os.path.exists(vp):
+        try:
+            vram_mb = int(open(vp).read().strip()) // (1024 * 1024)
+        except (OSError, ValueError):
+            pass
+    # Prefer discrete GPU (AMD/NVIDIA) over integrated when want is empty
+    prio = 0 if v in ("0x1002", "0x10de") else 1
+    if best is None or prio < best[0]:
+        best = (prio, v, bdf, vram_mb)
+
+if not best:
+    sys.exit(0)
+_, vendor_hex, bdf, vram_mb = best
+vendor_int = int(vendor_hex, 16)
+model = ""
+try:
+    out = subprocess.check_output(["lspci", "-s", bdf], text=True, stderr=subprocess.DEVNULL).strip()
+    # Format: "02:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Polaris 20 XL [Radeon RX 580 2048SP] (rev ef)"
+    desc = out.split(": ", 1)[1] if ": " in out else out
+    desc = re.sub(r"\s*\(rev [^)]+\)\s*$", "", desc).strip()
+    brackets = re.findall(r"\[([^\]]+)\]", desc)
+    if vendor_int == 0x1002:
+        cand = [b for b in brackets if "AMD/ATI" not in b]
+        model = ("AMD " + cand[-1]) if cand else ("AMD " + desc)
+    elif vendor_int == 0x10de:
+        model = ("NVIDIA " + brackets[-1]) if brackets else ("NVIDIA " + desc)
+    elif vendor_int == 0x8086:
+        model = ("Intel " + brackets[-1]) if brackets else ("Intel " + desc)
+    else:
+        model = desc
+    # Clean duplicate prefix and cap to 60 chars
+    for pfx in ("AMD AMD ", "NVIDIA NVIDIA ", "Intel Intel "):
+        if model.startswith(pfx):
+            model = model[len(pfx)//2:]
+    model = model[:60].strip()
+except Exception:
+    pass
+print(f"{vendor_int}\t{vram_mb}\t{model}")
+' "$want_vendor" 2>/dev/null || true)
+  local det_vendor="" det_vram="" det_model=""
+  if [ -n "$info" ]; then
+    IFS=$'\t' read -r det_vendor det_vram det_model <<< "$info"
+  fi
+  if [ "$GPU_MODEL" = "auto" ]; then
+    GPU_MODEL="${det_model:-}"
+  fi
+  if [ "$GPU_VENDOR" = "auto" ]; then
+    GPU_VENDOR="${det_vendor:-0}"
+  fi
+  if [ "$GPU_VRAM_MB" = "auto" ]; then
+    GPU_VRAM_MB="${det_vram:-0}"
   fi
 }
 
@@ -260,8 +628,19 @@ CARVE_BASE=\${CARVE_BASE:-$base}
 CARVE_MB=\${CARVE_MB:-$mb}
 RAM_MB=\${RAM_MB:-\$CARVE_MB}
 CPUS=\${CPUS:-$CPUS}
+# AppleSMC transport: auto = T2 SMC MMIO window when APP0001 publishes one,
+# else the 0x300 port window. hw|t2|fake force the port window, the MMIO probe
+# or the emulated SMC.
+XNU_SMC_MODE=\${XNU_SMC_MODE:-auto}
+# Optional explicit T2 SMC MMIO window (default: the APP0001 _CRS entry).
+# XNU_SMC_MMIO=0xfef00000,0x4006
 EOF
   echo "Wrote $conf_file"
+
+  local extra_opts=""
+  if grep -qw "la57" /proc/cpuinfo 2>/dev/null; then
+    extra_opts="no5lvl "
+  fi
 
   sudo tee "$grub_file" >/dev/null <<EOF
 #!/bin/sh
@@ -275,6 +654,7 @@ KVER="$kver"
 ROOT_UUID="$root_uuid"
 CARVE_MB="$mb"
 CARVE_BASE="$base"
+EXTRA_OPTS="$extra_opts"
 BOOT_DEV="\$(\${grub_probe:-grub-probe} --target=device /boot)"
 VMLINUZ="\$(make_system_path_relative_to_its_root "/boot/vmlinuz-\${KVER}")"
 INITRD="\$(make_system_path_relative_to_its_root "/boot/initrd.img-\${KVER}")"
@@ -284,8 +664,8 @@ menuentry 'Debian GNU/Linux (xnulinux x86_64, Linux \${KVER})' --class debian --
 	load_video
 	insmod gzio
 \$(prepare_grub_to_access_device "\${BOOT_DEV}" | sed 's/^/\t/')
-	echo	'Loading Linux \${KVER} (xnulinux x86_64: nokaslr no5lvl ibt=off pti=off memmap=\${CARVE_MB}M\\\$\${CARVE_BASE}) ...'
-	linux	\${VMLINUZ} root=UUID=\${ROOT_UUID} ro quiet nokaslr no5lvl ibt=off pti=off nmi_watchdog=0 'memmap=\${CARVE_MB}M\\\$\${CARVE_BASE}'
+	echo	'Loading Linux \${KVER} (xnulinux x86_64: \${EXTRA_OPTS}memmap=\${CARVE_MB}M\\\$\${CARVE_BASE}) ...'
+	linux	\${VMLINUZ} root=UUID=\${ROOT_UUID} ro quiet \${EXTRA_OPTS}'memmap=\${CARVE_MB}M\\\$\${CARVE_BASE}'
 	echo	'Loading initial ramdisk ...'
 	initrd	\${INITRD}
 }
@@ -368,28 +748,16 @@ check_host() {
     echo "  [OK]   SecureBoot: disabled"
   fi
 
-  cmdline=$(cat /proc/cmdline)
-  local missing_flags=()
-  for opt in nokaslr no5lvl ibt=off pti=off; do
-    if grep -qw "$opt" <<< "$cmdline"; then
-      echo "  [OK]   kernel cmdline: $opt"
-    else
-      echo "  [WARN] kernel cmdline missing: $opt"
-      missing_flags+=("$opt")
-    fi
-  done
-  if grep -qiE "memmap=${CARVE_MB}M\\\$(${CARVE_BASE})" <<< "$cmdline"; then
-    echo "  [OK]   kernel cmdline: memmap=${CARVE_MB}M\$${CARVE_BASE} present"
-  else
-    echo "  [WARN] kernel cmdline missing: memmap=${CARVE_MB}M\$${CARVE_BASE}"
-    missing_flags+=("memmap=${CARVE_MB}M\\\$${CARVE_BASE}")
-  fi
-  if [ "${#missing_flags[@]}" -gt 0 ]; then
-    echo ""
-    echo "  To add a standalone bare-metal GRUB entry (without changing your default Linux entry), run:"
-    echo "    scripts/x86-boot.sh install-grub"
-    echo "  (Or test without modifying host GRUB using scripts/x86-m1-vm.sh under QEMU/KVM.)"
+  if host_has_5lvl; then
+    echo "  [FAIL] 5-level paging (LA57, 57-bit virtual) is active; XNU x86_64 requires 4-level paging (boot with no5lvl)" >&2
     ok=0
+  else
+    echo "  [OK]   paging: 4-level (48-bit virtual; no special KASLR/IBT/PTI boot flags required)"
+  fi
+  if host_has_memmap; then
+    echo "  [OK]   RAM: static carve-out memmap=${CARVE_MB}M\$${CARVE_BASE}"
+  else
+    echo "  [OK]   RAM: dynamic contiguous allocation (${RAM_MB} MiB via alloc_contig_pages; optional install-grub for static carve-out)"
   fi
 
   for item in "KC:$KC" "ROOTFS:$ROOTFS" "TRUSTCACHE:$TRUSTCACHE"; do
@@ -401,6 +769,32 @@ check_host() {
       ok=0
     fi
   done
+  local sip_val
+  sip_val=$(resolve_sip_value 2>/dev/null || echo "?")
+  if [ -n "$ROOT_UUID" ]; then
+    if [ "$APFS_LAYOUT" = "split" ]; then
+      echo "  [OK]   APFS: split Volume Group (RO System=$ROOT_UUID + RW Data=$DATA_UUID, Group=$VOLUME_GROUP_UUID)"
+    else
+      echo "  [OK]   APFS: single System volume (ROOT_UUID=$ROOT_UUID${PREBOOT_UUID:+, Preboot=$PREBOOT_UUID})"
+    fi
+  else
+    echo "  [OK]   ROOTFS mode: HFS+ hostdisk (rd=md0)"
+  fi
+  if [ "$AMFI" = "off" ] || [ "$AMFI" = "relaxed" ] || [ "$AMFI" = "0" ]; then
+    echo "  [WARN] security: AMFI=off (amfi_get_out_of_my_way=1), SIP lp-sip0=$sip_val"
+  else
+    echo "  [OK]   security: AMFI=on (AppleMobileFileIntegrity + Static TrustCache), SIP lp-sip0=$sip_val"
+    if [ -r "$TRUSTCACHE" ] && [ -d "$ROOT/build/macos26-intel/XnuCpuMetal.bundle" ] && [ -f "$ROOT/scripts/x86-trustcache.py" ]; then
+      local tc_targets=("$ROOT/build/macos26-intel/XnuCpuMetal.bundle")
+      [ -d "$ROOT/build/macos26-intel/XnuAudio.driver" ] && tc_targets+=("$ROOT/build/macos26-intel/XnuAudio.driver")
+      [ -f "$ROOT/build/macos26-intel/xnu-clip-agent" ] && tc_targets+=("$ROOT/build/macos26-intel/xnu-clip-agent")
+      if python3 "$ROOT/scripts/x86-trustcache.py" verify --tc "$TRUSTCACHE" "${tc_targets[@]}" >/dev/null 2>&1; then
+        echo "  [OK]   TrustCache: all local guest binaries signed and registered in $(basename "$TRUSTCACHE")"
+      else
+        echo "  [WARN] TrustCache: local guest binaries are unsigned or out of sync with $TRUSTCACHE (run scripts/x86-build-metal-bundle.sh)" >&2
+      fi
+    fi
+  fi
   if [ -n "$DATA_DISK" ]; then
     if [ -r "$DATA_DISK" ]; then
       echo "  [OK]   DATA_DISK: $DATA_DISK"
@@ -409,20 +803,28 @@ check_host() {
       ok=0
     fi
   fi
-  local eff_gpu icd
+  local eff_gpu icd ep
   eff_gpu=$(resolve_gpu_mode)
   if [ "$eff_gpu" = "local-vk" ]; then
     if [ -x "$ROOT/gpu/xnu-m2v-remote/xm2v-server" ] && icd=$(pick_vk_icd); then
-      echo "  [OK]   GPU=local-vk (xm2v-server + xm2v-relay on 127.0.0.1:$XM2V_PORT, ICD=$(basename "$icd"))"
+      if [ -n "$XM2V_SOCK" ] && [ "$XM2V_SOCK" != "tcp" ]; then
+        ep="unix:$XM2V_SOCK"
+      else
+        ep="127.0.0.1:$XM2V_PORT"
+      fi
+      resolve_gpu_identity "$icd"
+      local vram_txt=""
+      [ -n "$GPU_VRAM_MB" ] && [ "$GPU_VRAM_MB" != "0" ] && vram_txt=" (${GPU_VRAM_MB} MiB)"
+      echo "  [OK]   GPU=local-vk ($ep, ICD=$(basename "$icd"), cache=$M2V_CACHE_DIR${GPU_MODEL:+, model=$GPU_MODEL}${vram_txt})"
     else
       echo "  [FAIL] GPU=local-vk requires gpu/xnu-m2v-remote/xm2v-server and a Vulkan ICD" >&2
       ok=0
     fi
   elif [ "$eff_gpu" = "remote" ]; then
-    if [[ "$GPU_REMOTE" == *:* ]] && [ -n "${GPU_REMOTE%:*}" ] && [ -n "${GPU_REMOTE##*:}" ]; then
+    if [[ "$GPU_REMOTE" == unix:* ]] || { [[ "$GPU_REMOTE" == *:* ]] && [ -n "${GPU_REMOTE%:*}" ] && [ -n "${GPU_REMOTE##*:}" ]; }; then
       echo "  [OK]   GPU=remote ($GPU_REMOTE via xm2v-relay)"
     else
-      echo "  [FAIL] GPU=remote requires GPU_REMOTE=host:port" >&2
+      echo "  [FAIL] GPU=remote requires GPU_REMOTE=host:port or unix:/path" >&2
       ok=0
     fi
   elif [ "$eff_gpu" = "off" ]; then
@@ -437,6 +839,69 @@ check_host() {
 if [ "${1:-}" = "check" ]; then
   check_host
   exit $?
+fi
+
+if [ "${1:-}" = "drm-probe" ]; then
+  build_drm_kiosk
+  args=()
+  [ -n "$DRM_CARD" ] && args+=(--card "$DRM_CARD")
+  [ -n "$DRM_CONNECTOR" ] && args+=(--connector "$DRM_CONNECTOR")
+  [ -n "$DRM_MODE" ] && args+=(--mode "$DRM_MODE")
+  exec "$DRM_KIOSK_BIN" --probe "${args[@]}"
+fi
+
+if [ "${1:-}" = "drm-attach" ]; then
+  build_drm_kiosk
+  drm_in="$INPUT_IN"
+  [ -z "$_USER_INPUT_IN" ] && [ -w /dev/xnu-input ] && drm_in="/dev/xnu-input"
+  args=(--input "$drm_in")
+  [ -n "$DRM_CARD" ] && args+=(--card "$DRM_CARD")
+  [ -n "$DRM_CONNECTOR" ] && args+=(--connector "$DRM_CONNECTOR")
+  [ -n "$DRM_MODE" ] && args+=(--mode "$DRM_MODE")
+  [ "$DRM_REL_MOUSE" = "1" ] && args+=(--relative-mouse)
+  [ "$DRM_NATURAL_SCROLL" = "0" ] && args+=(--no-natural-scroll)
+  exec sudo "$DRM_KIOSK_BIN" "${args[@]}"
+fi
+
+if [ "${1:-}" = "disk-attach" ]; then
+  shift
+  build_extdisk
+  exec sudo "$EXTDISK_BIN" attach "$@"
+fi
+
+if [ "${1:-}" = "disk-detach" ]; then
+  build_extdisk
+  exec sudo "$EXTDISK_BIN" detach
+fi
+
+if [ "${1:-}" = "disk-status" ]; then
+  build_extdisk
+  exec sudo "$EXTDISK_BIN" status
+fi
+
+if [ "${1:-}" = "share-start" ]; then
+  shift
+  ro="$SHARE_RO"
+  if [ "${1:-}" = "--ro" ]; then
+    ro=1
+    shift
+  fi
+  target="${1:-$SHARE_DIR}"
+  [ -n "$target" ] || { echo "Usage: scripts/x86-boot.sh share-start [--ro] /path/to/dir" >&2; exit 2; }
+  [[ "$target" = /* ]] || target="$_CALLER_PWD/$target"
+  start_share_unit "$target" "$ro"
+  exit $?
+fi
+
+if [ "${1:-}" = "share-stop" ]; then
+  sudo systemctl stop xnu-shared 2>/dev/null || true
+  echo "share: stopped"
+  exit 0
+fi
+
+if [ "${1:-}" = "share-status" ]; then
+  systemctl status --no-pager xnu-shared || true
+  exit 0
 fi
 
 if [ "${1:-}" = "install-grub" ]; then
@@ -457,13 +922,16 @@ fi
 if [ "${1:-}" = "stop" ]; then
   if [ ! -d /sys/module/xnu ]; then
     gpu_stop
+    nmi_watchdog_back
     cpuidle_back
     irqs_back
     echo "no hosted x86_64 system is running"
     exit 0
   fi
-  if [ -w "$CONSOLE_IN" ]; then
-    printf 'sync; halt -q\n' >> "$CONSOLE_IN"
+  STOP_CONS="$CONSOLE_IN"
+  [ -w /dev/xnu-console ] && STOP_CONS="/dev/xnu-console"
+  if [ -w "$STOP_CONS" ]; then
+    printf 'sync; halt -q\n' >> "$STOP_CONS"
     for _ in $(seq 1 25); do
       pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break
       sleep 0.2
@@ -480,6 +948,7 @@ if [ "${1:-}" = "stop" ]; then
     e=$(sudo rmmod xnu 2>&1) || [ ! -d /sys/module/xnu ] || { echo "$e" >&2; exit 1; }
   fi
   gpu_stop
+  nmi_watchdog_back
   cpuidle_back
   irqs_back
   if [ -d /sys/bus/acpi/devices/APP0001:00 ] && [ ! -d /sys/module/applesmc ]; then
@@ -498,14 +967,11 @@ WAIT=0
 [ -r "$ROOTFS" ] || { echo "x86-boot: missing rootfs $ROOTFS" >&2; exit 1; }
 [ -z "$TRUSTCACHE" ] || [ -r "$TRUSTCACHE" ] || { echo "x86-boot: missing trustcache $TRUSTCACHE" >&2; exit 1; }
 
-# Warn if any required x86_64 host kernel cmdline flags are missing
-CMDLINE=$(cat /proc/cmdline)
-for opt in nokaslr no5lvl ibt=off pti=off; do
-  grep -qw "$opt" <<< "$CMDLINE" || {
-    echo "x86-boot: host Linux cmdline lacks '$opt' (run 'scripts/x86-boot.sh check' for GRUB setup)" >&2
-    exit 1
-  }
-done
+# Only 4-level paging is a hard architectural prerequisite (XNU x86_64 pmap is 4-level).
+if host_has_5lvl; then
+  echo "x86-boot: 5-level paging (LA57) is active; XNU x86_64 requires 4-level paging (boot with no5lvl)" >&2
+  exit 1
+fi
 
 KDIR=/lib/modules/$(uname -r)/build
 build_mod() {
@@ -535,17 +1001,22 @@ fi
 
 sudo dmesg -n "${CONLEVEL:-2}"
 
-# Load or reload fki.ko with the reserved memmap= carve-out
+# Load or reload fki.ko (use static memmap= carve-out if active, else dynamic alloc_contig_pages)
+FKI_CARVE_ARGS=""
+if host_has_memmap; then
+  FKI_CARVE_ARGS="carve_base=$CARVE_BASE carve_mb=$CARVE_MB"
+fi
 FKI_SHA=$(sha256sum fki-ko/fki.ko | awk '{print $1}')
-FKI_STAMP="$FKI_SHA:$CARVE_BASE:$CARVE_MB:${FKI_ARGS:-}"
+FKI_STAMP="$FKI_SHA:${FKI_CARVE_ARGS}:${FKI_ARGS:-}"
 if [ ! -d /sys/module/fki ] || [ "$(cat /run/xnu-x86-fki.stamp 2>/dev/null || true)" != "$FKI_STAMP" ]; then
   [ ! -d /sys/module/fki ] || sudo rmmod fki
-  sudo insmod fki-ko/fki.ko carve_base="$CARVE_BASE" carve_mb="$CARVE_MB" ${FKI_ARGS:-}
+  sudo insmod fki-ko/fki.ko $FKI_CARVE_ARGS ${FKI_ARGS:-}
   echo "$FKI_STAMP" | sudo tee /run/xnu-x86-fki.stamp >/dev/null
 fi
+nmi_watchdog_off
 
 if [ "$NET" != "off" ]; then
-  bash scripts/vm-net-up.sh
+  NET_BRIDGE="$NET_BRIDGE" bash scripts/vm-net-up.sh
 fi
 
 # Host communication files (world-readable FB / writable input so unprivileged xnu-viewer.py works)
@@ -553,6 +1024,7 @@ sudo truncate -s 0 "$CONSOLE_IN" "$INPUT_IN" "$FB_DUMP" /var/tmp/xnu-x86-insmod.
 sudo chmod 0666 "$CONSOLE_IN" "$INPUT_IN" /var/tmp/xnu-x86-insmod.log
 sudo chmod 0644 "$FB_DUMP"
 [ -f "$KEYSTORE" ] || sudo truncate -s 1M "$KEYSTORE"
+[ -f "$NVRAM" ] || sudo truncate -s 64K "$NVRAM"
 
 # Pre-flight HFS+ dirty-bit check so an abrupt reset never blocks macOS root mount.
 if [ -z "$ROOT_UUID" ] && [ "$FSCK_AUTO" = "1" ]; then
@@ -595,8 +1067,8 @@ done
 gpu_stop
 sudo systemctl reset-failed xnudrmd xnudrm-server 2>/dev/null || true
 EFF_GPU=$(resolve_gpu_mode)
-RELAY_HOST=""
-RELAY_PORT=""
+RELAY_ARGS=()
+ICD=""
 if [ "$EFF_GPU" = "local-vk" ]; then
   [ -x "$ROOT/gpu/xnu-m2v-remote/xm2v-server" ] || {
     echo "gpu: missing $ROOT/gpu/xnu-m2v-remote/xm2v-server" >&2
@@ -606,8 +1078,16 @@ if [ "$EFF_GPU" = "local-vk" ]; then
     echo "gpu: no host Vulkan ICD found (set VK_ICD=... or GPU=off)" >&2
     cpuidle_back; irqs_back; exit 1
   }
+  sudo mkdir -p "$M2V_CACHE_DIR"
+  if [ -n "$XM2V_SOCK" ] && [ "$XM2V_SOCK" != "tcp" ]; then
+    SRV_ADDR="unix:${XM2V_SOCK}"
+    RELAY_ARGS=("unix:${XM2V_SOCK}")
+  else
+    SRV_ADDR="127.0.0.1:${XM2V_PORT}"
+    RELAY_ARGS=("127.0.0.1" "$XM2V_PORT")
+  fi
   sudo systemd-run -q --unit xnudrm-server --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
-    "$ROOT/gpu/xnu-m2v-remote/xm2v-server" "127.0.0.1:${XM2V_PORT}" libvulkan.so.1 "$ICD"
+    "$ROOT/gpu/xnu-m2v-remote/xm2v-server" "$SRV_ADDR" libvulkan.so.1 "$ICD" "$M2V_CACHE_DIR"
   SRV_READY=0
   SRV_INV=$(systemctl show -p InvocationID --value xnudrm-server 2>/dev/null || true)
   for _ in $(seq 1 50); do
@@ -623,21 +1103,22 @@ if [ "$EFF_GPU" = "local-vk" ]; then
     echo "gpu: xm2v-server did not start (journalctl -u xnudrm-server)" >&2
     gpu_stop; cpuidle_back; irqs_back; exit 1
   fi
-  RELAY_HOST="127.0.0.1"
-  RELAY_PORT="$XM2V_PORT"
 elif [ "$EFF_GPU" = "remote" ]; then
-  : "${GPU_REMOTE:?GPU=remote needs GPU_REMOTE=host:port (the machine running xm2v-server)}"
-  RELAY_HOST="${GPU_REMOTE%:*}"
-  RELAY_PORT="${GPU_REMOTE##*:}"
+  : "${GPU_REMOTE:?GPU=remote needs GPU_REMOTE=host:port or unix:/path (the machine running xm2v-server)}"
+  if [[ "$GPU_REMOTE" == unix:* ]]; then
+    RELAY_ARGS=("$GPU_REMOTE")
+  else
+    RELAY_ARGS=("${GPU_REMOTE%:*}" "${GPU_REMOTE##*:}")
+  fi
 elif [ "$EFF_GPU" != "off" ]; then
   echo "x86-boot: unsupported GPU=$GPU (use auto, local-vk, remote, or off)" >&2
   cpuidle_back; irqs_back; exit 1
 fi
 
-if [ -n "$RELAY_HOST" ]; then
+if [ "${#RELAY_ARGS[@]}" -gt 0 ]; then
   [ -x "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" ] || bash gpu/xnu-m2v-remote/build.sh relay
   sudo systemd-run -q --unit xnudrmd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
-    "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" "$RELAY_HOST" "$RELAY_PORT"
+    "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" "${RELAY_ARGS[@]}"
   DRM_READY=0
   DRM_INV=$(systemctl show -p InvocationID --value xnudrmd 2>/dev/null || true)
   for _ in $(seq 1 50); do
@@ -654,7 +1135,7 @@ if [ -n "$RELAY_HOST" ]; then
     gpu_stop; cpuidle_back; irqs_back; exit 1
   fi
   if [ "$EFF_GPU" = "local-vk" ]; then
-    echo "gpu: local Vulkan Metal acceleration ready (ICD=$(basename "$ICD"), units: xnudrm-server + xnudrmd)"
+    echo "gpu: local Vulkan Metal acceleration ready ($SRV_ADDR, ICD=$(basename "$ICD"), cache=$M2V_CACHE_DIR, units: xnudrm-server + xnudrmd)"
   else
     echo "gpu: remote renderer $GPU_REMOTE (xm2v-relay: journalctl -u xnudrmd)"
   fi
@@ -670,30 +1151,145 @@ else
   DISK_ARGS="hostdisk=$ROOTFS hostdisk_rw=1"
   [ -n "$DATA_DISK" ] && DISK_ARGS="$DISK_ARGS disk=$DATA_DISK"
 fi
+resolve_display_geometry
+
 FB_ARGS=""
 if [ "$FB_WIDTH" -gt 0 ] && [ "$FB_HEIGHT" -gt 0 ]; then
-  FB_ARGS="fb_width=$FB_WIDTH fb_height=$FB_HEIGHT fb_dump=$FB_DUMP fb_dump_ms=$FB_DUMP_MS"
+  FB_SCALE_VAL=1
+  [ "$FB_HIDPI" = "1" ] && FB_SCALE_VAL=2
+  FB_ARGS="fb_width=$FB_WIDTH fb_height=$FB_HEIGHT fb_hz=$FB_HZ fb_scale=$FB_SCALE_VAL"
+  if [ "$FB_DUMP_MS" -gt 0 ] && [ -n "$FB_DUMP" ]; then
+    FB_ARGS="$FB_ARGS fb_dump=$FB_DUMP fb_dump_ms=$FB_DUMP_MS"
+  else
+    FB_ARGS="$FB_ARGS fb_dump_ms=0"
+  fi
+  BOOT_ARGS="$BOOT_ARGS xnu_fb_hz=$FB_HZ xnu_hidpi=$FB_HIDPI"
+  [ "$FB_MM_W" -gt 0 ] && [ "$FB_MM_H" -gt 0 ] && BOOT_ARGS="$BOOT_ARGS xnu_fb_mm_w=$FB_MM_W xnu_fb_mm_h=$FB_MM_H"
 fi
 
-# On genuine Intel Mac hardware (ACPI APP0001 Apple SMC at I/O 0x300..0x31f),
-# release Linux's applesmc driver while XNU runs so Apple's unmodified
-# AppleSMC.kext + Dont_Steal_Mac_OS_X.kext can talk directly to the physical SMC.
-if [ -d /sys/bus/acpi/devices/APP0001:00 ]; then
-  if [ -d /sys/module/applesmc ]; then
-    sudo modprobe -r applesmc 2>/dev/null || true
+# Apple SMC. Pre-T2 Macs expose the SMC command window at I/O ports
+# 0x300..0x31f. T2 Macs keep that window for events only and move the key
+# interface into an MMIO window (data 0x0000, key 0x0078, command 0x007f,
+# status 0x4005) that AppleSMC.kext drives directly when the firmware answers;
+# older T2 machines on later bridgeOS refuse the requests newer AppleSMC
+# issues, so the nub falls back to its own emulated SMC there.
+# XNU_SMC_MODE=auto picks MMIO on T2 and the port window elsewhere; hw forces
+# the port window, t2 forces the MMIO probe, fake forces the emulated SMC.
+# Without an APP0001 ACPI SMC device only fake does anything: the nub then
+# serves the v1 PMIO protocol from its own keystore instead of hardware.
+SMC_MODE=${XNU_SMC_MODE:-auto}
+case "$SMC_MODE" in
+  auto|hw|t2|fake) ;;
+  *)
+    echo "smc: unknown XNU_SMC_MODE=$SMC_MODE (auto|hw|t2|fake), using auto"
+    SMC_MODE=auto
+    ;;
+esac
+
+SMC_DEV=/sys/bus/acpi/devices/APP0001:00
+SMC_ARGS=""
+SMC_EFFECTIVE=none
+if [ -d "$SMC_DEV" ]; then
+  for smc_mod in applesmc t2smc; do
+    if [ -d "/sys/module/$smc_mod" ]; then
+      sudo modprobe -r "$smc_mod" 2>/dev/null || true
+    fi
+  done
+
+  SMC_MMIO=${XNU_SMC_MMIO:-}
+  if [ -z "$SMC_MMIO" ] && { [ "$SMC_MODE" = "auto" ] || [ "$SMC_MODE" = "t2" ]; }; then
+    SMC_MMIO=$(sudo python3 -c '
+import re, sys
+try:
+    text = open(sys.argv[1]).read()
+except OSError:
+    sys.exit(0)
+m = re.search(r"memory32fixed(.*)", text, re.I | re.S)
+if not m:
+    sys.exit(0)
+nums = [int(v, 16) for v in re.findall(r"0x([0-9a-fA-F]{4,16})", m.group(1))[:2]]
+if len(nums) < 2:
+    sys.exit(0)
+base, size = nums
+if size < 0x4000 and base >= 0x4000:
+    base, size = size, base
+if base and size >= 0x4006:
+    print("0x%x,0x%x" % (base, size))
+' "$SMC_DEV/resources" 2>/dev/null || true)
   fi
-  if [ ! -d /sys/module/applesmc ] && ! sudo grep -q '0300-031f : applesmc' /proc/ioports 2>/dev/null; then
-    BOOT_ARGS="$BOOT_ARGS xnu_hw_smc=1"
-    echo "smc: genuine Intel Mac hardware SMC (APP0001 @ 0x300..0x31f) exposed to AppleSMC.kext"
+
+  if [ "$SMC_MODE" = "auto" ]; then
+    if [ -n "$SMC_MMIO" ]; then
+      SMC_MODE=t2
+    else
+      # No MMIO window: a pre-T2 SMC still answers the legacy 0x304 status
+      # read, while a T2 one only serves events there and reads 0xff.
+      SMC_LEGACY_STATUS=$(sudo dd if=/dev/port bs=1 skip=$((0x304)) count=1 2>/dev/null | od -An -tu1 | tr -d '[:space:]' || true)
+      if [ "$SMC_LEGACY_STATUS" = "255" ]; then
+        SMC_MODE=t2
+      else
+        SMC_MODE=hw
+      fi
+    fi
   fi
+
+  SMC_ARGS=""
+  SMC_EFFECTIVE=none
+  case "$SMC_MODE" in
+    hw)
+      if [ -d /sys/module/applesmc ] || sudo grep -q '0300-031f : applesmc' /proc/ioports 2>/dev/null; then
+        echo "smc: Linux still owns ports 0x300..0x31f, AppleSMC gets no SMC"
+      else
+        SMC_ARGS="xnu_hw_smc=1"
+        SMC_EFFECTIVE="hw"
+        echo "smc: AppleSMC over the physical 0x300..0x31f port window"
+      fi
+      ;;
+    t2)
+      SMC_ARGS="xnu_hw_smc=2"
+      if [ -n "$SMC_MMIO" ]; then
+        SMC_ARGS="$SMC_ARGS xnu_hw_smc_mmio=$SMC_MMIO"
+      fi
+      SMC_EFFECTIVE="t2 ${SMC_MMIO:-unparsed}"
+      echo "smc: T2 SMC MMIO ${SMC_MMIO:-unparsed} exposed to AppleSMC (emulated fallback)"
+      ;;
+    fake)
+      SMC_ARGS="xnu_hw_smc=3"
+      SMC_EFFECTIVE="fake"
+      echo "smc: AppleSMC over the emulated SMC (no SMC hardware access)"
+      ;;
+  esac
+else
+  case "$SMC_MODE" in
+    fake)
+      SMC_ARGS="xnu_hw_smc=3"
+      SMC_EFFECTIVE="fake"
+      echo "smc: no APP0001 SMC device; AppleSMC over the emulated SMC"
+      ;;
+    auto) ;;
+    *)
+      echo "smc: no APP0001 SMC device, XNU_SMC_MODE=$SMC_MODE ignored"
+      ;;
+  esac
 fi
+if [ -n "$SMC_ARGS" ]; then
+  BOOT_ARGS="$BOOT_ARGS $SMC_ARGS"
+fi
+
+resolve_mac_identity
+resolve_gpu_identity "$ICD"
+ID_ARGS=(model="$MAC_MODEL" serial="$MAC_SERIAL")
+[ -n "$MAC_SYSTEM_ID" ] && ID_ARGS+=(system_id="$MAC_SYSTEM_ID")
+[ -n "$GPU_MODEL" ] && ID_ARGS+=(gpu_model="$GPU_MODEL")
+[ -n "$GPU_VENDOR" ] && [ "$GPU_VENDOR" != "0" ] && ID_ARGS+=(gpu_vendor="$GPU_VENDOR")
+[ -n "$GPU_VRAM_MB" ] && [ "$GPU_VRAM_MB" != "0" ] && ID_ARGS+=(gpu_vram_mb="$GPU_VRAM_MB")
 
 START=$(date +%s)
 sudo setsid nohup insmod xnu-ko/xnu.ko mode=4 image=xnu/kc-x86_64.bin \
   ram_mb="$RAM_MB" cpus="$CPUS" idle_max=0 \
   $DISK_ARGS $TC_ARG \
-  console_in="$CONSOLE_IN" input_in="$INPUT_IN" keystore="$KEYSTORE" \
-  $FB_ARGS \
+  console_in="$CONSOLE_IN" input_in="$INPUT_IN" keystore="$KEYSTORE" nvram="$NVRAM" \
+  "${ID_ARGS[@]}" $FB_ARGS \
   boot_args="$BOOT_ARGS" \
   $XNU_ARGS \
   > /var/tmp/xnu-x86-insmod.log 2>&1 < /dev/null &
@@ -709,13 +1305,79 @@ if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; the
     exit 1
   fi
 else
-  echo "hosted macOS 26.x (x86_64, $CPUS CPUs, ${RAM_MB} MiB, GPU=$EFF_GPU) booting:"
-  echo "  live desktop:   python3 tools/hosted/xnu-viewer.py --fb $FB_DUMP --input $INPUT_IN --width $FB_WIDTH --height $FB_HEIGHT"
-  echo "  console output: sudo journalctl -k -f -o cat | sed -un 's/^fki: xnu-cons] //p'"
-  echo "  console input:  echo '<cmd>' >> $CONSOLE_IN"
-  echo "  HID input:      python3 tools/hosted/xnu-input.py --file $INPUT_IN --screen ${FB_WIDTH}x${FB_HEIGHT} ..."
-  echo "  screenshot:     python3 tools/hosted/fb2png.py $FB_DUMP $FB_WIDTH $FB_HEIGHT screen.png"
-  echo "  stop:           scripts/x86-boot.sh stop"
+  if [ "$AUDIO" != "off" ]; then
+    if build_audiod 2>/dev/null; then
+      sudo systemctl stop xnu-audiod 2>/dev/null || true
+      sudo systemctl reset-failed xnu-audiod 2>/dev/null || true
+      AUD_ARGS=(--backend "$AUDIO_BACKEND")
+      [ -n "$ALSA_DEV" ] && AUD_ARGS+=(--alsa-dev "$ALSA_DEV")
+      AUD_ENV=()
+      [ -n "${PULSE_SERVER:-}" ] && AUD_ENV+=(-E "PULSE_SERVER=$PULSE_SERVER")
+      [ -n "${XDG_RUNTIME_DIR:-}" ] && AUD_ENV+=(-E "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
+      sudo systemd-run -q --unit xnu-audiod --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
+        "${AUD_ENV[@]}" "$AUDIOD_BIN" "${AUD_ARGS[@]}"
+      echo "audio: xnu-audiod ready (backend=$AUDIO_BACKEND, unit: xnu-audiod)"
+    elif [ "$AUDIO" = "on" ]; then
+      echo "x86-boot: AUDIO=on requested but xnu-audiod failed to build (need libpulse-dev + libasound2-dev)" >&2
+    fi
+  fi
+
+  if [ "$CLIPBOARD" != "off" ] && { [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; }; then
+    if build_clipd 2>/dev/null; then
+      sudo systemctl stop xnu-clipd 2>/dev/null || true
+      sudo systemctl reset-failed xnu-clipd 2>/dev/null || true
+      CLIP_ENV=()
+      [ -n "${WAYLAND_DISPLAY:-}" ] && CLIP_ENV+=(-E "WAYLAND_DISPLAY=$WAYLAND_DISPLAY")
+      [ -n "${DISPLAY:-}" ] && CLIP_ENV+=(-E "DISPLAY=$DISPLAY")
+      [ -n "${XDG_RUNTIME_DIR:-}" ] && CLIP_ENV+=(-E "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
+      [ -n "${XAUTHORITY:-}" ] && CLIP_ENV+=(-E "XAUTHORITY=$XAUTHORITY")
+      sudo systemd-run -q --unit xnu-clipd --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
+        "${CLIP_ENV[@]}" "$CLIPD_BIN"
+      echo "clipboard: xnu-clipd ready (unit: xnu-clipd)"
+    fi
+  fi
+
+  if [ -n "$SHARE_DIR" ]; then
+    start_share_unit "$SHARE_DIR" "$SHARE_RO"
+  fi
+
+  EFF_INPUT="$INPUT_IN"
+  [ -z "$_USER_INPUT_IN" ] && [ -e /dev/xnu-input ] && EFF_INPUT="/dev/xnu-input"
+  EFF_CONSOLE="$CONSOLE_IN"
+  [ -z "$_USER_CONSOLE_IN" ] && [ -e /dev/xnu-console ] && EFF_CONSOLE="/dev/xnu-console"
+  if [ "$DISPLAY_MODE" = "drm" ]; then
+    sudo systemctl stop xnu-drm-kiosk 2>/dev/null || true
+    sudo systemctl reset-failed xnu-drm-kiosk 2>/dev/null || true
+    DRM_ARGS=(--input "$EFF_INPUT")
+    [ -n "$DRM_CARD" ] && DRM_ARGS+=(--card "$DRM_CARD")
+    [ -n "$DRM_CONNECTOR" ] && DRM_ARGS+=(--connector "$DRM_CONNECTOR")
+    [ -n "$DRM_MODE" ] && DRM_ARGS+=(--mode "$DRM_MODE")
+    [ "$DRM_REL_MOUSE" = "1" ] && DRM_ARGS+=(--relative-mouse)
+    [ "$DRM_NATURAL_SCROLL" = "0" ] && DRM_ARGS+=(--no-natural-scroll)
+    sudo systemd-run -q --unit xnu-drm-kiosk --collect ${HOSTCPUS:+-p CPUAffinity="$HOSTCPUS"} \
+      "$DRM_KIOSK_BIN" "${DRM_ARGS[@]}"
+    echo "hosted macOS 26.x (x86_64, $CPUS CPUs, ${RAM_MB} MiB, GPU=$EFF_GPU, SMC=${SMC_EFFECTIVE:-none}, DRM ${FB_WIDTH}x${FB_HEIGHT}@${FB_HZ}Hz hidpi=$FB_HIDPI) booting:"
+    echo "  DRM kiosk unit: journalctl -u xnu-drm-kiosk (Ctrl+Alt+Backspace or Ctrl+Alt+F12 to exit fullscreen)"
+    echo "  re-attach DRM:  scripts/x86-boot.sh drm-attach"
+    echo "  console output: cat /dev/xnu-console  (or: sudo journalctl -k -f -o cat | sed -un 's/^fki: xnu-cons] //p')"
+    echo "  console input:  echo '<cmd>' > $EFF_CONSOLE"
+    echo "  stop:           scripts/x86-boot.sh stop"
+  else
+    EFF_FB="/dev/xnu-fb"
+    [ "$FB_DUMP_MS" -gt 0 ] && [ -n "$FB_DUMP" ] && EFF_FB="$FB_DUMP"
+    echo "hosted macOS 26.x (x86_64, $CPUS CPUs, ${RAM_MB} MiB, GPU=$EFF_GPU${GPU_MODEL:+ [$GPU_MODEL]}, SMC=${SMC_EFFECTIVE:-none}) booting:"
+    echo "  live desktop:   python3 tools/hosted/xnu-viewer.py --fb $EFF_FB --input $EFF_INPUT --width $FB_WIDTH --height $FB_HEIGHT"
+    echo "  DRM fullscreen: scripts/x86-boot.sh drm-attach"
+    echo "  console output: cat /dev/xnu-console  (or: sudo journalctl -k -f -o cat | sed -un 's/^fki: xnu-cons] //p')"
+    echo "  console input:  echo '<cmd>' > $EFF_CONSOLE"
+    echo "  HID input:      python3 tools/hosted/xnu-input.py --file $EFF_INPUT --screen ${FB_WIDTH}x${FB_HEIGHT} ..."
+    if [ "$EFF_FB" = "/dev/xnu-fb" ]; then
+      echo "  screenshot:     python3 tools/hosted/fb2png.py /dev/xnu-fb screen.png"
+    else
+      echo "  screenshot:     python3 tools/hosted/fb2png.py $EFF_FB $FB_WIDTH $FB_HEIGHT screen.png"
+    fi
+    echo "  stop:           scripts/x86-boot.sh stop"
+  fi
 fi
 
 [ "$WAIT" = 1 ] || exit 0
@@ -726,6 +1388,7 @@ collect() {
     sudo rmmod xnu 2>/dev/null || [ ! -d /sys/module/xnu ] || echo "xnu.ko did not unload" >&2
   fi
   gpu_stop
+  nmi_watchdog_back
   cpuidle_back
   irqs_back
   sudo mkdir -p "$LOGDIR"

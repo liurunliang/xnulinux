@@ -1,12 +1,10 @@
-Mount APFS Preboot volume at /System/Volumes/Preboot before launchd on x86_64
-
-When booting from a native APFS root volume on x86_64 (disk= + root_uuid=
-+ preboot_uuid=), mount /System/Volumes/Preboot from /chosen/preboot-uuid
-before launching PID 1 so dyld finds the OS/App cryptex shared caches,
-matching arm64 0003-linux64-boot-without-iboot.patch.
+# SPDX-License-Identifier: APSL-2.0
+# x86_64 hosted APFS root: mount container's paired Data, VM, and Preboot volumes
+# before launchd runs so dyld finds the OS/App cryptex shared cache and APFS ROSV
+# firmlinks resolve onto the writable Data volume.
 
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index ffe7ce0..a05da1b 100644
+index ffe7ce0..ab541fe 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -80,6 +80,7 @@
@@ -17,22 +15,37 @@ index ffe7ce0..a05da1b 100644
  #include <sys/filedesc.h>
  #include <sys/kernel.h>
  #include <sys/mount_internal.h>
-@@ -1005,6 +1006,22 @@ bsd_init(void)
+@@ -1005,6 +1006,37 @@ bsd_init(void)
  	}
  #endif /* DEVFS */
  
-+#if CONFIG_MOUNT_PREBOOTRECOVERY
++#if CONFIG_MOUNT_PREBOOTRECOVERY || CONFIG_ROSV_STARTUP || CONFIG_MOUNT_VM
 +	{
 +		/*
 +		 * LINUX64 (xnulinux): hosted APFS root without iBoot. Mount the container's
-+		 * Preboot volume at /System/Volumes/Preboot before launchd runs (matching
-+		 * arm64) so dyld finds the OS/App cryptex shared cache.
++		 * paired Data volume (when root belongs to an APFS System+Data Volume Group),
++		 * VM volume, and Preboot volume before launchd runs so dyld finds the OS/App
++		 * cryptex shared cache and APFS ROSV firmlinks resolve onto the Data volume.
 +		 */
 +		if (linux64_hook && rootvnode && strcmp(rootvnode->v_mount->mnt_vfsstat.f_fstypename, "apfs") == 0) {
++#if CONFIG_ROSV_STARTUP
++			char datapath[] = "/System/Volumes/Data"; /* !const because of internal casting */
++			int derr = kernel_mount("apfs", NULLVP, NULLVP, datapath, rootvnode->v_mount, 0, 0,
++			    KERNEL_MOUNT_DATAVOL, vfs_context_kernel());
++			printf("LINUX64: Data volume at %s: %d\n", datapath, derr);
++#endif
++#if CONFIG_MOUNT_VM
++			char vmpath[] = "/System/Volumes/VM"; /* !const because of internal casting */
++			int verr = kernel_mount("apfs", NULLVP, NULLVP, vmpath, rootvnode->v_mount, 0, MNT_DONTBROWSE,
++			    KERNEL_MOUNT_VMVOL, vfs_context_kernel());
++			printf("LINUX64: VM volume at %s: %d\n", vmpath, verr);
++#endif
++#if CONFIG_MOUNT_PREBOOTRECOVERY
 +			char prebootpath[] = "/System/Volumes/Preboot"; /* !const because of internal casting */
 +			int perr = kernel_mount("apfs", NULLVP, NULLVP, prebootpath, rootvnode->v_mount, 0, 0,
 +			    KERNEL_MOUNT_PREBOOTVOL, vfs_context_kernel());
 +			printf("LINUX64: Preboot volume at %s: %d\n", prebootpath, perr);
++#endif
 +		}
 +	}
 +#endif

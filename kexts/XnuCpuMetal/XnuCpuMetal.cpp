@@ -75,21 +75,46 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 	{
 		// the host GPU's name (the node's "model") and its PCI vendor
 		char name[64] = "XnuCpuMetal (lavapipe)";
-		OSData *m = OSDynamicCast(OSData, provider->getProperty("model"));
-		if (m && m->getLength() > 1 && m->getLength() <= sizeof(name)) {
-			memcpy(name, m->getBytesNoCopy(), m->getLength());
-			name[sizeof(name) - 1] = 0;
+		if (OSData *m = OSDynamicCast(OSData, provider->getProperty("model"))) {
+			size_t len = m->getLength();
+			if (len > 1) {
+				if (len >= sizeof(name)) len = sizeof(name) - 1;
+				memcpy(name, m->getBytesNoCopy(), len);
+				name[len] = 0;
+			}
+		} else if (OSString *ms = OSDynamicCast(OSString, provider->getProperty("model"))) {
+			if (ms->getLength() > 0)
+				strlcpy(name, ms->getCStringNoCopy(), sizeof(name));
 		}
 		setProperty("model", name);
-		uint32_t vendor = !strncmp(name, "NVIDIA", 6) ? 0x10de : !strncmp(name, "AMD", 3) ? 0x1002 :
-		    !strncmp(name, "Intel", 5) ? 0x8086 : !strncmp(name, "Apple", 5) ? 0x106b : 0;
+		uint32_t vendor = 0;
+		if (OSData *vd = OSDynamicCast(OSData, provider->getProperty("vendor-id"))) {
+			if (vd->getLength() >= sizeof(vendor))
+				memcpy(&vendor, vd->getBytesNoCopy(), sizeof(vendor));
+		}
+		if (!vendor) {
+			auto hasSub = [](const char *hay, const char *ndl) -> bool {
+				size_t nl = strlen(ndl);
+				for (const char *p = hay; *p; p++)
+					if (!strncmp(p, ndl, nl)) return true;
+				return false;
+			};
+			if (!strncmp(name, "NVIDIA", 6) || hasSub(name, "GeForce") || hasSub(name, "Quadro") ||
+			    hasSub(name, "RTX") || hasSub(name, "GTX"))
+				vendor = 0x10de;
+			else if (!strncmp(name, "AMD", 3) || hasSub(name, "Radeon"))
+				vendor = 0x1002;
+			else if (!strncmp(name, "Intel", 5) || hasSub(name, "UHD") || hasSub(name, "Iris") || hasSub(name, "Arc"))
+				vendor = 0x8086;
+			else if (!strncmp(name, "Apple", 5))
+				vendor = 0x106b;
+		}
 		if (vendor) setProperty("vendor-id", &vendor, sizeof(vendor));
+		setProperty("IOUserClientClass", "AGXDeviceUserClient");
+		registerService();
+		IOLog("xnucpumetal: Metal accelerator published on %s (%s, vendor=0x%04x)\n",
+		      provider->getName(), name, static_cast<unsigned>(vendor));
 	}
-	// The GPU bridge's user client (kexts/XnuDrm) hangs off this service: the sandbox's system-graphics rules let
-	// processes that draw open user clients of an IOAccelerator ((iokit-connection "IOAccelerator")), whatever their class.
-	setProperty("IOUserClientClass", "AGXDeviceUserClient");
-	registerService();
-	IOLog("xnucpumetal: Metal accelerator published on %s\n", provider->getName());
 	return true;
 }
 

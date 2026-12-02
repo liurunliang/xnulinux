@@ -66,6 +66,8 @@
 
 #define MSR_LSTAR_NUM		0xc0000082
 #define MSR_KGSBASE_NUM		0xc0000102
+#define MSR_IA32_S_CET_NUM	0x000006a2
+#define CET_ENDBR_EN_BIT	4
 
 /*
  * void fki_run_on_stack(void (*fn)(void *), void *arg, void *top)
@@ -389,6 +391,7 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	shlq	$32, %rdx
 	orq	%rdx, %rax			/* %rax = Linux IDT handler VA */
 
+	/* Outer Ring 0 return frame: Linux's IDT handler iretqs right back to .Ldone_return. */
 	movq	%rsp, %rcx
 	pushq	CTX_KERN_DS(%r12)		/* SS = __KERNEL_DS */
 	pushq	%rcx				/* RSP = host_rsp */
@@ -396,8 +399,15 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	pushq	CTX_KERN_CS(%r12)		/* CS = __KERNEL_CS */
 	leaq	.Ldone_return(%rip), %rdx
 	pushq	%rdx				/* RIP = .Ldone_return */
-	ANNOTATE_RETPOLINE_SAFE
-	jmp	*%rax
+	/* Inner iretq frame targeting Linux's IDT handler VA (%rax): avoids an
+	 * indirect jmp *%rax into a non-ENDBR IDT entry when Kernel IBT is active. */
+	movq	%rsp, %rcx
+	pushq	CTX_KERN_DS(%r12)		/* SS = __KERNEL_DS */
+	pushq	%rcx				/* RSP -> outer frame */
+	pushq	$0x2				/* RFLAGS (IF=0, DF=0, AC=0) */
+	pushq	CTX_KERN_CS(%r12)		/* CS = __KERNEL_CS */
+	pushq	%rax				/* RIP = Linux IDT handler VA */
+	iretq
 
 .Ldone_return:
 	addq	$8, %rsp			/* undo 16-byte stack alignment pad */
@@ -435,15 +445,33 @@ SYM_CODE_START(fki_x86_idt_stubs)
 SYM_CODE_END(fki_x86_idt_stubs)
 
 /*
- * Fast, register-preserving IDTR switches used by xnu.ko world_x86_64.S on
- * TO_XNU_STATE / TO_LINUX_STATE so XNU Ring 0 #PF/#GP traps route directly to
- * XNU's own vm_fault/recover_table handler while Linux always runs on its own IDT.
+ * Fast, register-preserving IDTR + CET Kernel IBT switches used by xnu.ko
+ * world_x86_64.S on TO_XNU_STATE / TO_LINUX_STATE:
+ *  - Switches IDTR when Ring 0 #PF/#GP trap hooks are armed.
+ *  - Temporarily clears MSR_IA32_S_CET.ENDBR_EN while foreign XNU Ring 0 code
+ *    runs (Apple Mach-O binaries lack endbr64) and restores Linux's S_CET on
+ *    every transition back to Linux.
  */
 SYM_FUNC_START(fki_x86_kern_idt_load)
 	cmpl	$0, fki_x86_kern_idt_armed(%rip)
 	jz	1f
 	lidt	fki_x86_kern_idtr(%rip)
 1:
+	cmpl	$0, fki_x86_ibt_active(%rip)
+	jz	2f
+	pushq	%rax
+	pushq	%rcx
+	pushq	%rdx
+	movq	fki_x86_linux_s_cet(%rip), %rax
+	andq	$~CET_ENDBR_EN_BIT, %rax
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	movl	$MSR_IA32_S_CET_NUM, %ecx
+	wrmsr
+	popq	%rdx
+	popq	%rcx
+	popq	%rax
+2:
 	RET
 SYM_FUNC_END(fki_x86_kern_idt_load)
 
@@ -452,6 +480,20 @@ SYM_FUNC_START(fki_x86_linux_idt_load)
 	jz	1f
 	lidt	fki_x86_linux_idtr(%rip)
 1:
+	cmpl	$0, fki_x86_ibt_active(%rip)
+	jz	2f
+	pushq	%rax
+	pushq	%rcx
+	pushq	%rdx
+	movq	fki_x86_linux_s_cet(%rip), %rax
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	movl	$MSR_IA32_S_CET_NUM, %ecx
+	wrmsr
+	popq	%rdx
+	popq	%rcx
+	popq	%rax
+2:
 	RET
 SYM_FUNC_END(fki_x86_linux_idt_load)
 
