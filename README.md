@@ -111,6 +111,7 @@ Working across both **arm64** and **x86_64** Linux setups:
     shared folder** (`SHARE_DIR` / `xnu-shared.py`), **bidirectional clipboard** (`XnuClipboard`), **HID media keys,
     relative mouse & multi-touch trackpad gestures**, **persistent NVRAM**, **APFS UUID auto-probing**, and **optional
     L2 LAN bridge** (`NET_BRIDGE=br0`).
+  - **Strict AMFI, Tight SIP & Native Split APFS Volume Group**: locally built guest Mach-O binaries are ad-hoc signed and merged into the v2 Static TrustCache (`scripts/x86-trustcache.py` + `0015-linux64-x86_64-static-trustcache-platform.patch`), running real `AppleMobileFileIntegrity.kext` + Library Validation with **no `amfi_get_out_of_my_way=1`** (`AMFI=on` default). `scripts/x86-mk-apfs.py` builds a native Apple **Read-Only System + Read-Write Data APFS Volume Group** with all 19 native APFS firmlinks (`/usr/share/firmlinks`), `Preboot`, and `VM`, booting with **tight SIP (`lp-sip0=2048` / `0x800`)** — SIP filesystem protection and AMFI Launch Constraints engaged.
   - On genuine Intel Macs (verified end-to-end on `Macmini7,1`, with T2 MMIO SMC support in `XnuSmcNub`), unmodified
     `AppleSMC.kext` and `Dont_Steal_Mac_OS_X.kext` attach directly to physical SMC hardware, booting a native APFS
     rootfs with real DMI/SMBIOS identity straight into Apple's unmodified `loginwindow`, `WindowServer`, `Dock`, and
@@ -120,8 +121,9 @@ Working across both **arm64** and **x86_64** Linux setups:
 Shipping it as a hosted service (what is distributed, what a user installs to run Apple's macOS) is in
 [`docs/hosted-service.md`](docs/hosted-service.md).
 
-What is still a stopgap is listed in [`docs/production.md`](docs/production.md). Notably: the OS cryptex is merged into
-the system volume, AMFI is patched and SIP relaxed, and memory access is slower than a native VM (4K pages vs 16K).
+What is still a stopgap is listed in [`docs/production.md`](docs/production.md). Notably: on arm64, the OS cryptex is merged into
+the system volume, AMFI is patched and SIP relaxed, and memory access is slower than a native VM (4K pages vs 16K); on x86_64,
+strict AMFI (`AMFI=on`), tight SIP (`lp-sip0=0x800`), and native split RO System + RW Data APFS Volume Groups are now implemented.
 
 ## Requirements
 

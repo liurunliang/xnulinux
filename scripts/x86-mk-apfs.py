@@ -514,8 +514,9 @@ if [ -d /System/Volumes/Preboot/Cryptexes ]; then
   /usr/bin/ditto /System/Volumes/Preboot /Volumes/XnuPreboot || echo "  note: ditto Preboot exited $?"
 fi
 
-# Mark dyld shared cache and core immutable System roots SF_RESTRICTED so strict SIP
-# (lp-sip0=2048, CSR_ALLOW_UNRESTRICTED_FS=0) permits shared_region_map_and_slide_2_np().
+# Mark dyld shared cache, System LaunchDaemons/xpc, and core immutable OS roots SF_RESTRICTED
+# so strict SIP (lp-sip0=2048, CSR_ALLOW_UNRESTRICTED_FS=0) permits shared_region mapping
+# and launchd classifies /System/Library/LaunchDaemons with launch-type=1 (AMFI launch constraints).
 /usr/bin/chflags restricted "$SYS/System" "$SYS/bin" "$SYS/sbin" "$SYS/usr" 2>/dev/null || true
 if [ -d "$SYS/System/Library/dyld" ]; then
   /usr/bin/chflags restricted "$SYS/System/Library/dyld" "$SYS/System/Library/dyld/"* || { echo "APFS_BUILD_FAILED chflags_sys_dyld"; /sbin/halt -q; exit 1; }
@@ -523,6 +524,11 @@ fi
 if [ -d /Volumes/XnuPreboot/Cryptexes/OS/System/Library/dyld ]; then
   /usr/bin/chflags restricted /Volumes/XnuPreboot/Cryptexes/OS/System/Library/dyld /Volumes/XnuPreboot/Cryptexes/OS/System/Library/dyld/* || { echo "APFS_BUILD_FAILED chflags_preboot_dyld"; /sbin/halt -q; exit 1; }
 fi
+for _rd in "$SYS/System/Library/LaunchDaemons" "$SYS/System/Library/LaunchAgents" \
+           "$SYS/System/Library/xpc" "$SYS/System/Library/Sandbox" \
+           "$SYS/usr/libexec" "$SYS/usr/sbin" "$SYS/usr/bin" "$SYS/sbin" "$SYS/bin"; do
+  [ -d "$_rd" ] && /usr/bin/chflags -R restricted "$_rd" 2>/dev/null || true
+done
 
 for req in "$SYS/sbin/launchd" "$SYS/System/Library/CoreServices/SystemVersion.plist" "$SYS/usr/bin/ditto" "$SYS/bin/sh" "$DAT/private/var/db/com.apple.xpc.launchd/disabled.plist"; do
   if [ ! -e "$req" ]; then
@@ -830,12 +836,12 @@ insmod /lib/modules/fki.ko {fki_params} || poweroff -f
     sleep 1
   done
   _t=0
-  while [ "$_t" -lt 35 ]; do
-    dmesg | grep -qE 'sh-3\\.2#|com\\.xnulinux\\.console|loginwindow|To boot the system:' && break
+  while [ "$_t" -lt 200 ]; do
+    dmesg | grep -qE 'xnulinux#|sh-3\\.2#|com\\.xnulinux\\.console|loginwindow' && break
     sleep 1
     _t=$((_t + 1))
   done
-  sleep 3
+  sleep 2
   while IFS= read -r line; do
     printf '%s\\n' "$line" > /dev/xnu-console
     sleep 0.1
@@ -860,7 +866,7 @@ poweroff -f
     initrd = vwork / "initramfs.cpio.gz"
     subprocess.run(["bash", "-c", f"cd '{initdir}' && find . | cpio -o -H newc --quiet | gzip -1 > '{initrd}'"], check=True)
 
-    qemu_mem = max(8192, ram_mb + 6144)
+    qemu_mem = max(9216, ram_mb + 6144)
     qemu_cmd = [
         "qemu-system-x86_64",
         "-accel", "kvm",
@@ -909,7 +915,7 @@ poweroff -f
                         rosv_results[key] = "OK"
                     elif f"xnu-cons] {key}=FAIL" in line:
                         rosv_results[key] = "FAIL"
-            proc.wait(timeout=150)
+            proc.wait(timeout=300)
         except subprocess.TimeoutExpired:
             proc.kill()
             raise SystemExit(f"x86-mk-apfs: APFS verify-boot timed out (see {vlog})")
@@ -1010,7 +1016,7 @@ def main() -> None:
         args.work, args.kc, args.trustcache, guest_script, args.carve_base, args.carve_mb, args.ram_mb, args.cpus
     )
 
-    qemu_mem = max(8192, args.ram_mb + 6144)
+    qemu_mem = max(9216, args.ram_mb + 6144)
     qemu_cmd = [
         "qemu-system-x86_64",
         "-accel", "kvm",
