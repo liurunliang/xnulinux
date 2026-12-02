@@ -17,7 +17,7 @@ What the PoC did to get each step running, and what replaces it. Ordered by what
 | Now | Replace with |
 |---|---|
 | Done: `linux64_abi.h` shared by both sides: named calls (`enum linux64_call`), one request struct per call, `LINUX64_ABI_VERSION`; xnu.ko logs a call it does not know and goes on | Check the version at load (XNU exports it) |
-| Console input, input events, framebuffer: host files appended to or dumped on a timer (`console_in=`, `input_in=`, `fb_dump=`) | Character devices from fki.ko (`/dev/xnu/console`, `/dev/xnu/input`, `/dev/xnu/fb` with mmap), so a host program talks to them like any device |
+| Done: console input is a character device from fki.ko (`/dev/xnu-chan0`, FKI v5 byte channel 0; x86_64 also exposes `/dev/xnu-{console,input,fb,audio,clip,extdisk}`), which a host program talks to like any device. On arm64, input events and the framebuffer are still host files (`input_in=`, `fb_dump=`) | Character devices for arm64 input/framebuffer too (framebuffer with mmap) |
 | Module parameters from bring-up (`mode`, `kmax`, `idle_max`, `ramdisk`, `hostdisk`; `stop` is gone, `kmax`/`idle_max` default to no limit) | Drop the rest; the run ends when XNU halts |
 
 ## 3. Boot and the system disk

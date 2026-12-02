@@ -7,14 +7,16 @@
 #   $T/bin     first in PATH. `stub NAME <<'EOF' ... EOF` puts a stand-in for a command there (bash; "$@" are the
 #              caller's arguments, $T and $VM are set); each call of one is a line "NAME ARGUMENTS" in $T/calls
 #   $VM        the stand-in VM or host: stub_ssh makes `ssh [OPTIONS] HOST COMMAND` run COMMAND there, its /var/tmp
-#              being $VM/var/tmp and $T/vmbin first in its PATH (`vmstub NAME <<'EOF' ... EOF`)
+#              being $VM/var/tmp, its /dev/xnu-chanN the file $VM/dev/xnu-chanN (what was written to the channel), and
+#              $T/vmbin first in its PATH (`vmstub NAME <<'EOF' ... EOF`)
 #   check 'what must hold' COMMAND...    one check; `finish` prints the count and ends the test with its status
 # Written for /bin/bash as macOS has it (3.2) as well as Linux's.
 set -u
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 T=$(mktemp -d) && T=$(cd "$T" && pwd -P) && [ -n "$T" ] || { echo "tests/scripts/lib.sh: no temporary directory" >&2; exit 1; }
 VM=$T/vm; HOME=$T/home; PATH=$T/bin:$PATH; export HOME PATH
-mkdir -p "$T/bin" "$T/vmbin" "$VM/var/tmp" "$HOME"; : > "$T/calls"
+unset BASH_ENV	# a host's own startup file would be read by every stand-in, and may put directories before $T/bin in PATH
+mkdir -p "$T/bin" "$T/vmbin" "$VM/var/tmp" "$VM/dev" "$HOME"; : > "$T/calls"
 trap 'pkill -f "$T/" 2>/dev/null; rm -rf "$T"' EXIT
 CHECKS=0; FAILED=0
 
@@ -27,7 +29,8 @@ stub_ssh() {
   stub ssh <<'EOF'
 while [ $# -gt 0 ]; do case $1 in -[oipF]) shift 2;; -*) shift;; *) break;; esac; done
 shift	# the host
-cd "$VM" && PATH=$T/vmbin:$PATH exec /bin/bash -c "${*//\/var\/tmp\//$VM/var/tmp/}"
+c=${*//\/var\/tmp\//$VM/var/tmp/}
+cd "$VM" && PATH=$T/vmbin:$PATH exec /bin/bash -c "${c//\/dev\/xnu-chan/$VM/dev/xnu-chan}"
 EOF
 }
 sandbox_repo() {	# sandbox_repo [PATH...]: $T/repo with scripts/ and the paths named, as the repository has them

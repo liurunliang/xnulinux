@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 /*
- * Foreign kernel interface (FKI), version 3.
+ * Foreign kernel interface (FKI), version 5.
  *
  * The only interface between Linux and a foreign-kernel module. It is
  * semantic and shaped like a hypervisor interface: plain integer types and
@@ -10,7 +10,7 @@
 #ifndef _LINUX_FKI_H
 #define _LINUX_FKI_H
 
-#define FKI_VERSION 3
+#define FKI_VERSION 5
 
 #ifndef __KERNEL__
 #include <stdint.h>
@@ -203,6 +203,11 @@ fki_u64 fki_phys_peek(fki_u64 pa);
  */
 void *fki_file_open(const char *path, int writable, fki_u64 *size);
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
+/*
+ * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
+ * fki_file_rw. 0 or a negative errno (an I/O error of an earlier write-back included).
+ */
+long fki_file_sync(void *file);
 void fki_file_close(void *file);
 /* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);
@@ -211,6 +216,54 @@ long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off
  * reply (at most max bytes). Returns the reply's length or a negative errno (-ETIMEDOUT: no service answered).
  */
 long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
+/*
+ * Byte channels to Linux user processes: FKI_CHANNELS of them, numbered from 0. Each is a ring of bytes each way between
+ * the foreign kernel's end and a character device (/dev/xnu-chan0, /dev/xnu-chan1: read, write and poll, blocking or
+ * not; one open at a time, another is refused with -EBUSY).
+ *
+ * An end that opens has nothing to read: what was written to it before is dropped. Bytes written to an end that is not
+ * open are refused (-EPIPE). A stream is two ends open together, and it is over when one of them closes: the other
+ * reads what was written before the close and then the end of the stream (the device: 0 bytes and EPOLLHUP; the foreign
+ * kernel: FKI_CHAN_HUP), and its writes are refused (-EPIPE), until it closes and opens again itself. That holds
+ * whoever opens the closed end meanwhile: the new opener's writes find no room until then, so no byte of one stream is
+ * read in another, and a reader that comes late still reads where its stream ended. Until the other end has been open
+ * at all there is no end of the stream, only nothing to read yet.
+ *
+ * The foreign kernel's calls never wait: they move what fits now. From inside fki_enter() or ordinary Linux context, on
+ * any CPU; the foreign kernel has one reader and one writer in a channel at a time.
+ */
+#define FKI_CHANNELS 2
+#define FKI_CHAN_OPEN (1U << 0)	/* the device is open */
+#define FKI_CHAN_HUP  (1U << 1)	/* this end's stream is over: the device, open with it, has closed (and may be open again) */
+/* The foreign kernel's end: 0, -EBUSY when it is open already, -ENODEV when there is no such channel. */
+int fki_chan_open(unsigned int chan);
+void fki_chan_close(unsigned int chan);
+/*
+ * The foreign kernel's end, open, closes and opens in one step: what it has not read is dropped and a stream that was
+ * over for it is behind it, without the device finding this end closed in between (a process waiting to write to it
+ * would be refused there). For an end that stays open across the device's openers, when it has read the end of a
+ * stream. 0, -EBADF when the end is not open.
+ */
+int fki_chan_reopen(unsigned int chan);
+/* Bytes moved: fewer than len when no more wait (read) or fit (write), 0 when none; or a negative errno. */
+long fki_chan_read(unsigned int chan, void *buf, unsigned long len);
+long fki_chan_write(unsigned int chan, const void *buf, unsigned long len);
+/*
+ * FKI_CHAN_* bits; into *in the bytes that wait to be read, into *out the room to write (0 while a write would not go:
+ * the device is not open, or this end's stream or the device's previous one is over and not left yet).
+ */
+unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long *out);
+/*
+ * Host events: what happens on the host's side of something the foreign kernel may be waiting on. FKI_EVENT_CHAN(n):
+ * channel n's device opened or closed, wrote to an empty ring or read from a full one (the foreign end being open).
+ * Raising one makes the foreign kernel's first CPU look, as fki_kick_cpu() does, and fki_idle_until() on that CPU does
+ * not sleep while one is pending. fki_events() returns the pending events and clears them: the foreign kernel asks on
+ * that CPU when a call of fki's that let Linux run returns (idle, yield, file I/O, a host call), since what raised an
+ * event may have run right there. An event says where to look, not what is there: one may come with nothing new
+ * behind it.
+ */
+#define FKI_EVENT_CHAN(n) (1U << (n))
+unsigned int fki_events(void);
 #ifdef __cplusplus
 }
 #endif

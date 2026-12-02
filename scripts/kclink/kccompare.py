@@ -6,6 +6,7 @@ each entry's segments with pointers taken out, and their prelink info. For check
     kccompare.py A B
 
 Its exit status is 1 when they differ."""
+import itertools
 import plistlib
 import struct
 import sys
@@ -33,9 +34,13 @@ def main():
     bufb, imgb, hdrb, fxb, eb, ib = B
     print(f'header {hdra:#x} / {hdrb:#x}; {len(fxa)} / {len(fxb)} pointers; {len(ea)} / {len(eb)} entries')
     problems = 0                # everything said below is a difference and counts as one
-    for sa, sb in zip(imga.segments, imgb.segments):
-        if (sa.name, sa.vmaddr, sa.vmsize) != (sb.name, sb.vmaddr, sb.vmsize):
-            print(f'  segment {sa.name} {sa.vmaddr:#x}+{sa.vmsize:#x} / {sb.name} {sb.vmaddr:#x}+{sb.vmsize:#x}')
+    def seg(s):
+        return 'none' if s is None else f'{s.name} {s.vmaddr:#x}+{s.vmsize:#x}'
+
+    # (longest, not zip: a segment that only one of them has is a difference too)
+    for sa, sb in itertools.zip_longest(imga.segments, imgb.segments):
+        if seg(sa) != seg(sb):
+            print(f'  segment {seg(sa)} / {seg(sb)}')
             problems += 1
     only = set(ea) ^ set(eb)
     if only:

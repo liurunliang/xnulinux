@@ -1,0 +1,29 @@
+diff --git a/crates/metal2vulkan/src/lower/dispatch.rs b/crates/metal2vulkan/src/lower/dispatch.rs
+index bf19a2b..6523d67 100644
+--- a/crates/metal2vulkan/src/lower/dispatch.rs
++++ b/crates/metal2vulkan/src/lower/dispatch.rs
+@@ -1665,17 +1665,20 @@ impl KernelDecl {
+             Ok(ArmEnd::FallThrough(vec![x, y, z_lo, inside]))
+         });
+         // Any other workgroup: whether every invocation's index fits in 32 bits, `a = nx·ny`,
+-        // `b = a·nz`, `c = b·N` in 64 bits, each at most 2^32. While `a` and `b` are, the next
+-        // product cannot wrap (`nz`, `N` < 2^32); a product past a failed test is not read.
++        // `b = a·nz`, `c = b·N` in 64 bits, each at most 2^32. While `a` is, the next product
++        // cannot wrap (`nz` < 2^32); `b` past a failed test is not read. `c <= 2^32` is asked as
++        // `b <= 2^32 / N` (`N` is not 0), the same answer without the product: NVIDIA's compiler
++        // (580.178.04 on a GB10) ends the process at `vkCreateComputePipelines` on the product's
++        // comparison where `N`, a specialization constant, is a power of two above 1.
+         let rest: ArmFn<'_, ()> = Box::new(move |fb, _| {
+             let w = |fb: &mut FunctionBuilder<'_>, v: SValue| fb.convert(ConvOp::UConvert, v, u64_);
+             let (nx64, ny64, nz64) = (w(fb, nx)?, w(fb, ny)?, w(fb, nz)?);
+             let a = fb.binary(BinOp::IMul, nx64, ny64)?;
+             let b = fb.binary(BinOp::IMul, a, nz64)?;
+-            let c = fb.binary(BinOp::IMul, b, n64)?;
++            let room = fb.binary(BinOp::UDiv, limit, n64)?;
+             let fa = fb.binary(BinOp::ULessThanEqual, a, limit)?;
+             let fbb = fb.binary(BinOp::ULessThanEqual, b, limit)?;
+-            let fc = fb.binary(BinOp::ULessThanEqual, c, limit)?;
++            let fc = fb.binary(BinOp::ULessThanEqual, b, room)?;
+             let fits = fb.binary(BinOp::LogicalAnd, fa, fbb)?;
+             let fits = fb.binary(BinOp::LogicalAnd, fits, fc)?;
+             let merged = fb.if_(&mut (), fits, narrow, Some(wide))?.0;

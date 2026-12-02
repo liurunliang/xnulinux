@@ -44,7 +44,10 @@ typedef struct Xm2vTextureDesc {
     uint64_t array_length;
     uint64_t resource_options;
     uint64_t usage;
+    uint32_t swizzle;   /* MTLTextureSwizzleChannels: a byte each, red lowest; XM2V_SWIZZLE_DEFAULT is each from itself */
 } Xm2vTextureDesc;
+
+#define XM2V_SWIZZLE_DEFAULT 0x05040302u
 
 typedef struct Xm2vColorAttachmentDesc {
     uint64_t pixel_format;
@@ -81,6 +84,10 @@ typedef struct Xm2vRenderPipelineDesc {
     uint64_t depth_attachment_pixel_format;
     uint64_t stencil_attachment_pixel_format;
     uint64_t sample_count;
+    bool alpha_to_coverage;
+    bool alpha_to_one;
+    bool rasterization_enabled;
+    uint64_t input_primitive_topology;
     Xm2vFunction *const *vertex_linked_functions;
     uint32_t vertex_linked_function_count;
     Xm2vFunction *const *vertex_private_linked_functions;
@@ -95,27 +102,45 @@ typedef struct Xm2vRenderPipelineDesc {
     uint32_t vertex_layout_count;
 } Xm2vRenderPipelineDesc;
 
-typedef struct Xm2vRenderPassColorAttachment {
+/* One attachment of a render pass: its texture, what it resolves into, and its actions */
+typedef struct Xm2vRenderPassAttachment {
     Xm2vTexture *texture;
     uint64_t level;
     uint64_t slice;
+    uint64_t depth_plane;
+    Xm2vTexture *resolve_texture;
+    uint64_t resolve_level;
+    uint64_t resolve_slice;
+    uint64_t resolve_depth_plane;
     uint64_t load_action;
     uint64_t store_action;
+    uint64_t store_action_options;
+} Xm2vRenderPassAttachment;
+
+typedef struct Xm2vRenderPassColorAttachment {
+    Xm2vRenderPassAttachment at;
     double clear_r, clear_g, clear_b, clear_a;
 } Xm2vRenderPassColorAttachment;
 
 typedef struct Xm2vRenderPassDesc {
     uint32_t color_attachment_count;
     Xm2vRenderPassColorAttachment color_attachments[8];
-    Xm2vTexture *depth_texture;
-    uint64_t depth_load_action;
-    uint64_t depth_store_action;
+    Xm2vRenderPassAttachment depth;
     double clear_depth;
-    Xm2vTexture *stencil_texture;
-    uint64_t stencil_load_action;
-    uint64_t stencil_store_action;
+    uint64_t depth_resolve_filter;
+    Xm2vRenderPassAttachment stencil;
     uint32_t clear_stencil;
+    uint64_t stencil_resolve_filter;
+    Xm2vBuffer *visibility_result_buffer;
+    uint64_t render_target_array_length;
+    uint64_t render_target_width;
+    uint64_t render_target_height;
+    uint64_t default_raster_sample_count;
 } Xm2vRenderPassDesc;
+
+/* MTLViewport and MTLScissorRect, as Metal lays them out */
+typedef struct Xm2vViewport { double x, y, w, h, znear, zfar; } Xm2vViewport;
+typedef struct Xm2vScissorRect { uint64_t x, y, w, h; } Xm2vScissorRect;
 
 typedef struct Xm2vSamplerDesc {
     uint64_t min_filter;
@@ -152,9 +177,11 @@ typedef struct Xm2vDepthStencilDesc {
 const char *xm2v_last_error(void);
 
 /* Device */
+/* cache_dir: the directory of the shader cache; NULL or "" for none, the shaders then kept in memory alone */
 Xm2vDevice *xm2v_device_open(const char *loader_path, const char *icd_json_path, const char *cache_dir);
 Xm2vDevice *xm2v_device_open_direct(const char *loader_path, void *direct_driver_pfn,
                                     const char *icd_json_path, const char *cache_dir);
+bool xm2v_device_supports_texture_sample_count(const Xm2vDevice *dev, uint64_t count);
 void xm2v_device_release(Xm2vDevice *dev);
 size_t xm2v_device_name(const Xm2vDevice *dev, char *out, size_t size);
 uint64_t xm2v_device_max_buffer_length(const Xm2vDevice *dev);
@@ -194,6 +221,9 @@ Xm2vTexture *xm2v_texture_new(Xm2vDevice *dev, const Xm2vTextureDesc *desc);
 Xm2vTexture *xm2v_texture_new_view(Xm2vTexture *tex, uint64_t pixel_format, uint64_t texture_type,
                                    uint64_t level_start, uint64_t level_len,
                                    uint64_t slice_start, uint64_t slice_len);
+Xm2vTexture *xm2v_texture_new_view_with_swizzle(Xm2vTexture *tex, uint64_t pixel_format, uint64_t texture_type,
+                                                uint64_t level_start, uint64_t level_len,
+                                                uint64_t slice_start, uint64_t slice_len, uint32_t swizzle);
 void xm2v_texture_release(Xm2vTexture *tex);
 uint64_t xm2v_texture_gpu_resource_id(const Xm2vTexture *tex);
 bool xm2v_texture_replace_region(const Xm2vTexture *tex,
@@ -300,6 +330,8 @@ bool xm2v_compute_encoder_use_texture(Xm2vComputeEncoder *enc, Xm2vTexture *tex,
 bool xm2v_compute_encoder_dispatch_threadgroups(Xm2vComputeEncoder *enc,
                                                 uint64_t gx, uint64_t gy, uint64_t gz,
                                                 uint64_t tx, uint64_t ty, uint64_t tz);
+bool xm2v_compute_encoder_dispatch_threadgroups_indirect(Xm2vComputeEncoder *enc, Xm2vBuffer *indirect, uint64_t indirect_offset,
+                                                         uint64_t tx, uint64_t ty, uint64_t tz);
 bool xm2v_compute_encoder_dispatch_threads(Xm2vComputeEncoder *enc,
                                            uint64_t gx, uint64_t gy, uint64_t gz,
                                            uint64_t tx, uint64_t ty, uint64_t tz);
@@ -334,6 +366,19 @@ bool xm2v_render_encoder_draw_primitives(Xm2vRenderEncoder *enc, uint64_t prim, 
 bool xm2v_render_encoder_draw_indexed_primitives(Xm2vRenderEncoder *enc, uint64_t prim, uint64_t index_count, uint64_t index_type,
                                                  Xm2vBuffer *index_buf, uint64_t index_offset, uint64_t instance_count,
                                                  int64_t base_vertex, uint64_t base_instance);
+bool xm2v_render_encoder_set_viewports(Xm2vRenderEncoder *enc, const Xm2vViewport *viewports, uint64_t count);
+bool xm2v_render_encoder_set_scissor_rects(Xm2vRenderEncoder *enc, const Xm2vScissorRect *rects, uint64_t count);
+bool xm2v_render_encoder_set_depth_bias(Xm2vRenderEncoder *enc, float depth_bias, float slope_scale, float clamp);
+bool xm2v_render_encoder_set_triangle_fill_mode(Xm2vRenderEncoder *enc, uint64_t mode);
+bool xm2v_render_encoder_set_depth_clip_mode(Xm2vRenderEncoder *enc, uint64_t mode);
+bool xm2v_render_encoder_set_visibility_result_mode(Xm2vRenderEncoder *enc, uint64_t mode, uint64_t offset);
+bool xm2v_render_encoder_set_color_store_action(Xm2vRenderEncoder *enc, uint64_t action, uint64_t index);
+bool xm2v_render_encoder_set_depth_store_action(Xm2vRenderEncoder *enc, uint64_t action);
+bool xm2v_render_encoder_set_stencil_store_action(Xm2vRenderEncoder *enc, uint64_t action);
+bool xm2v_render_encoder_draw_primitives_indirect(Xm2vRenderEncoder *enc, uint64_t prim, Xm2vBuffer *indirect, uint64_t indirect_offset);
+bool xm2v_render_encoder_draw_indexed_primitives_indirect(Xm2vRenderEncoder *enc, uint64_t prim, uint64_t index_type,
+                                                          Xm2vBuffer *index_buf, uint64_t index_offset,
+                                                          Xm2vBuffer *indirect, uint64_t indirect_offset);
 bool xm2v_render_encoder_update_fence(Xm2vRenderEncoder *enc, Xm2vFence *fence, uint64_t after_stages);
 bool xm2v_render_encoder_wait_fence(Xm2vRenderEncoder *enc, Xm2vFence *fence, uint64_t before_stages);
 bool xm2v_render_encoder_end(Xm2vRenderEncoder *enc);
@@ -346,17 +391,26 @@ bool xm2v_blit_encoder_copy_buffer_to_texture(Xm2vBlitEncoder *enc, Xm2vBuffer *
                                               uint64_t src_bpr, uint64_t src_bpi,
                                               uint64_t w, uint64_t h, uint64_t d,
                                               Xm2vTexture *dst, uint64_t dst_slice, uint64_t dst_level,
-                                              uint64_t dx, uint64_t dy, uint64_t dz);
+                                              uint64_t dx, uint64_t dy, uint64_t dz, uint64_t options);
 bool xm2v_blit_encoder_copy_texture_to_buffer(Xm2vBlitEncoder *enc, Xm2vTexture *src, uint64_t src_slice, uint64_t src_level,
                                               uint64_t sx, uint64_t sy, uint64_t sz,
                                               uint64_t w, uint64_t h, uint64_t d,
-                                              Xm2vBuffer *dst, uint64_t dst_off, uint64_t dst_bpr, uint64_t dst_bpi);
+                                              Xm2vBuffer *dst, uint64_t dst_off, uint64_t dst_bpr, uint64_t dst_bpi,
+                                              uint64_t options);   /* options: an MTLBlitOption */
 bool xm2v_blit_encoder_copy_texture_to_texture(Xm2vBlitEncoder *enc,
                                                Xm2vTexture *src, uint64_t src_slice, uint64_t src_level,
                                                uint64_t sx, uint64_t sy, uint64_t sz,
                                                uint64_t w, uint64_t h, uint64_t d,
                                                Xm2vTexture *dst, uint64_t dst_slice, uint64_t dst_level,
                                                uint64_t dx, uint64_t dy, uint64_t dz);
+bool xm2v_blit_encoder_copy_texture(Xm2vBlitEncoder *enc, Xm2vTexture *src, Xm2vTexture *dst);
+bool xm2v_blit_encoder_copy_texture_slices(Xm2vBlitEncoder *enc, Xm2vTexture *src, uint64_t src_slice, uint64_t src_level,
+                                           Xm2vTexture *dst, uint64_t dst_slice, uint64_t dst_level,
+                                           uint64_t slice_count, uint64_t level_count);
+bool xm2v_blit_encoder_optimize_contents(Xm2vBlitEncoder *enc, Xm2vTexture *tex, bool for_gpu);
+bool xm2v_blit_encoder_optimize_contents_slice_level(Xm2vBlitEncoder *enc, Xm2vTexture *tex, uint64_t slice, uint64_t level,
+                                                     bool for_gpu);
+bool xm2v_blit_encoder_synchronize_texture_slice_level(Xm2vBlitEncoder *enc, Xm2vTexture *tex, uint64_t slice, uint64_t level);
 bool xm2v_blit_encoder_fill_buffer(Xm2vBlitEncoder *enc, Xm2vBuffer *buf, uint64_t location, uint64_t length, uint8_t value);
 bool xm2v_blit_encoder_generate_mipmaps(Xm2vBlitEncoder *enc, Xm2vTexture *tex);
 bool xm2v_blit_encoder_synchronize_buffer(Xm2vBlitEncoder *enc, Xm2vBuffer *buf);

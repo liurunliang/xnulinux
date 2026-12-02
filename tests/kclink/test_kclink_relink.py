@@ -15,7 +15,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mkmacho                                                                  # noqa: E402
-from mkmacho import KEY_IA, LC_SEGMENT_64, Object, RET, branch_target          # noqa: E402
+from mkmacho import (KEY_DA, KEY_IA, LC_SEGMENT_64, LOADS, PAGE21, PAGEOFF12, Object, RET, adrp, adrp_page,  # noqa: E402
+                     branch_target, imm12)
 from mkcollection import (BASE, KPI, PAGE, SPEC_ONE, SPEC_THREE, SPEC_TWO, Workdir, kext_one, kext_three,  # noqa: E402
                           kext_two)
 
@@ -66,6 +67,77 @@ class Natives(unittest.TestCase):
         self.assertEqual(list(kc.entries), ['com.apple.kernel', TWO, ONE])
         at = kc.natives['_two_start']
         self.assertEqual(branch_target(kc.u32(at), at), kc.natives['_helper'])
+
+    def test_vtable_against_native_base_kext(self):
+        """A native subclass can validate and inherit private vtable slots from an earlier native base kext."""
+        base_o = Object()
+        base_o.define('_one_start', base_o.text(RET))
+        base_o.define('_one_stop', base_o.text(RET))
+        base_m0 = base_o.define('_base_pub', base_o.text(RET))
+        base_m1 = base_o.define('_base_priv', base_o.text(RET), ext=False)
+        bvt = base_o.section('__DATA_CONST', '__const', bytes(32), 3)
+        base_o.define('__ZTV4Base', bvt, 0)
+        base_o.pointer(bvt, 16, base_m0)
+        base_o.pointer(bvt, 24, base_m1)
+        sub_o = Object()
+        sub_o.define('_two_start', sub_o.text(RET))
+        sub_o.define('_two_stop', sub_o.text(RET))
+        sub_m0 = sub_o.define('_sub_override', sub_o.text(RET))
+        svt = sub_o.section('__DATA_CONST', '__const', bytes(32), 3)
+        sub_o.define('__ZTV3Sub', svt, 0)
+        sub_o.pointer(svt, 16, sub_m0)
+        sub_o.pointer(svt, 24, sub_o.undefined('_base_private_slot'))   # unresolved: inherited from __ZTV4Base slot 1
+        sub_spec = dict(SPEC_TWO, vtable={'class': 'Sub', 'base': 'Base', 'base_kext': ONE, 'slots': 2})
+        kc = self.linked('--native', self.w.native(SPEC_ONE, [base_o]), self.w.native(sub_spec, [sub_o]))
+        self.assertEqual(kc.pointer(kc.natives['__ZTV3Sub'] + 16)[0], kc.natives['_sub_override'])
+        self.assertEqual(kc.pointer(kc.natives['__ZTV3Sub'] + 24)[0], kc.pointer(kc.natives['__ZTV4Base'] + 24)[0])
+        # mismatched slot fails the vtable check
+        bad_o = Object()
+        bad_o.define('_two_start', bad_o.text(RET))
+        bad_o.define('_two_stop', bad_o.text(RET))
+        bad_vt = bad_o.section('__DATA_CONST', '__const', bytes(32), 3)
+        bad_o.define('__ZTV3Sub', bad_vt, 0)
+        bad_kf = bad_o.undefined('_kernel_func')
+        bad_o.pointer(bad_vt, 16, bad_kf)
+        bad_o.pointer(bad_vt, 24, bad_kf)
+        self.assertIn("slots [0, 1] of Sub's vtable are not Base's",
+                      self.refused('--native', self.w.native(SPEC_ONE, [base_o]), self.w.native(sub_spec, [bad_o])))
+
+    def test_auth_ptr_and_refgrps_preserve_pac_fixups(self):
+        """(__DATA, __auth_ptr) and (__DATA_CONST, __auth_ptr) land in __DATA_CONST,__auth_ptr with full PAC fixup
+        metadata (key, diversity, addrDiv, addend) and ADRP+LDR loads from them resolve to the relocated slot;
+        (__DATA, __refgrps) lands in __DATA,__refgrps."""
+        o = Object()
+        ldr_x, _ = LOADS['ldr x']
+        fn = o.text(adrp(1), ldr_x, RET)
+        o.define('_one_start', fn, 0)
+        o.define('_one_stop', fn, 8)
+        ap_data = o.section('__DATA', '__auth_ptr', bytes(8), 3)
+        ap_const = o.section('__DATA_CONST', '__auth_ptr', bytes(8), 3)
+        refgrp = o.section('__DATA', '__refgrps', b'\x11' * 16, 3)
+        slot_ia = o.define('_slot_ia', ap_data, 0)
+        o.define('_slot_da', ap_const, 0)
+        o.define('_refgrp_sym', refgrp, 0)
+        kfunc = o.undefined('_kernel_func')
+        kdata = o.undefined('_kernel_data')
+        o.auth_pointer(ap_data, 0, kfunc, KEY_IA, diversity=0x5a5a, addr_div=1, addend=0)
+        o.auth_pointer(ap_const, 0, kdata, KEY_DA, diversity=0x1234, addr_div=0, addend=16)
+        o.reloc(fn, 0, PAGE21, slot_ia, pcrel=1)
+        o.reloc(fn, 4, PAGEOFF12, slot_ia)
+        kc = self.linked('--native', self.w.native(SPEC_ONE, [o]))
+        _, segs = kc.entry(ONE)
+        dc_sects = {s['sectname']: s for s in segs['__DATA_CONST']['sections']}
+        data_sects = {s['sectname']: s for s in segs['__DATA']['sections']}
+        self.assertIn('__auth_ptr', dc_sects)
+        self.assertIn('__refgrps', data_sects)
+        self.assertEqual(dc_sects['__auth_ptr']['size'], 16)
+        # PAC signing metadata is preserved in LC_DYLD_CHAINED_FIXUPS (not downgraded to an unsigned pointer)
+        self.assertEqual(kc.pointer(kc.natives['_slot_ia']), (self.ksyms['_kernel_func'], (KEY_IA, 0x5a5a, 1)))
+        self.assertEqual(kc.pointer(kc.natives['_slot_da']), (self.ksyms['_kernel_data'] + 16, (KEY_DA, 0x1234, 0)))
+        # ADRP + LDR x2, [x1, #off] in __TEXT_EXEC targets the relocated __DATA_CONST,__auth_ptr slot
+        pc = kc.natives['_one_start']
+        target = adrp_page(kc.u32(pc), pc) + (imm12(kc.u32(pc + 4)) << 3)
+        self.assertEqual(target, kc.natives['_slot_ia'])
 
     def test_reserved_room_stays_free(self):
         plain = self.linked('--native', self.one)

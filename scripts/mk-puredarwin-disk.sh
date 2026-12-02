@@ -25,8 +25,9 @@ if [ "$(uname -s)" = Linux ]; then
   sudo mkfs.hfsplus -J -v PureDarwin "${L}p1" >/dev/null
   sudo mount -t hfsplus -o rw,force "${L}p1" "$M"
 else
-  hdiutil create -quiet -size "$SIZE" -fs "Journaled HFS+" -volname PureDarwin -layout GPTSPUD "$D"
-  hdiutil attach -quiet -owners on -nobrowse -mountpoint "$M" "$D"
+  # (hdiutil without -quiet, which closes its stderr too: when it fails, what it says is all there is to go by)
+  hdiutil create -size "$SIZE" -fs "Journaled HFS+" -volname PureDarwin -layout GPTSPUD "$D" >/dev/null
+  hdiutil attach -owners on -nobrowse -mountpoint "$M" "$D" >/dev/null
   trap 'hdiutil detach -quiet "$M" 2>/dev/null || true' EXIT
 fi
 sudo tar -xzf "$ROOT" -C "$M"
@@ -52,7 +53,7 @@ if [ "$(uname -s)" = Linux ]; then
   sync; sudo umount "$M"; sudo losetup -d "$L"; trap - EXIT; rmdir "$M"
 else
   P=$(mktemp); diskutil info -plist "$M" > "$P"; uuid=$(plutil -extract DiskUUID raw "$P"); rm -f "$P"
-  sync; hdiutil detach -quiet "$M"; trap - EXIT; rmdir "$M"
+  sync; hdiutil detach "$M" >/dev/null; trap - EXIT; rmdir "$M"
 fi
 mv "$D" "$OUT"
 printf 'ROOT_UUID=%s\nBOOT_UUID=%s\n' "$uuid" "$uuid"

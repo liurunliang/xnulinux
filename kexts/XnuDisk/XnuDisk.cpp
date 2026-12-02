@@ -24,12 +24,12 @@
 
 extern "C" uint64_t linux64_disk_size(void);
 extern "C" long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
+extern "C" long linux64_disk_sync(void);
 extern "C" unsigned long linux64_hook;
 
 namespace {
 constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as the host tools wrote it
 constexpr IOByteCount kBounce = 1024 * 1024; // the largest piece one upcall moves
-constexpr unsigned long kLinux64CallDiskSync = 834UL;
 constexpr unsigned long kLinux64CallExtDiskState = 836UL;
 constexpr unsigned long kLinux64CallExtDiskRw = 837UL;
 constexpr unsigned long kLinux64CallExtDiskSync = 838UL;
@@ -53,15 +53,6 @@ struct ExtDiskRwReq {
     void *buf;
     int64_t result;
 };
-
-__attribute__((noinline)) void syncHostDisk()
-{
-    unsigned long hook = linux64_hook;
-    if (!hook)
-        return;
-    using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-    reinterpret_cast<HookFn>(hook)(kLinux64CallDiskSync, 0, 0);
-}
 
 __attribute__((noinline)) void discardHostDisk(uint64_t off, uint64_t len)
 {
@@ -103,13 +94,15 @@ __attribute__((noinline)) long rwExtDisk(int write, void *buf, unsigned long len
     return static_cast<long>(q.result);
 }
 
-__attribute__((noinline)) void syncExtDisk()
+__attribute__((noinline)) long syncExtDisk()
 {
     unsigned long hook = linux64_hook;
     if (!hook)
-        return;
+        return -6;
+    int64_t r = -6;
     using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-    reinterpret_cast<HookFn>(hook)(kLinux64CallExtDiskSync, 0, 0);
+    reinterpret_cast<HookFn>(hook)(kLinux64CallExtDiskSync, reinterpret_cast<unsigned long>(&r), 0);
+    return static_cast<long>(r);
 }
 
 __attribute__((noinline)) void ejectExtDisk()
@@ -161,7 +154,11 @@ public:
     IOReturn setWriteCacheState(bool) override { return kIOReturnSuccess; }
     IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override
     {
-        syncHostDisk();
+        long r = linux64_disk_sync();
+        if (r < 0) {
+            IOLog("XnuDisk: synchronize failed (%ld)\n", r);
+            return kIOReturnIOError;
+        }
         return kIOReturnSuccess;
     }
     IOReturn doDiscard(UInt64 block, UInt64 nblks) override
@@ -364,8 +361,13 @@ public:
     IOReturn setWriteCacheState(bool) override { return kIOReturnSuccess; }
     IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override
     {
-        if (fPresent)
-            syncExtDisk();
+        if (fPresent) {
+            long r = syncExtDisk();
+            if (r < 0) {
+                IOLog("XnuExtDisk: synchronize failed (%ld)\n", r);
+                return kIOReturnIOError;
+            }
+        }
         return kIOReturnSuccess;
     }
     IOReturn doDiscard(UInt64 block, UInt64 nblks) override

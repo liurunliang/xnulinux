@@ -1,0 +1,49 @@
+diff --git a/crates/metal2vulkan-runtime/src/device/create.rs b/crates/metal2vulkan-runtime/src/device/create.rs
+index 76e9c9d..633b56d 100644
+--- a/crates/metal2vulkan-runtime/src/device/create.rs
++++ b/crates/metal2vulkan-runtime/src/device/create.rs
+@@ -923,6 +923,33 @@ pub(crate) fn default_loaders(vulkan_sdk: Option<&Path>) -> Vec<PathBuf> {
+     }
+ }
+ 
++/// The loader at `path` where the process has it loaded already, without loading it again.
++///
++/// dyld lets one thread load images at a time, and a thread inside an image's initializer under
++/// `dlopen` is that thread until the initializer returns: `dlopen` on another thread waits for
++/// it, also for an image that is loaded. A caller that opens a device on one thread while another
++/// may be inside an initializer loads the loader first, on that other thread, and the device's
++/// thread finds it here: `RTLD_NOLOAD` and `dlsym` do not wait.
++#[cfg(target_vendor = "apple")]
++fn loaded_loader(path: &Path) -> Option<ash::Entry> {
++    use std::os::unix::ffi::OsStrExt;
++    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
++    // SAFETY: `RTLD_NOLOAD` loads nothing and runs nothing: it answers with the handle of an
++    // image that is loaded, which stays loaded (the handle is kept).
++    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_NOW) };
++    if handle.is_null() {
++        return None;
++    }
++    // SAFETY: `handle` is the loaded image's, and the loader's `vkGetInstanceProcAddr` is the
++    // function ash takes from a loader it opens itself.
++    let table = unsafe {
++        ash::StaticFn::load_checked(|symbol| libc::dlsym(handle, symbol.as_ptr()).cast_const())
++    }
++    .ok()?;
++    // SAFETY: the table is the loader's own.
++    Some(unsafe { ash::Entry::from_static_fn(table) })
++}
++
+ /// The Vulkan loader: `loader` where the options name one, else the first of
+ /// [`default_loaders`] that opens. [`Error::LoaderNotFound`] names each library tried.
+ pub(crate) fn open_loader(loader: Option<&Path>) -> Result<ash::Entry, Error> {
+@@ -931,6 +958,10 @@ pub(crate) fn open_loader(loader: Option<&Path>) -> Result<ash::Entry, Error> {
+         None => default_loaders(std::env::var_os("VULKAN_SDK").as_deref().map(Path::new)),
+     };
+     for path in &tried {
++        #[cfg(target_vendor = "apple")]
++        if let Some(entry) = loaded_loader(path) {
++            return Ok(entry);
++        }
+         // SAFETY: opening the loader runs its initialization; the runtime assumes nothing else.
+         if let Ok(entry) = unsafe { ash::Entry::load_from(path) } {
+             return Ok(entry);

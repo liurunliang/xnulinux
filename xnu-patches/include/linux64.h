@@ -73,6 +73,8 @@ extern unsigned int linux64_vint[LINUX64_CPU_SLOTS];
 #define LINUX64_VINT linux64_vint[linux64_cpu_slot()]
 /* Each CPU's pending inter-processor interrupt (set by the sender, taken where XNU's interrupts are enabled again) */
 extern unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
+/* The host's events not taken yet (LINUX64_EVENT_*): or'ed in by the host with the boot CPU's pending word, both atomically */
+extern unsigned int linux64_host_events;
 /* Each CPU's idle halt-poll flag (non-zero while watching linux64_ipi_pending before sleeping in the host) */
 extern unsigned int linux64_idle_polling[LINUX64_CPU_SLOTS];
 /* enum linux64_counter */
@@ -157,8 +159,10 @@ linux64_count(enum linux64_counter c)
 
 /* osfmk/arm/arm_init.c */
 void linux64_assert_report(const char *file, int line, const char *expr);
-/* osfmk/arm/machine_routines_common.c: IPIs. With XNU's interrupts off: take this CPU's pending IPI, if any */
+/* osfmk/arm/machine_routines_common.c & osfmk/i386/mp.c: with XNU's interrupts off: take this CPU's pending IPI, if any, and the host's events */
 void linux64_ipi_take(void);
+/* bsd/kern/linux64_host.c: the host's events, from linux64_ipi_take: each to the thread call of what waits for it */
+void linux64_host_events_take(void);
 /* signal a CPU (kexts/XnuCPU's IOCPU::signalCPU): its logical number */
 void linux64_cpu_signal(unsigned int cpu);
 /* bsd/kern/kern_trustcache.c, libkern/amfi/amfi.c */

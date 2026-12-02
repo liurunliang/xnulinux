@@ -6,9 +6,10 @@ use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::metal::{
     BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType,
-    FunctionOptions, IndexType, PixelFormat, PrimitiveType, RenderStages, ResourceUsage,
+    DepthClipMode, FunctionOptions, IndexType, PixelFormat, PrimitiveTopologyClass, PrimitiveType,
+    RenderStages, ResourceUsage, TriangleFillMode,
     SamplerAddressMode, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
-    TextureUsage, VertexFormat, VertexStepFunction, Winding,
+    TextureSwizzle, TextureSwizzleChannels, TextureUsage, VertexFormat, VertexStepFunction, Winding,
 };
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, LinkedFunctions,
@@ -20,11 +21,12 @@ use metal2vulkan_runtime::{
     CommandBufferStatus, CommandQueue, ComputeCommandEncoder, ComputePipelineState, Deallocator,
     DepthStencilState, Device, DeviceOptions, Event, EventRef, Fence, Function,
     FunctionDescriptor, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr,
-    Library, LoadAction, Origin,
+    Library, LoadAction, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter, Origin,
     PipelineOptions, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState,
     ResourceOptions, ResourceRef, SamplerState, ScissorRect, ShaderCacheOptions, SharedEvent,
-    SharedEventHandle, SharedEventListener, Size, StoreAction, SurfaceYCbCrMatrix, Texture,
-    TextureDescriptor, Viewport,
+    SharedEventHandle, SharedEventListener, Size, StoreAction, StoreActionOptions,
+    SurfaceYCbCrMatrix, Texture, TextureDescriptor, TextureLevelQuery, Viewport,
+    VisibilityResultMode,
 };
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr};
@@ -37,8 +39,17 @@ thread_local! {
     static LAST_ERR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether every failed call is printed on stderr (`XNU_CPU_METAL_TRACE`).
+fn trace_errors() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XNU_CPU_METAL_TRACE").is_some())
+}
+
 fn set_error(msg: impl Into<String>) {
     let s = msg.into();
+    if trace_errors() {
+        eprintln!("xm2v: {s}");
+    }
     LAST_ERR.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();
@@ -139,13 +150,7 @@ fn raw_load(v: u64) -> Result<LoadAction, String> {
 }
 
 fn raw_store(v: u64) -> Result<StoreAction, String> {
-    match v {
-        0 => Ok(StoreAction::DontCare),
-        1 => Ok(StoreAction::Store),
-        2 => Ok(StoreAction::MultisampleResolve),
-        3 => Ok(StoreAction::StoreAndMultisampleResolve),
-        _ => Err(format!("invalid store_action: {v}")),
-    }
+    StoreAction::from_raw(v).map_err(|e| format!("store_action: {e:?}"))
 }
 
 /* ---- C descriptor structs ---- */
@@ -162,6 +167,8 @@ pub struct Xm2vTextureDesc {
     pub array_length: u64,
     pub resource_options: u64,
     pub usage: u64,
+    /// `MTLTextureSwizzleChannels`: a byte each, red lowest
+    pub swizzle: u32,
 }
 
 #[repr(C)]
@@ -203,6 +210,10 @@ pub struct Xm2vRenderPipelineDesc {
     pub depth_attachment_pixel_format: u64,
     pub stencil_attachment_pixel_format: u64,
     pub sample_count: u64,
+    pub alpha_to_coverage: bool,
+    pub alpha_to_one: bool,
+    pub rasterization_enabled: bool,
+    pub input_primitive_topology: u64,
     pub vertex_linked_functions: *const *mut Function,
     pub vertex_linked_function_count: u32,
     pub vertex_private_linked_functions: *const *mut Function,
@@ -217,13 +228,25 @@ pub struct Xm2vRenderPipelineDesc {
     pub vertex_layout_count: u32,
 }
 
+/// One attachment of a render pass: its texture, what it resolves into, and its actions.
 #[repr(C)]
-pub struct Xm2vRenderPassColorAttachment {
+pub struct Xm2vRenderPassAttachment {
     pub texture: *mut Texture,
     pub level: u64,
     pub slice: u64,
+    pub depth_plane: u64,
+    pub resolve_texture: *mut Texture,
+    pub resolve_level: u64,
+    pub resolve_slice: u64,
+    pub resolve_depth_plane: u64,
     pub load_action: u64,
     pub store_action: u64,
+    pub store_action_options: u64,
+}
+
+#[repr(C)]
+pub struct Xm2vRenderPassColorAttachment {
+    pub at: Xm2vRenderPassAttachment,
     pub clear_r: f64,
     pub clear_g: f64,
     pub clear_b: f64,
@@ -234,14 +257,37 @@ pub struct Xm2vRenderPassColorAttachment {
 pub struct Xm2vRenderPassDesc {
     pub color_attachment_count: u32,
     pub color_attachments: [Xm2vRenderPassColorAttachment; 8],
-    pub depth_texture: *mut Texture,
-    pub depth_load_action: u64,
-    pub depth_store_action: u64,
+    pub depth: Xm2vRenderPassAttachment,
     pub clear_depth: f64,
-    pub stencil_texture: *mut Texture,
-    pub stencil_load_action: u64,
-    pub stencil_store_action: u64,
+    pub depth_resolve_filter: u64,
+    pub stencil: Xm2vRenderPassAttachment,
     pub clear_stencil: u32,
+    pub stencil_resolve_filter: u64,
+    pub visibility_result_buffer: *mut Buffer,
+    pub render_target_array_length: u64,
+    pub render_target_width: u64,
+    pub render_target_height: u64,
+    pub default_raster_sample_count: u64,
+}
+
+/// `MTLViewport`, as Metal lays it out.
+#[repr(C)]
+pub struct Xm2vViewport {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub znear: f64,
+    pub zfar: f64,
+}
+
+/// `MTLScissorRect`, as Metal lays it out.
+#[repr(C)]
+pub struct Xm2vScissorRect {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
 }
 
 #[repr(C)]
@@ -332,8 +378,12 @@ pub extern "C" fn xm2v_device_open_direct(
         if use_direct {
             opts.direct_driver_pfn = Some(direct_driver_pfn as usize);
         }
-        if let Some(cache) = cstr_opt(cache_dir) {
-            let mut sc = ShaderCacheOptions::in_directory(cache);
+        {
+            // No directory: the shaders are kept in memory alone
+            let mut sc = match cstr_opt(cache_dir) {
+                Some(cache) => ShaderCacheOptions::in_directory(cache),
+                None => ShaderCacheOptions::in_memory(),
+            };
             let disk_mb: u64 = std::env::var("XNU_CPU_METAL_CACHE_MAX_MB")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -406,6 +456,17 @@ pub extern "C" fn xm2v_device_max_threads_per_threadgroup(
 #[no_mangle]
 pub extern "C" fn xm2v_device_supports_family(dev: *const Device, family: i64) -> bool {
     guard(false, || Ok(get(dev)?.supports_family(family)))
+}
+
+/// `supportsTextureSampleCount:`
+#[no_mangle]
+pub extern "C" fn xm2v_device_supports_texture_sample_count(dev: *const Device, count: u64) -> bool {
+    guard(false, || {
+        get(dev)?
+            .properties()
+            .supports_texture_sample_count(count)
+            .map_err(|e| format!("supports_texture_sample_count: {e:?}"))
+    })
 }
 
 /* ---- Buffers ---- */
@@ -485,7 +546,19 @@ fn build_texture_descriptor(d: &Xm2vTextureDesc) -> Result<TextureDescriptor, St
     td.array_length = d.array_length.max(1);
     td.resource_options = raw_opts(d.resource_options)?;
     td.usage = raw_enum::<TextureUsage>(d.usage, "TextureUsage")?;
+    td.swizzle = swizzle_channels(d.swizzle)?;
     Ok(td)
+}
+
+/// `MTLTextureSwizzleChannels` as the header packs it: a byte each, red lowest.
+fn swizzle_channels(v: u32) -> Result<TextureSwizzleChannels, String> {
+    let one = |shift: u32| raw_enum::<TextureSwizzle>(u64::from((v >> shift) & 0xff), "TextureSwizzle");
+    Ok(TextureSwizzleChannels {
+        red: one(0)?,
+        green: one(8)?,
+        blue: one(16)?,
+        alpha: one(24)?,
+    })
 }
 
 #[no_mangle]
@@ -692,6 +765,35 @@ pub extern "C" fn xm2v_texture_new_view(
     })
 }
 
+/// `newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`
+#[no_mangle]
+pub extern "C" fn xm2v_texture_new_view_with_swizzle(
+    tex: *mut Texture,
+    pixel_format: u64,
+    texture_type: u64,
+    level_start: u64,
+    level_len: u64,
+    slice_start: u64,
+    slice_len: u64,
+    swizzle: u32,
+) -> *mut Texture {
+    guard(std::ptr::null_mut(), || {
+        let tex = get(tex)?;
+        let pf: PixelFormat = raw_enum(pixel_format, "PixelFormat")?;
+        let tt: TextureType = raw_enum(texture_type, "TextureType")?;
+        let view = tex
+            .new_texture_view_with_swizzle(
+                pf,
+                tt,
+                level_start..level_start.saturating_add(level_len),
+                slice_start..slice_start.saturating_add(slice_len),
+                swizzle_channels(swizzle)?,
+            )
+            .map_err(|e| format!("new_texture_view_with_swizzle: {e:?}"))?;
+        Ok(boxed(view))
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_texture_release(tex: *mut Texture) {
     release(tex);
@@ -700,6 +802,25 @@ pub extern "C" fn xm2v_texture_release(tex: *mut Texture) {
 #[no_mangle]
 pub extern "C" fn xm2v_texture_gpu_resource_id(tex: *const Texture) -> u64 {
     guard(0, || Ok(get(tex)?.gpu_resource_id().0))
+}
+
+/// The bytes `replaceRegion:` and `getBytes:` touch for a region of `[w, h, d]` texels of `tex`: those calls give
+/// no length. A pitch of 0 means the bytes themselves; a PVRTC level takes its bytes whole.
+fn region_bytes(tex: &Texture, [w, h, d]: [u64; 3], bytes_per_row: u64, bytes_per_image: u64) -> u64 {
+    let format = u64::from(u32::from(tex.pixel_format()));
+    let info = tex
+        .device()
+        .texture_level_info(&TextureLevelQuery::plane_2d(format, w.max(1), h.max(1)));
+    let pvrtc = (160..=167).contains(&format);
+    let (across, rows) = match pvrtc {
+        true => (info.blocks_across.max(2), info.blocks_down.max(2)),
+        false => (info.blocks_across, info.blocks_down.max(1)),
+    };
+    let row = across * info.bytes_per_block;
+    let pitch = if bytes_per_row == 0 || pvrtc { row } else { bytes_per_row };
+    let image = pitch * (rows - 1) + row;
+    let step = if bytes_per_image == 0 { pitch * rows } else { bytes_per_image };
+    step * (d.max(1) - 1) + image
 }
 
 #[no_mangle]
@@ -722,11 +843,7 @@ pub extern "C" fn xm2v_texture_replace_region(
         if bytes.is_null() {
             return Err("null bytes".to_string());
         }
-        let total = if bytes_per_image > 0 {
-            bytes_per_image * d.max(1)
-        } else {
-            bytes_per_row * h.max(1) * d.max(1)
-        };
+        let total = region_bytes(tex, [w, h, d], bytes_per_row, bytes_per_image);
         let src = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), total as usize) };
         let region = Region::new_3d(x, y, z, w, h, d);
         tex.replace_region(region, mip_level, slice, src, bytes_per_row, bytes_per_image)
@@ -755,11 +872,7 @@ pub extern "C" fn xm2v_texture_get_bytes(
         if out_bytes.is_null() {
             return Err("null out_bytes".to_string());
         }
-        let total = if bytes_per_image > 0 {
-            bytes_per_image * d.max(1)
-        } else {
-            bytes_per_row * h.max(1) * d.max(1)
-        };
+        let total = region_bytes(tex, [w, h, d], bytes_per_row, bytes_per_image);
         let dst = unsafe { std::slice::from_raw_parts_mut(out_bytes.cast::<u8>(), total as usize) };
         let region = Region::new_3d(x, y, z, w, h, d);
         tex.get_bytes(dst, bytes_per_row, bytes_per_image, region, mip_level, slice)
@@ -1332,6 +1445,11 @@ pub extern "C" fn xm2v_render_pipeline_new(
         if d.sample_count > 1 {
             rpd.raster_sample_count = d.sample_count as u32;
         }
+        rpd.alpha_to_coverage = d.alpha_to_coverage;
+        rpd.alpha_to_one = d.alpha_to_one;
+        rpd.rasterization_enabled = d.rasterization_enabled;
+        rpd.input_primitive_topology =
+            raw_enum::<PrimitiveTopologyClass>(d.input_primitive_topology, "PrimitiveTopologyClass")?;
         if (d.vertex_attribute_count > 0 && !d.vertex_attributes.is_null())
             || (d.vertex_layout_count > 0 && !d.vertex_layouts.is_null())
         {
@@ -1798,6 +1916,24 @@ pub extern "C" fn xm2v_compute_encoder_dispatch_threadgroups(
     })
 }
 
+/// `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`
+#[no_mangle]
+pub extern "C" fn xm2v_compute_encoder_dispatch_threadgroups_indirect(
+    enc: *mut ComputeCommandEncoder,
+    indirect: *mut Buffer,
+    indirect_offset: u64,
+    tx: u64,
+    ty: u64,
+    tz: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .dispatch_threadgroups_indirect(get(indirect)?, indirect_offset, Size::new(tx, ty, tz))
+            .map_err(|e| format!("dispatch_threadgroups_indirect: {e:?}"))?;
+        Ok(true)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_dispatch_threads(
     enc: *mut ComputeCommandEncoder,
@@ -1863,31 +1999,56 @@ pub extern "C" fn xm2v_render_encoder_new(
         let cb = get(cb)?;
         let d = get(desc)?;
         let mut rpd = RenderPassDescriptor::new();
+        // The fields every kind of attachment has
+        macro_rules! attachment {
+            ($att:expr, $a:expr) => {{
+                let a: &Xm2vRenderPassAttachment = $a;
+                $att.texture = Some(get(a.texture)?.clone());
+                $att.level = a.level;
+                $att.slice = a.slice;
+                $att.depth_plane = a.depth_plane;
+                if !a.resolve_texture.is_null() {
+                    $att.resolve_texture = Some(get(a.resolve_texture)?.clone());
+                    $att.resolve_level = a.resolve_level;
+                    $att.resolve_slice = a.resolve_slice;
+                    $att.resolve_depth_plane = a.resolve_depth_plane;
+                }
+                $att.load_action = raw_load(a.load_action)?;
+                $att.store_action = raw_store(a.store_action)?;
+                $att.store_action_options = StoreActionOptions::from_raw(a.store_action_options)
+                    .map_err(|e| format!("store_action_options: {e:?}"))?;
+            }};
+        }
         let count = (d.color_attachment_count as usize).min(8);
         for i in 0..count {
             let ca = &d.color_attachments[i];
-            if !ca.texture.is_null() {
+            if !ca.at.texture.is_null() {
                 let att = &mut rpd.color_attachments[i];
-                att.texture = Some(get(ca.texture)?.clone());
-                att.level = ca.level;
-                att.slice = ca.slice;
-                att.load_action = raw_load(ca.load_action)?;
-                att.store_action = raw_store(ca.store_action)?;
+                attachment!(att, &ca.at);
                 att.clear_color = ClearColor::new(ca.clear_r, ca.clear_g, ca.clear_b, ca.clear_a);
             }
         }
-        if !d.depth_texture.is_null() {
-            rpd.depth_attachment.texture = Some(get(d.depth_texture)?.clone());
-            rpd.depth_attachment.load_action = raw_load(d.depth_load_action)?;
-            rpd.depth_attachment.store_action = raw_store(d.depth_store_action)?;
+        if !d.depth.texture.is_null() {
+            attachment!(rpd.depth_attachment, &d.depth);
             rpd.depth_attachment.clear_depth = d.clear_depth;
+            rpd.depth_attachment.depth_resolve_filter =
+                MultisampleDepthResolveFilter::from_raw(d.depth_resolve_filter)
+                    .map_err(|e| format!("depth_resolve_filter: {e:?}"))?;
         }
-        if !d.stencil_texture.is_null() {
-            rpd.stencil_attachment.texture = Some(get(d.stencil_texture)?.clone());
-            rpd.stencil_attachment.load_action = raw_load(d.stencil_load_action)?;
-            rpd.stencil_attachment.store_action = raw_store(d.stencil_store_action)?;
+        if !d.stencil.texture.is_null() {
+            attachment!(rpd.stencil_attachment, &d.stencil);
             rpd.stencil_attachment.clear_stencil = d.clear_stencil;
+            rpd.stencil_attachment.stencil_resolve_filter =
+                MultisampleStencilResolveFilter::from_raw(d.stencil_resolve_filter)
+                    .map_err(|e| format!("stencil_resolve_filter: {e:?}"))?;
         }
+        if !d.visibility_result_buffer.is_null() {
+            rpd.visibility_result_buffer = Some(get(d.visibility_result_buffer)?.clone());
+        }
+        rpd.render_target_array_length = d.render_target_array_length;
+        rpd.render_target_width = d.render_target_width;
+        rpd.render_target_height = d.render_target_height;
+        rpd.default_raster_sample_count = d.default_raster_sample_count;
         let enc = cb
             .render_command_encoder(&rpd)
             .map_err(|e| format!("render_command_encoder: {e:?}"))?;
@@ -1990,6 +2151,198 @@ pub extern "C" fn xm2v_render_encoder_set_scissor(
                 height: h,
             })
             .map_err(|e| format!("set_scissor_rect: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `setViewports:count:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_viewports(
+    enc: *mut RenderCommandEncoder,
+    viewports: *const Xm2vViewport,
+    count: u64,
+) -> bool {
+    guard(false, || {
+        if viewports.is_null() {
+            return Err("set_viewports: no viewports".into());
+        }
+        let all: Vec<Viewport> = unsafe { std::slice::from_raw_parts(viewports, count as usize) }
+            .iter()
+            .map(|v| Viewport {
+                origin_x: v.x,
+                origin_y: v.y,
+                width: v.w,
+                height: v.h,
+                znear: v.znear,
+                zfar: v.zfar,
+            })
+            .collect();
+        get_mut(enc)?
+            .set_viewports(&all)
+            .map_err(|e| format!("set_viewports: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `setScissorRects:count:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_scissor_rects(
+    enc: *mut RenderCommandEncoder,
+    rects: *const Xm2vScissorRect,
+    count: u64,
+) -> bool {
+    guard(false, || {
+        if rects.is_null() {
+            return Err("set_scissor_rects: no rectangles".into());
+        }
+        let all: Vec<ScissorRect> = unsafe { std::slice::from_raw_parts(rects, count as usize) }
+            .iter()
+            .map(|r| ScissorRect {
+                x: r.x,
+                y: r.y,
+                width: r.w,
+                height: r.h,
+            })
+            .collect();
+        get_mut(enc)?
+            .set_scissor_rects(&all)
+            .map_err(|e| format!("set_scissor_rects: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_depth_bias(
+    enc: *mut RenderCommandEncoder,
+    depth_bias: f32,
+    slope_scale: f32,
+    clamp: f32,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_depth_bias(depth_bias, slope_scale, clamp)
+            .map_err(|e| format!("set_depth_bias: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_triangle_fill_mode(
+    enc: *mut RenderCommandEncoder,
+    mode: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_triangle_fill_mode(raw_enum::<TriangleFillMode>(mode, "TriangleFillMode")?)
+            .map_err(|e| format!("set_triangle_fill_mode: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_depth_clip_mode(
+    enc: *mut RenderCommandEncoder,
+    mode: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_depth_clip_mode(raw_enum::<DepthClipMode>(mode, "DepthClipMode")?)
+            .map_err(|e| format!("set_depth_clip_mode: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `setVisibilityResultMode:offset:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_visibility_result_mode(
+    enc: *mut RenderCommandEncoder,
+    mode: u64,
+    offset: u64,
+) -> bool {
+    guard(false, || {
+        let mode = VisibilityResultMode::from_raw(mode).map_err(|e| format!("visibility result mode: {e:?}"))?;
+        get_mut(enc)?
+            .set_visibility_result_mode(mode, offset)
+            .map_err(|e| format!("set_visibility_result_mode: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `setColorStoreAction:atIndex:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_color_store_action(
+    enc: *mut RenderCommandEncoder,
+    action: u64,
+    index: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_color_store_action(raw_store(action)?, index as u32)
+            .map_err(|e| format!("set_color_store_action: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_depth_store_action(
+    enc: *mut RenderCommandEncoder,
+    action: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_depth_store_action(raw_store(action)?)
+            .map_err(|e| format!("set_depth_store_action: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_set_stencil_store_action(
+    enc: *mut RenderCommandEncoder,
+    action: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .set_stencil_store_action(raw_store(action)?)
+            .map_err(|e| format!("set_stencil_store_action: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `drawPrimitives:indirectBuffer:indirectBufferOffset:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_draw_primitives_indirect(
+    enc: *mut RenderCommandEncoder,
+    prim: u64,
+    indirect: *mut Buffer,
+    indirect_offset: u64,
+) -> bool {
+    guard(false, || {
+        let p: PrimitiveType = raw_enum(prim, "PrimitiveType")?;
+        get_mut(enc)?
+            .draw_primitives_indirect(p, get(indirect)?, indirect_offset)
+            .map_err(|e| format!("draw_primitives_indirect: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:`
+#[no_mangle]
+pub extern "C" fn xm2v_render_encoder_draw_indexed_primitives_indirect(
+    enc: *mut RenderCommandEncoder,
+    prim: u64,
+    index_type: u64,
+    index_buf: *mut Buffer,
+    index_offset: u64,
+    indirect: *mut Buffer,
+    indirect_offset: u64,
+) -> bool {
+    guard(false, || {
+        let p: PrimitiveType = raw_enum(prim, "PrimitiveType")?;
+        let it: IndexType = raw_enum(index_type, "IndexType")?;
+        get_mut(enc)?
+            .draw_indexed_primitives_indirect(p, it, get(index_buf)?, index_offset, get(indirect)?, indirect_offset)
+            .map_err(|e| format!("draw_indexed_primitives_indirect: {e:?}"))?;
         Ok(true)
     })
 }
@@ -2344,6 +2697,17 @@ pub extern "C" fn xm2v_blit_encoder_copy_buffer_to_buffer(
     })
 }
 
+/// An `MTLBlitOption` value: none, or one of its bits. Metal takes one at a time.
+fn blit_option(options: u64) -> Result<BlitOption, String> {
+    match options {
+        0 => Ok(BlitOption::None),
+        1 => Ok(BlitOption::DepthFromDepthStencil),
+        2 => Ok(BlitOption::StencilFromDepthStencil),
+        4 => Ok(BlitOption::RowLinearPVRTC),
+        other => Err(format!("blit options {other:#x}: not one MTLBlitOption")),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_blit_encoder_copy_buffer_to_texture(
     enc: *mut BlitCommandEncoder,
@@ -2360,8 +2724,10 @@ pub extern "C" fn xm2v_blit_encoder_copy_buffer_to_texture(
     dx: u64,
     dy: u64,
     dz: u64,
+    options: u64,
 ) -> bool {
     guard(false, || {
+        let option = blit_option(options)?;
         get_mut(enc)?
             .copy_from_buffer_to_texture(
                 get(src)?,
@@ -2373,7 +2739,7 @@ pub extern "C" fn xm2v_blit_encoder_copy_buffer_to_texture(
                 dst_slice,
                 dst_level,
                 Origin::new(dx, dy, dz),
-                BlitOption::None,
+                option,
             )
             .map_err(|e| format!("copy_from_buffer_to_texture: {e:?}"))?;
         Ok(true)
@@ -2396,8 +2762,10 @@ pub extern "C" fn xm2v_blit_encoder_copy_texture_to_buffer(
     dst_off: u64,
     dst_bpr: u64,
     dst_bpi: u64,
+    options: u64,
 ) -> bool {
     guard(false, || {
+        let option = blit_option(options)?;
         get_mut(enc)?
             .copy_from_texture_to_buffer(
                 get(src)?,
@@ -2409,7 +2777,7 @@ pub extern "C" fn xm2v_blit_encoder_copy_texture_to_buffer(
                 dst_off,
                 dst_bpr,
                 dst_bpi,
-                BlitOption::None,
+                option,
             )
             .map_err(|e| format!("copy_from_texture_to_buffer: {e:?}"))?;
         Ok(true)
@@ -2449,6 +2817,107 @@ pub extern "C" fn xm2v_blit_encoder_copy_texture_to_texture(
                 Origin::new(dx, dy, dz),
             )
             .map_err(|e| format!("copy_from_texture_to_texture: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `copyFromTexture:toTexture:`
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_copy_texture(
+    enc: *mut BlitCommandEncoder,
+    src: *mut Texture,
+    dst: *mut Texture,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .copy_texture(get(src)?, get(dst)?)
+            .map_err(|e| format!("copy_texture: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:`
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_copy_texture_slices(
+    enc: *mut BlitCommandEncoder,
+    src: *mut Texture,
+    src_slice: u64,
+    src_level: u64,
+    dst: *mut Texture,
+    dst_slice: u64,
+    dst_level: u64,
+    slice_count: u64,
+    level_count: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .copy_texture_slices(
+                get(src)?,
+                src_slice,
+                src_level,
+                get(dst)?,
+                dst_slice,
+                dst_level,
+                slice_count,
+                level_count,
+            )
+            .map_err(|e| format!("copy_texture_slices: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `optimizeContentsForGPUAccess:` (`for_gpu`) or `optimizeContentsForCPUAccess:`, of the whole texture
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_optimize_contents(
+    enc: *mut BlitCommandEncoder,
+    tex: *mut Texture,
+    for_gpu: bool,
+) -> bool {
+    guard(false, || {
+        let enc = get_mut(enc)?;
+        let tex = get(tex)?;
+        match for_gpu {
+            true => enc.optimize_contents_for_gpu_access(tex),
+            false => enc.optimize_contents_for_cpu_access(tex),
+        }
+        .map_err(|e| format!("optimize_contents: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `optimizeContentsForGPUAccess:slice:level:` (`for_gpu`) or `optimizeContentsForCPUAccess:slice:level:`
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_optimize_contents_slice_level(
+    enc: *mut BlitCommandEncoder,
+    tex: *mut Texture,
+    slice: u64,
+    level: u64,
+    for_gpu: bool,
+) -> bool {
+    guard(false, || {
+        let enc = get_mut(enc)?;
+        let tex = get(tex)?;
+        match for_gpu {
+            true => enc.optimize_contents_for_gpu_access_slice_level(tex, slice, level),
+            false => enc.optimize_contents_for_cpu_access_slice_level(tex, slice, level),
+        }
+        .map_err(|e| format!("optimize_contents_slice_level: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+/// `synchronizeTexture:slice:level:`
+#[no_mangle]
+pub extern "C" fn xm2v_blit_encoder_synchronize_texture_slice_level(
+    enc: *mut BlitCommandEncoder,
+    tex: *mut Texture,
+    slice: u64,
+    level: u64,
+) -> bool {
+    guard(false, || {
+        get_mut(enc)?
+            .synchronize_texture(get(tex)?, slice, level)
+            .map_err(|e| format!("synchronize_texture: {e:?}"))?;
         Ok(true)
     })
 }

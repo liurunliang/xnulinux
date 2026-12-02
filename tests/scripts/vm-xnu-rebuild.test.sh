@@ -11,10 +11,18 @@ P=$T/repo; D=$HOME/w/dvm; X=$D/out/k27/xnu
 rm -rf "$P/scripts/kclink"; mkdir -p "$P/scripts/kclink"	# the linker and the AMFI patch: stand-ins that write the collection
 cat > "$P/scripts/kclink/kclink.py" <<'EOF'
 import sys
-open(sys.argv[3], 'w').write('collection: ' + ' '.join(sys.argv[sys.argv.index('--native') + 1:sys.argv.index('--rebind')]) + '\n')
-print('wrote', sys.argv[3])
+a = sys.argv
+open(a[3], 'w').write('collection: ' + ' '.join(a[a.index('--native') + 1:a.index('--rebind')]) + '\n'
+                      + 'keep: ' + ' '.join(a[a.index('--keep') + 1:a.index('--native')]) + '\n')
+print('wrote', a[3])
 EOF
 echo 'pass' > "$P/scripts/kc-amfi-platform.py"
+# the open-source NFS kexts (scripts/free-kc/lib.sh's nfs_kexts, which fetches and compiles them; free-kc/build.sh's test
+# runs it): a stand-in that writes their descriptions where the real one does
+cat > "$P/scripts/free-kc/lib.sh" <<'EOF'
+O=$HOME/w/free-kc/obj
+nfs_kexts() { mkdir -p "$O/specs"; for k in triggers nfs; do echo "{\"name\": \"$k\"}" > "$O/specs/$k.json"; done; echo "nfs kexts: built"; }
+EOF
 # the kernel's slots from layout numbers (scripts/free-kc/kernel-slots.py, which the tree may or may not have yet): a stand-in
 SLOTS=$P/scripts/free-kc/kernel-slots.py; mkdir -p "$P/scripts/free-kc"
 cat > "$SLOTS" <<'EOF'
@@ -57,6 +65,7 @@ check '... with the kernel installed as /lib/firmware/xnu/kernel.macho' cmp -s "
 check "without Apple's kernelcache: xnulinux's kexts are built all the same ($kexts)" [ "$(built)" = "$kexts" ]
 check '... against build/netinc, which is set up' [ -L "$P/build/netinc/IOKit/network" ]
 check '... and no collection of Apple kexts is linked or installed' not test -e "$F/kc.bin" -o -e "$D/out/k27/natives.txt"
+check '... nor the NFS kexts that go with them' not grep -q 'nfs kexts: built' "$T/out"
 check '... the kernel gets its slots from the layout numbers, there being no kernelcache to take them from' \
   grep -qx 'slots from the layout numbers' "$D/k27/segaddrs.sh"
 check '... and is linked again for them, once' [ "$(grep -c built "$D/k27/builds")" = 2 ]
@@ -72,7 +81,12 @@ check 'without kernel-slots.py in the tree: the script ends well, the slots unto
 rm -rf "$D/out/x12377" "$VM/lib/firmware/xnu"; echo kernelcache > "$D/out/kc/kc27.bin"
 /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
 check "with the kernelcache: the script ends well, the kexts are built" [ $s = 0 -a "$(built)" = "$kexts" ]
-check '... natives.txt lists them for scripts/apple-kc/package.sh' [ "$(sed 's|.*/||; s|\.json$||' "$D/out/k27/natives.txt" 2>/dev/null | sort | tr '\n' ' ')" = "$kexts" ]
-check '... and the collection linked with them is installed as kc.bin' grep -qs "^collection: .*XnuDisk.json" "$F/kc.bin"
+nfs="$HOME/w/free-kc/obj/specs/triggers.json $HOME/w/free-kc/obj/specs/nfs.json"
+check '... natives.txt lists them, and the open-source NFS kexts after them, for scripts/apple-kc/package.sh' \
+  [ "$(grep -v free-kc/obj/specs "$D/out/k27/natives.txt" 2>/dev/null | sed 's|.*/||; s|\.json$||' | sort | tr '\n' ' ')" = "$kexts" \
+    -a "$(grep free-kc/obj/specs "$D/out/k27/natives.txt" | tr '\n' ' ')" = "$nfs " ]
+check '... and the collection linked with them is installed as kc.bin' grep -qs "^collection: .*XnuDisk.json .*$nfs\$" "$F/kc.bin"
+check "... which keeps Apple's kexts of scripts/apple-kc/keep.txt, but not Apple's prelinked NFS client" \
+  eval 'grep -q "^keep: .*com.apple.filesystems.apfs" "$F/kc.bin" && ! grep -q "^keep: .*com.apple.filesystems.nfs" "$F/kc.bin"'
 [ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
 finish

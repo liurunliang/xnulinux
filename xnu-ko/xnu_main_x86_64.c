@@ -132,6 +132,13 @@ module_param(stop_run, int, 0644);
 static int stop_logged;
 static u64_t a_slave_init;
 static volatile unsigned int *xnu_ipi_pending;
+static volatile unsigned int *xnu_host_events;
+#define CONSOLE_CHAN 0
+static int console_open;
+static volatile unsigned int xnu_chans;
+_Static_assert(FKI_CHANNELS <= LINUX64_CHANNELS && FKI_EVENT_CHAN(1) == LINUX64_EVENT_CHAN(1) &&
+	       FKI_CHAN_OPEN == LINUX64_CHAN_OPEN && FKI_CHAN_HUP == LINUX64_CHAN_HUP,
+	       "fki's channels must match linux64_abi.h");
 static unsigned long upcalls_slot[LINUX64_CPU_SLOTS];
 static unsigned long idle_slot[LINUX64_CPU_SLOTS];
 static unsigned long user_run_slot[LINUX64_CPU_SLOTS];
@@ -517,6 +524,71 @@ static int cpu_fn(void *arg)
 	return 0;
 }
 
+static void host_events_post(unsigned slot)
+{
+	unsigned int ev;
+
+	if (slot_to_xnu_cpu[slot] != 0)
+		return;
+	ev = fki_events() & xnu_chans;
+	if (!ev || !xnu_host_events)
+		return;
+	__atomic_fetch_or(xnu_host_events, ev, __ATOMIC_RELEASE);
+	if (xnu_ipi_pending)
+		__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+}
+
+static long console_chan_input(void *buf, unsigned long len)
+{
+	unsigned long in, out;
+	long n;
+
+	if (!console_open)
+		return 0;
+	n = fki_chan_read(CONSOLE_CHAN, buf, len);
+	if (n == 0 && (fki_chan_state(CONSOLE_CHAN, &in, &out) & FKI_CHAN_HUP) && !in)
+		fki_chan_reopen(CONSOLE_CHAN);
+	return n;
+}
+
+static long xnu_chan(struct linux64_chan_req *q)
+{
+	unsigned int n = q->chan, bit;
+	unsigned long in = 0, out = 0;
+	long r;
+
+	if (n >= FKI_CHANNELS)
+		return -19;
+	bit = 1U << n;
+	if (q->op == LINUX64_CHAN_OP_OPEN) {
+		if (xnu_chans & bit)
+			return -16;
+		xnu_chans |= bit;
+		r = fki_chan_open(n);
+		if (r)
+			xnu_chans &= ~bit;
+		return r;
+	}
+	if (!(xnu_chans & bit))
+		return -9;
+	switch (q->op) {
+	case LINUX64_CHAN_OP_CLOSE:
+		fki_chan_close(n);
+		xnu_chans &= ~bit;
+		return 0;
+	case LINUX64_CHAN_OP_READ:
+		return fki_chan_read(n, q->buf, (unsigned long)q->len);
+	case LINUX64_CHAN_OP_WRITE:
+		return fki_chan_write(n, q->buf, (unsigned long)q->len);
+	case LINUX64_CHAN_OP_STATE:
+		r = fki_chan_state(n, &in, &out);
+		q->in = in;
+		q->out = out;
+		return r;
+	}
+	return -22;
+}
+
 /* Linux-world upcall handler called via xnu_world_upcall(). */
 static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2, unsigned slot)
 {
@@ -604,6 +676,8 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			return 0;
 		q->result = 0;
 		n = q->len ? fki_console_read(q->buf, (unsigned long)q->len) : 0;
+		if (n <= 0 && q->len)
+			n = console_chan_input(q->buf, (unsigned long)q->len);
 		if (n > 0) {
 			q->result = n;
 		} else if (ci_file && __atomic_exchange_n(&ci_lock, 1, __ATOMIC_ACQUIRE) == 0) {
@@ -614,6 +688,12 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			}
 			__atomic_store_n(&ci_lock, 0, __ATOMIC_RELEASE);
 		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_CHAN) {
+		struct linux64_chan_req *q = (struct linux64_chan_req *)a1;
+		if (q)
+			q->result = xnu_chan(q);
 		return 0;
 	}
 	if (call == LINUX64_CALL_RAMDISK_SIZE) {
@@ -660,17 +740,22 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		if (!q)
 			return 0;
 		q->result = 0;
+		if (fb_width <= 0 && !in_file) {
+			/* Headless boot with no input source: let XnuInput terminate its poll thread once. */
+			q->result = -19;
+			return 0;
+		}
 		want = (unsigned long)(q->len & ~7ULL);
 		n = want ? fki_input_read(q->buf, want) : 0;
 		if (n >= 8) {
 			q->result = n;
 		} else if (in_file && __atomic_exchange_n(&in_lock, 1, __ATOMIC_ACQUIRE) == 0) {
 			n = want ? fki_file_rw(in_file, 0, q->buf, want, in_off) : 0;
-			if (n >= 8) {
+			if (n > 0) {
 				n &= ~7L;
 				in_off += (fki_u64)n;
-				q->result = n;
 			}
+			q->result = n;
 			__atomic_store_n(&in_lock, 0, __ATOMIC_RELEASE);
 		}
 		return 0;
@@ -721,10 +806,19 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		return 0;
 	}
 	if (call == LINUX64_CALL_DISK_SYNC) {
-		if (dk_file)
-			fki_file_sync(dk_file);
-		if (hd_file && hostdisk_rw)
-			fki_file_sync(hd_file);
+		long r = -6;
+		if (dk_file) {
+			r = fki_file_sync(dk_file);
+			if (hd_file && hostdisk_rw) {
+				long hr = fki_file_sync(hd_file);
+				if (r == 0 && hr < 0)
+					r = hr;
+			}
+		} else if (hd_file && hostdisk_rw) {
+			r = fki_file_sync(hd_file);
+		}
+		if (a1)
+			*(long long *)a1 = r;
 		return 0;
 	}
 	if (call == LINUX64_CALL_CLIP_WAKE) {
@@ -750,7 +844,9 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		return 0;
 	}
 	if (call == LINUX64_CALL_EXTDISK_SYNC) {
-		fki_extdisk_sync();
+		long r = fki_extdisk_sync();
+		if (a1)
+			*(long long *)a1 = r;
 		return 0;
 	}
 	if (call == LINUX64_CALL_EXTDISK_EJECT) {
@@ -924,6 +1020,7 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 			logs("xnu: run stopped by the host (stop_run)");
 		return 1;
 	}
+	host_events_post(slot);
 	return 0;
 }
 
@@ -1462,6 +1559,8 @@ static int run_m2_boot(void)
 	a_slave_init = macho_sym(&img, "_linux64_i386_slave_init");
 	u64_t s_ipi = macho_sym(&img, "_linux64_ipi_pending");
 	xnu_ipi_pending = s_ipi ? (volatile unsigned int *)s_ipi : 0;
+	u64_t s_ev = macho_sym(&img, "_linux64_host_events");
+	xnu_host_events = s_ev ? (volatile unsigned int *)s_ev : 0;
 
 	diag_boot_args_va = (u64_t)ba;
 	diag_version_va = macho_sym(&img, "_version");
@@ -1628,6 +1727,16 @@ static void xnu_cleanup(void)
 		ci_file = 0;
 		ci_off = 0;
 	}
+	for (unsigned int ch = 0; ch < FKI_CHANNELS; ch++) {
+		if (xnu_chans & (1U << ch))
+			fki_chan_close(ch);
+	}
+	xnu_chans = 0;
+	if (console_open) {
+		fki_chan_close(CONSOLE_CHAN);
+		console_open = 0;
+	}
+	xnu_host_events = 0;
 	if (in_file) {
 		fki_file_close(in_file);
 		in_file = 0;
@@ -1702,6 +1811,8 @@ static int __init xnu_init(void)
 	err = fki_random_wait();
 	if (err)
 		return err;
+	if (fki_chan_open(CONSOLE_CHAN) == 0)
+		console_open = 1;
 	if (hostdisk) {
 		hd_file = fki_file_open(hostdisk, hostdisk_rw, &hd_size);
 		if (!hd_file) {

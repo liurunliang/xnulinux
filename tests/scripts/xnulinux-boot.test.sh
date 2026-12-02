@@ -15,7 +15,7 @@ echo 'echo "vm-net-up: stand-in"' > "$P/scripts/vm-net-up.sh"
 for s in xnulinux-boot.sh x86-boot.sh install-service.sh; do	# the system paths, under $R
   sed -e "s|/sys/module|$R/sys/module|g" -e "s|/sys/devices/system/cpu|$R/sys/devices/system/cpu|g" -e "s|/proc/irq|$R/proc/irq|g" \
     -e "s|/proc/sys/vm|$R/proc/sys/vm|g" -e "s|/run/xnu-irq-affinity|$R/run/xnu-irq-affinity|g" -e "s|/etc/|$R/etc/|g" \
-    -e "s|/var/tmp|$R/var/tmp|g" -e "s|/var/log/xnulinux|$R/var/log/xnulinux|g" -e "s|/dev/dri|$R/dev/dri|g" \
+    -e "s|/var/tmp|$R/var/tmp|g" -e "s|/var/log/xnulinux|$R/var/log/xnulinux|g" -e "s|/dev/dri|$R/dev/dri|g" -e "s|/dev/xnu-chan0|$R/dev/xnu-chan0|g" -e "s|/lib/modules|$R/lib/modules|g" \
     -e "s|/proc/cmdline|$R/proc/cmdline|g" -e "s|/lib/firmware/xnu|$R/lib/firmware/xnu|g" -e "s|/run/xnu-x86-|$R/run/xnu-x86-|g" \
     -e '/^export PATH="\/usr\/sbin:\/sbin:\$PATH"$/d' \
     "$REPO/scripts/$s" > "$P/scripts/$s"
@@ -31,7 +31,7 @@ stub make <<'EOF'
 for a in "$@"; do case $a in M=*) d=${a#M=}; n=$(basename "$d"); : > "$d/${n%-ko}.ko";; esac; done
 EOF
 stub modinfo <<'EOF'
-echo SRC1
+[ -e "$T/no-srcversion" ] && echo || echo SRC1	# a kernel without CONFIG_MODULE_SRCVERSION_ALL: an empty field
 EOF
 stub nproc <<'EOF'
 echo 4
@@ -43,6 +43,10 @@ stub systemd-run < /dev/null
 stub sleep <<'EOF'
 case $1 in 20) set -- 0.3;; 5) set -- 0.6;; 3|2|1) set -- 0.2;; esac	# the script's waits, shortened
 PATH=${PATH#*:} exec sleep "$@"
+EOF
+stub timeout <<'EOF'
+[ "$1" != 5 ] || set -- 0.5 "${@:2}"	# the stop's wait for the console, shortened
+PATH=${PATH#*:} exec timeout "$@"
 EOF
 stub dmesg <<'EOF'
 case ${1:-} in -n) echo "$2" > "$T/conlevel";; -C) : > "$T/ring";; *) cat "$T/ring";; esac
@@ -102,7 +106,8 @@ host() {	# a host after its boot: fki.ko loaded by its unit (unless FKI=no), not
   for c in 0 1 2 3; do mkdir -p "$R/sys/devices/system/cpu/cpu$c/cpuidle/state1"; echo 0 > "$R/sys/devices/system/cpu/cpu$c/cpuidle/state1/disable"; done
   echo f > "$R/proc/irq/default_smp_affinity"; echo f > "$R/proc/irq/1/smp_affinity"; echo 3 > "$R/proc/irq/2/smp_affinity"
   printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
-  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel"; echo "${1:-run}" > "$T/scenario"
+  mkdir -p "$R/lib/modules/$(uname -r)/build"; : > "$R/lib/modules/$(uname -r)/build/Module.symvers"	# no fki in vmlinux
+  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion"; echo "${1:-run}" > "$T/scenario"
   [ "${FKI:-}" = no ] || insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156
 }
 boot() { /bin/bash "$P/scripts/xnulinux-boot.sh" "$@" > "$T/out" 2>&1; }
@@ -115,8 +120,10 @@ check 'a start returns 0 once the hosted system runs, and says where its console
 check '... the console level lets an alert (an XNU panic) through to the VM console: 2' is "$T/conlevel" 2
 check "... Linux's device interrupts are off XNU's CPU (CPUS=1 of 4: mask e)" is "$R/proc/irq/default_smp_affinity" e
 check "... XNU's CPU is out of the deep idle states, the others are not" [ "$(cat "$R"/sys/devices/system/cpu/cpu[01]/cpuidle/state1/disable | tr -d '\n')" = 10 ]
+check '... and xnu.ko is given no console input file: its console reads channel 0' not called '^insmod xnu-ko/xnu.ko .*console_in='
 boot stop; s=$?
 check 'stop ends it: status 0, xnu.ko unloaded' [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^hosted system stopped' "$T/out")" != 0 ]
+check '... after a sync typed into the hosted console (channel 0)' is "$R/dev/xnu-chan0" sync
 check '... and gives the interrupts their CPUs back, each its own (f, f, 3)' \
   [ "$(cat "$R/proc/irq/default_smp_affinity" "$R/proc/irq/1/smp_affinity" "$R/proc/irq/2/smp_affinity" | tr '\n' ' ')" = "f f 3 " ]
 check '... and the idle states' is "$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable" 0
@@ -164,6 +171,15 @@ wait_for 10 grep -q '^booting' "$T/out"
 /bin/bash "$P/scripts/xnulinux-boot.sh" stop > "$T/out.stop" 2>&1; kill -TERM $w 2>/dev/null; wait $w; s=$?
 check 'a stop of the service: --wait ends with status 0 and "stopped"' [ $s = 0 -a "$(grep -c '^the hosted system stopped: ' "$T/out")" != 0 ]
 
+# ---- a stop when the hosted console takes no more input (its kernel hangs, the channel's ring full: a write waits for good)
+host; boot
+rm -f "$R/dev/xnu-chan0"; mkfifo "$R/dev/xnu-chan0"	# nobody reads it: a write to it waits, as one to the full channel does
+within 20 boot stop; s=$?
+check 'stop with a console that takes nothing: it does not wait for it, the run is stopped (status 0, xnu.ko unloaded)' \
+  [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^hosted system stopped' "$T/out")" != 0 ]
+check '... and says the sync was not typed' grep -qx 'no sync typed into the hosted console: not taken within 5 s' "$T/out"
+rm -f "$R/dev/xnu-chan0"
+
 # ---- fki.ko not loaded at the start (its load at boot failed: after a kernel update it was the old kernel's)
 FKI=no host; echo "ExecStart=/usr/sbin/insmod /opt/xnulinux/fki-ko/fki.ko carve_base=0x400000000 carve_mb=4060" > "$R/etc/systemd/system/xnulinux-fki.service"
 boot; boot stop
@@ -172,6 +188,28 @@ check "fki.ko not loaded at the start: loaded with its boot unit's carve-out, no
 FKI=no host; boot; boot stop
 check '... and with the default one where there is no such unit (and the start goes on)' \
   [ "$(grep -c '^insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 11 ]
+
+# ---- fki built into the host kernel: vmlinux exports fki_version in the kernel's Module.symvers
+builtin() { printf '0x12345678\tfki_version\tvmlinux\tEXPORT_SYMBOL\t\n' > "$R/lib/modules/$(uname -r)/build/Module.symvers"; }
+FKI=no host; builtin; mkdir -p "$R/sys/module/fki/parameters"; echo 0x200000000 > "$R/sys/module/fki/parameters/carve_base"
+echo 8156 > "$R/sys/module/fki/parameters/carve_mb"; : > "$R/sys/module/fki/parameters/cpu_list"
+boot; s=$?; boot stop
+check 'fki built in, with parameters (a /sys/module entry): the start runs, with neither a build nor a load of fki.ko' \
+  [ $s = 0 -a "$(grep -c 'fki-ko' "$T/calls")$(grep -c '^rmmod fki' "$T/calls")" = 00 ]
+check '... and xnu.ko is built against the kernel alone and loaded' \
+  [ "$(grep -c '^make .*M=.*/xnu-ko modules$' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 11 ]
+FKI=no host; builtin; boot; s=$?; boot stop
+check 'fki built in, without parameters (no /sys/module entry): the same' \
+  [ $s = 0 -a "$(grep -c 'fki-ko' "$T/calls")$(grep -c '^make .*M=.*/xnu-ko modules$' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 011 ]
+
+# ---- no headers of the running kernel (no Module.symvers)
+host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; boot; s=$?
+check 'no Module.symvers: the start fails before any build, saying which file' \
+  [ $s != 0 -a "$(grep -c '^make ' "$T/calls")" = 0 -a "$(grep -c 'Module.symvers' "$T/out")" != 0 ]
+
+# ---- fki.ko not loaded, on a kernel without srcversions (both sides empty)
+FKI=no host; : > "$T/no-srcversion"; boot; s=$?; boot stop
+check 'fki.ko not loaded and no srcversion anywhere: it is loaded, once' [ $s = 0 -a "$(grep -c '^insmod fki-ko/fki.ko' "$T/calls")" = 1 ]
 
 # ---- the installer
 stub uname <<'EOF'

@@ -1,0 +1,41 @@
+SPDX-License-Identifier: APSL-2.0
+
+Deliver FKI v5 host events (linux64_host_events) inside x86_64 linux64_ipi_take()
+so XnuChan and future event-driven drivers receive host wakeups without polling.
+
+diff --git a/osfmk/i386/mp.c b/osfmk/i386/mp.c
+--- a/osfmk/i386/mp.c
++++ b/osfmk/i386/mp.c
+@@ -594,16 +594,17 @@ linux64_ipi_take(void)
+ 	if (cdp == NULL || !cdp->cpu_running) {
+ 		return;
+ 	}
+ 	if (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) &&
+-	    os_atomic_load(&cdp->cpu_signals, relaxed) == 0) {
++	    os_atomic_load(&cdp->cpu_signals, relaxed) == 0 &&
++	    os_atomic_load(&linux64_host_events, relaxed) == 0) {
+ 		return;
+ 	}
+ 	linux64_in_ipi[slot] = 1;
+ 	os_atomic_xchg(&linux64_ipi_pending[slot], 0U, acquire);
+ 	my_cpu = cdp->cpu_number;
+ 	my_word = &cdp->cpu_signals;
+ 
+-	do {
++	while (*my_word) {
+ 		if (i_bit(MP_KDP, my_word) || i_bit(MP_TLB_FLUSH, my_word) ||
+ 		    i_bit(MP_CALL, my_word) || i_bit(MP_CALL_PM, my_word)) {
+ 			cpu_signal_handler(NULL);
+@@ -618,7 +619,11 @@ linux64_ipi_take(void)
+ 			i_bit_clear(MP_AST, my_word);
+ 			ast_check(cpu_to_processor(my_cpu));
+ 		}
+-	} while (*my_word);
++	}
++
++	if (__improbable(os_atomic_load(&linux64_host_events, relaxed) != 0)) {
++		linux64_host_events_take();
++	}
+ 
+ 	linux64_in_ipi[slot] = 0;
+ }

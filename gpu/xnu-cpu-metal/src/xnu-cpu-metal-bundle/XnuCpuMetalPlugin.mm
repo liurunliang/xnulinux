@@ -107,8 +107,7 @@ static void xcmOnLargeStack(void (^body)(void)) {
     else body();
 }
 
-static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &request,
-                                 NSString **warnings, NSString **failure) {
+static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &request, NSString **failure) {
     static void *service = nullptr;
     static void (*build)(void *, void *, uint32_t, const void *, size_t, XcmCodeGenReply) = nullptr;
     static dispatch_once_t once;
@@ -165,7 +164,7 @@ static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &requ
         return nil;
     }
     __block NSData *metallib = nil;
-    __block NSString *warned = nil, *message = nil;
+    __block NSString *message = nil;
     __block bool called = false;
     {
         std::lock_guard<std::mutex> guard(lock);
@@ -183,18 +182,12 @@ static NSData *xcmCodeGenRequest(uint32_t type, const std::vector<uint8_t> &requ
                                                   : [NSString stringWithFormat:@"MTLCompiler failed (status %d)", status];
                           return;
                       }
-                      if (warn) {
-                          warned = [[NSString alloc] initWithBytes:(const uint8_t *)reply + hdr
-                                                            length:warn
-                                                          encoding:NSUTF8StringEncoding];
-                      }
                       metallib = [NSData dataWithBytes:(const uint8_t *)reply + hdr + warn
                                                 length:length - hdr - warn];
                   });
         });
     }
     if (!called) message = @"MTLCompiler did not respond";
-    if (warnings) *warnings = warned;
     if (failure) *failure = message;
     return metallib;
 }
@@ -366,6 +359,7 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     MTLPixelFormat _pixelFormat;
     NSUInteger _width, _height, _depth, _mipLevels, _sampleCount, _arrayLength;
     MTLTextureUsage _usage;
+    MTLTextureSwizzleChannels _swizzle;
     MTLResourceOptions _options;
     MTLPurgeableState _purgeable;
     IOSurfaceRef _iosurface;
@@ -387,6 +381,11 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
 - (void)displayWriteDone;
 @end
 
+// MTLTextureSwizzleChannels as xnu_m2v.h takes it: a byte each, red lowest
+static uint32_t xcmSwizzleWord(MTLTextureSwizzleChannels c) {
+    return (uint32_t)c.red | (uint32_t)c.green << 8 | (uint32_t)c.blue << 16 | (uint32_t)c.alpha << 24;
+}
+
 @implementation XcmTexture
 - (instancetype)initWithHandle:(Xm2vTexture *)h device:(id)dev descriptor:(MTLTextureDescriptor *)desc {
     if ((self = [super init])) {
@@ -401,6 +400,7 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
         _sampleCount = desc.sampleCount;
         _arrayLength = desc.arrayLength;
         _usage = desc.usage;
+        _swizzle = desc.swizzle;
         _options = desc.resourceOptions;
         _purgeable = MTLPurgeableStateNonVolatile;
     }
@@ -760,10 +760,22 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
                                     textureType:(MTLTextureType)textureType
                                          levels:(NSRange)levelRange
                                          slices:(NSRange)sliceRange {
+    return [self xcmViewWithPixelFormat:pixelFormat textureType:textureType levels:levelRange slices:sliceRange swizzle:nullptr];
+}
+// A view without a swizzle of its own (nullptr) reads through this texture's
+- (id<MTLTexture>)xcmViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                             textureType:(MTLTextureType)textureType
+                                  levels:(NSRange)levelRange
+                                  slices:(NSRange)sliceRange
+                                 swizzle:(const MTLTextureSwizzleChannels *)swizzle {
     if (!_handle) return nil;
-    Xm2vTexture *vh = xm2v_texture_new_view(_handle, (uint64_t)pixelFormat, (uint64_t)textureType,
-                                            levelRange.location, levelRange.length,
-                                            sliceRange.location, sliceRange.length);
+    Xm2vTexture *vh = swizzle
+        ? xm2v_texture_new_view_with_swizzle(_handle, (uint64_t)pixelFormat, (uint64_t)textureType,
+                                             levelRange.location, levelRange.length,
+                                             sliceRange.location, sliceRange.length, xcmSwizzleWord(*swizzle))
+        : xm2v_texture_new_view(_handle, (uint64_t)pixelFormat, (uint64_t)textureType,
+                                levelRange.location, levelRange.length,
+                                sliceRange.location, sliceRange.length);
     if (!vh) return nil;
     MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
     desc.textureType = textureType;
@@ -777,6 +789,7 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
     bool cubes = textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray;
     desc.arrayLength = cubes ? MAX(1ul, sliceRange.length / 6) : sliceRange.length;
     desc.usage = _usage;
+    desc.swizzle = swizzle ? *swizzle : _swizzle;
     desc.resourceOptions = _options;
     XcmTexture *view = [[XcmTexture alloc] initWithHandle:vh device:_device descriptor:desc];
     if (view && _iosurface && levelRange.location == 0 && sliceRange.location == 0) {
@@ -804,15 +817,12 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
                                          levels:(NSRange)levelRange
                                          slices:(NSRange)sliceRange
                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
-    (void)swizzle;
-    return [self newTextureViewWithPixelFormat:pixelFormat textureType:textureType levels:levelRange slices:sliceRange];
+    return [self xcmViewWithPixelFormat:pixelFormat textureType:textureType levels:levelRange slices:sliceRange swizzle:&swizzle];
 }
 - (id<MTLHeap>)heap { return nil; }
 - (NSUInteger)heapOffset { return 0; }
 - (BOOL)isAliasable { return NO; }
-- (MTLTextureSwizzleChannels)swizzle {
-    return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
-}
+- (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
 - (MTLResourceID)gpuResourceID {
     MTLResourceID rid = { _handle ? xm2v_texture_gpu_resource_id(_handle) : 0 };
     return rid;
@@ -831,6 +841,7 @@ static void xcmFillTextureDesc(MTLTextureDescriptor *desc, Xm2vTextureDesc &td) 
     td.array_length = desc.arrayLength;
     td.resource_options = (uint64_t)desc.resourceOptions;
     td.usage = (uint64_t)desc.usage;
+    td.swizzle = xcmSwizzleWord(desc.swizzle);
 }
 
 @implementation XcmBuffer (LinearTextures)
@@ -1674,6 +1685,14 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 }
 - (void)useHeap:(id<MTLHeap>)heap { (void)heap; }
 - (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                         threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (!_handle || ![(id)indirectBuffer isKindOfClass:[XcmBuffer class]]) return;
+    [_cmdBuf retainResource:indirectBuffer];
+    if (!xm2v_compute_encoder_dispatch_threadgroups_indirect(_handle, ((XcmBuffer *)indirectBuffer)->_handle, indirectBufferOffset,
+            threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth))
+        fprintf(stderr, "XCM dispatchThreadgroups(indirect) FAILED: %s\n", xm2v_last_error());
+}
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     if (_handle) {
         xm2v_compute_encoder_dispatch_threadgroups(_handle,
@@ -1919,12 +1938,61 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setVertexSamplerState:samplers[i] atIndex:range.location + i];
 }
-- (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count { if (count) [self setViewport:viewports[0]]; }
-- (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count { if (count) [self setScissorRect:rects[0]]; }
+- (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
+    if (count == 1) { [self setViewport:viewports[0]]; return; }
+    static_assert(sizeof(MTLViewport) == sizeof(Xm2vViewport), "MTLViewport is six doubles");
+    if (_handle && !xm2v_render_encoder_set_viewports(_handle, (const Xm2vViewport *)viewports, count))
+        fprintf(stderr, "XCM setViewports(%lu) FAILED: %s\n", (unsigned long)count, xm2v_last_error());
+}
+- (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count {
+    if (count == 1) { [self setScissorRect:rects[0]]; return; }
+    static_assert(sizeof(MTLScissorRect) == sizeof(Xm2vScissorRect), "MTLScissorRect is four words");
+    if (_handle && !xm2v_render_encoder_set_scissor_rects(_handle, (const Xm2vScissorRect *)rects, count))
+        fprintf(stderr, "XCM setScissorRects(%lu) FAILED: %s\n", (unsigned long)count, xm2v_last_error());
+}
 // State the CPU backend keeps at its defaults (fill, clip, bias, blend constant, stencil reference) and residency hints.
-- (void)setTriangleFillMode:(MTLTriangleFillMode)mode { (void)mode; }
-- (void)setDepthClipMode:(MTLDepthClipMode)mode { (void)mode; }
-- (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c { (void)b; (void)s; (void)c; }
+- (void)setTriangleFillMode:(MTLTriangleFillMode)mode {
+    if (_handle && !xm2v_render_encoder_set_triangle_fill_mode(_handle, (uint64_t)mode))
+        fprintf(stderr, "XCM setTriangleFillMode(%lu) FAILED: %s\n", (unsigned long)mode, xm2v_last_error());
+}
+- (void)setDepthClipMode:(MTLDepthClipMode)mode {
+    if (_handle && !xm2v_render_encoder_set_depth_clip_mode(_handle, (uint64_t)mode))
+        fprintf(stderr, "XCM setDepthClipMode(%lu) FAILED: %s\n", (unsigned long)mode, xm2v_last_error());
+}
+- (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c {
+    if (_handle && !xm2v_render_encoder_set_depth_bias(_handle, b, s, c))
+        fprintf(stderr, "XCM setDepthBias FAILED: %s\n", xm2v_last_error());
+}
+- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+    if (_handle && !xm2v_render_encoder_set_color_store_action(_handle, (uint64_t)action, index))
+        fprintf(stderr, "XCM setColorStoreAction(%lu, %lu) FAILED: %s\n", (unsigned long)action, (unsigned long)index, xm2v_last_error());
+}
+- (void)setDepthStoreAction:(MTLStoreAction)action {
+    if (_handle && !xm2v_render_encoder_set_depth_store_action(_handle, (uint64_t)action))
+        fprintf(stderr, "XCM setDepthStoreAction(%lu) FAILED: %s\n", (unsigned long)action, xm2v_last_error());
+}
+- (void)setStencilStoreAction:(MTLStoreAction)action {
+    if (_handle && !xm2v_render_encoder_set_stencil_store_action(_handle, (uint64_t)action))
+        fprintf(stderr, "XCM setStencilStoreAction(%lu) FAILED: %s\n", (unsigned long)action, xm2v_last_error());
+}
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType indirectBuffer:(id<MTLBuffer>)indirectBuffer
+  indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (!_handle || !_hasPipeline || ![(id)indirectBuffer isKindOfClass:[XcmBuffer class]]) return;
+    [_cmdBuf retainResource:indirectBuffer];
+    if (!xm2v_render_encoder_draw_primitives_indirect(_handle, (uint64_t)primitiveType, ((XcmBuffer *)indirectBuffer)->_handle,
+                                                      indirectBufferOffset))
+        fprintf(stderr, "XCM drawPrimitives(indirect) FAILED: %s\n", xm2v_last_error());
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset
+               indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (!_handle || !_hasPipeline || ![(id)indexBuffer isKindOfClass:[XcmBuffer class]] ||
+        ![(id)indirectBuffer isKindOfClass:[XcmBuffer class]]) return;
+    [_cmdBuf retainResource:indexBuffer]; [_cmdBuf retainResource:indirectBuffer];
+    if (!xm2v_render_encoder_draw_indexed_primitives_indirect(_handle, (uint64_t)primitiveType, (uint64_t)indexType,
+            ((XcmBuffer *)indexBuffer)->_handle, indexBufferOffset, ((XcmBuffer *)indirectBuffer)->_handle, indirectBufferOffset))
+        fprintf(stderr, "XCM drawIndexedPrimitives(indirect) FAILED: %s\n", xm2v_last_error());
+}
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
     if (_handle) xm2v_render_encoder_set_blend_color(_handle, r, g, b, a);
 }
@@ -1934,7 +2002,10 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
     if (_handle) xm2v_render_encoder_set_stencil_reference_values(_handle, f, b);
 }
-- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset { (void)mode; (void)offset; }
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+    if (_handle && !xm2v_render_encoder_set_visibility_result_mode(_handle, (uint64_t)mode, offset))
+        fprintf(stderr, "XCM setVisibilityResultMode(%lu, %lu) FAILED: %s\n", (unsigned long)mode, (unsigned long)offset, xm2v_last_error());
+}
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)st {
     if (!_handle || !r) return;
     [_cmdBuf retainResource:r];
@@ -2081,6 +2152,14 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
      sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
             sourceSize:(MTLSize)sz toTexture:(id<MTLTexture>)dst
       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin {
+    [self copyFromBuffer:src sourceOffset:srcOff sourceBytesPerRow:bpr sourceBytesPerImage:bpi sourceSize:sz toTexture:dst
+        destinationSlice:slice destinationLevel:level destinationOrigin:origin options:MTLBlitOptionNone];
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)srcOff
+     sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
+            sourceSize:(MTLSize)sz toTexture:(id<MTLTexture>)dst
+      destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
+               options:(MTLBlitOption)options {
     if (!_handle || !src || !dst || ![(id)src isKindOfClass:[XcmBuffer class]] || ![(id)dst isKindOfClass:[XcmTexture class]]) return;
     [_cmdBuf retainResource:src]; [_cmdBuf retainResource:dst];
     if (((XcmTexture *)dst)->_iosurface) {
@@ -2088,16 +2167,23 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
         [_cmdBuf markDirtyIOSurfaceTexture:(XcmTexture *)dst];
     }
     xm2v_blit_encoder_copy_buffer_to_texture(_handle, ((XcmBuffer *)src)->_handle, srcOff, bpr, bpi,
-        sz.width, sz.height, sz.depth, ((XcmTexture *)dst)->_handle, slice, level, origin.x, origin.y, origin.z);
+        sz.width, sz.height, sz.depth, ((XcmTexture *)dst)->_handle, slice, level, origin.x, origin.y, origin.z, options);
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
            sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)sz toBuffer:(id<MTLBuffer>)dst
       destinationOffset:(NSUInteger)dstOff destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi {
+    [self copyFromTexture:src sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:sz toBuffer:dst
+        destinationOffset:dstOff destinationBytesPerRow:bpr destinationBytesPerImage:bpi options:MTLBlitOptionNone];
+}
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
+           sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)sz toBuffer:(id<MTLBuffer>)dst
+      destinationOffset:(NSUInteger)dstOff destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi
+                options:(MTLBlitOption)options {
     if (!_handle || !src || !dst || ![(id)src isKindOfClass:[XcmTexture class]] || ![(id)dst isKindOfClass:[XcmBuffer class]]) return;
     [_cmdBuf retainResource:src]; [_cmdBuf retainResource:dst];
     [(XcmTexture *)src syncFromIOSurfaceIfNeeded];
     xm2v_blit_encoder_copy_texture_to_buffer(_handle, ((XcmTexture *)src)->_handle, slice, level,
-        origin.x, origin.y, origin.z, sz.width, sz.height, sz.depth, ((XcmBuffer *)dst)->_handle, dstOff, bpr, bpi);
+        origin.x, origin.y, origin.z, sz.width, sz.height, sz.depth, ((XcmBuffer *)dst)->_handle, dstOff, bpr, bpi, options);
 }
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz toTexture:(id<MTLTexture>)dst
@@ -2111,6 +2197,49 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     }
     xm2v_blit_encoder_copy_texture_to_texture(_handle, ((XcmTexture *)src)->_handle, ss, sl,
         so.x, so.y, so.z, sz.width, sz.height, sz.depth, ((XcmTexture *)dst)->_handle, ds, dl, do_.x, do_.y, do_.z);
+}
+// Source and destination of a texture copy
+- (BOOL)copyTakes:(id<MTLTexture>)src to:(id<MTLTexture>)dst {
+    if (!_handle || !src || !dst || ![(id)src isKindOfClass:[XcmTexture class]] || ![(id)dst isKindOfClass:[XcmTexture class]]) return NO;
+    [_cmdBuf retainResource:src]; [_cmdBuf retainResource:dst];
+    [(XcmTexture *)src syncFromIOSurfaceIfNeeded];
+    if (((XcmTexture *)dst)->_iosurface) {
+        [(XcmTexture *)dst syncFromIOSurfaceIfNeeded];   // the copy may cover a part; the write-back covers all
+        [_cmdBuf markDirtyIOSurfaceTexture:(XcmTexture *)dst];
+    }
+    return YES;
+}
+- (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
+    if (![self copyTakes:src to:dst]) return;
+    xm2v_blit_encoder_copy_texture(_handle, ((XcmTexture *)src)->_handle, ((XcmTexture *)dst)->_handle);
+}
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
+              toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
+             sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount {
+    if (![self copyTakes:src to:dst]) return;
+    xm2v_blit_encoder_copy_texture_slices(_handle, ((XcmTexture *)src)->_handle, ss, sl, ((XcmTexture *)dst)->_handle, ds, dl,
+        sliceCount, levelCount);
+}
+// Hints about who reads a texture next: the contents stay what they are
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture {
+    if (!_handle || !texture || ![(id)texture isKindOfClass:[XcmTexture class]]) return;
+    [_cmdBuf retainResource:texture];
+    xm2v_blit_encoder_optimize_contents(_handle, ((XcmTexture *)texture)->_handle, true);
+}
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    if (!_handle || !texture || ![(id)texture isKindOfClass:[XcmTexture class]]) return;
+    [_cmdBuf retainResource:texture];
+    xm2v_blit_encoder_optimize_contents_slice_level(_handle, ((XcmTexture *)texture)->_handle, slice, level, true);
+}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {
+    if (!_handle || !texture || ![(id)texture isKindOfClass:[XcmTexture class]]) return;
+    [_cmdBuf retainResource:texture];
+    xm2v_blit_encoder_optimize_contents(_handle, ((XcmTexture *)texture)->_handle, false);
+}
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    if (!_handle || !texture || ![(id)texture isKindOfClass:[XcmTexture class]]) return;
+    [_cmdBuf retainResource:texture];
+    xm2v_blit_encoder_optimize_contents_slice_level(_handle, ((XcmTexture *)texture)->_handle, slice, level, false);
 }
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (!_handle || !buffer || ![(id)buffer isKindOfClass:[XcmBuffer class]]) return;
@@ -2129,6 +2258,11 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
         xm2v_blit_encoder_synchronize_buffer(_handle, ((XcmBuffer *)resource)->_handle);
     else if ([resource isKindOfClass:[XcmTexture class]])
         xm2v_blit_encoder_synchronize_texture(_handle, ((XcmTexture *)resource)->_handle);
+}
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
+    if (!_handle || !texture || ![(id)texture isKindOfClass:[XcmTexture class]]) return;
+    [_cmdBuf retainResource:texture];
+    xm2v_blit_encoder_synchronize_texture_slice_level(_handle, ((XcmTexture *)texture)->_handle, slice, level);
 }
 - (void)updateFence:(id<MTLFence>)fence {
     if (!_handle || !fence || ![(id)fence isKindOfClass:[XcmFence class]]) return;
@@ -2406,40 +2540,61 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (!_handle || !desc) return nil;
     Xm2vRenderPassDesc rd = {};
     rd.color_attachment_count = 8;
+    // One attachment; NO where it has no texture of this device
+    auto attach = [&](MTLRenderPassAttachmentDescriptor *a, Xm2vRenderPassAttachment &out) -> BOOL {
+        if (!a || !a.texture || ![a.texture isKindOfClass:[XcmTexture class]]) return NO;
+        XcmTexture *xt = (XcmTexture *)a.texture;
+        [self retainResource:xt];
+        if (a.loadAction == MTLLoadActionLoad) [xt syncFromIOSurfaceIfNeeded];
+        if (xt->_iosurface && a.storeAction != MTLStoreActionDontCare) [self markDirtyIOSurfaceTexture:xt];
+        out.texture = xt->_handle;
+        out.level = a.level;
+        out.slice = a.slice;
+        out.depth_plane = a.depthPlane;
+        if (a.resolveTexture && [a.resolveTexture isKindOfClass:[XcmTexture class]]) {
+            XcmTexture *rt = (XcmTexture *)a.resolveTexture;
+            [self retainResource:rt];
+            if (rt->_iosurface) {
+                [rt syncFromIOSurfaceIfNeeded];   // the pass may cover a part; the write-back covers all
+                [self markDirtyIOSurfaceTexture:rt];
+            }
+            out.resolve_texture = rt->_handle;
+            out.resolve_level = a.resolveLevel;
+            out.resolve_slice = a.resolveSlice;
+            out.resolve_depth_plane = a.resolveDepthPlane;
+        }
+        out.load_action = (uint64_t)a.loadAction;
+        out.store_action = (uint64_t)a.storeAction;
+        out.store_action_options = (uint64_t)a.storeActionOptions;
+        return YES;
+    };
     for (int i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *ca = desc.colorAttachments[i];
-        if (ca && ca.texture && [ca.texture isKindOfClass:[XcmTexture class]]) {
-            XcmTexture *xt = (XcmTexture *)ca.texture;
-            [self retainResource:xt];
-            if (ca.loadAction == MTLLoadActionLoad) [xt syncFromIOSurfaceIfNeeded];
-            if (xt->_iosurface && ca.storeAction != MTLStoreActionDontCare)
-                [self markDirtyIOSurfaceTexture:xt];
-            rd.color_attachments[i].texture = xt->_handle;
-            rd.color_attachments[i].level = ca.level;
-            rd.color_attachments[i].slice = ca.slice;
-            rd.color_attachments[i].load_action = (uint64_t)ca.loadAction;
-            rd.color_attachments[i].store_action = (uint64_t)ca.storeAction;
+        if (attach(ca, rd.color_attachments[i].at)) {
             rd.color_attachments[i].clear_r = ca.clearColor.red;
             rd.color_attachments[i].clear_g = ca.clearColor.green;
             rd.color_attachments[i].clear_b = ca.clearColor.blue;
             rd.color_attachments[i].clear_a = ca.clearColor.alpha;
         }
     }
-    if (desc.depthAttachment.texture && [desc.depthAttachment.texture isKindOfClass:[XcmTexture class]]) {
-        [self retainResource:desc.depthAttachment.texture];
-        rd.depth_texture = ((XcmTexture *)desc.depthAttachment.texture)->_handle;
-        rd.depth_load_action = (uint64_t)desc.depthAttachment.loadAction;
-        rd.depth_store_action = (uint64_t)desc.depthAttachment.storeAction;
+    if (attach(desc.depthAttachment, rd.depth)) {
         rd.clear_depth = desc.depthAttachment.clearDepth;
+        rd.depth_resolve_filter = (uint64_t)desc.depthAttachment.depthResolveFilter;
     }
-    if (desc.stencilAttachment.texture && [desc.stencilAttachment.texture isKindOfClass:[XcmTexture class]]) {
-        [self retainResource:desc.stencilAttachment.texture];
-        rd.stencil_texture = ((XcmTexture *)desc.stencilAttachment.texture)->_handle;
-        rd.stencil_load_action = (uint64_t)desc.stencilAttachment.loadAction;
-        rd.stencil_store_action = (uint64_t)desc.stencilAttachment.storeAction;
+    if (attach(desc.stencilAttachment, rd.stencil)) {
         rd.clear_stencil = desc.stencilAttachment.clearStencil;
+        rd.stencil_resolve_filter = (uint64_t)desc.stencilAttachment.stencilResolveFilter;
     }
+    if (desc.visibilityResultBuffer && [(id)desc.visibilityResultBuffer isKindOfClass:[XcmBuffer class]]) {
+        [self retainResource:desc.visibilityResultBuffer];
+        rd.visibility_result_buffer = ((XcmBuffer *)desc.visibilityResultBuffer)->_handle;
+    }
+    rd.render_target_array_length = desc.renderTargetArrayLength;
+    rd.render_target_width = desc.renderTargetWidth;
+    rd.render_target_height = desc.renderTargetHeight;
+    rd.default_raster_sample_count = desc.defaultRasterSampleCount;
     Xm2vRenderEncoder *eh = xm2v_render_encoder_new(_handle, &rd);
+    if (!eh) fprintf(stderr, "XCM renderCommandEncoderWithDescriptor FAILED: %s\n", xm2v_last_error());
     if (xcmTraceOn()) {
         MTLRenderPassColorAttachmentDescriptor *ca0 = desc.colorAttachments[0];
         id t0 = ca0 ? ca0.texture : nil;
@@ -2534,11 +2689,42 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 
 /* ======================== Dynamic _MTLDevice Subclass ======================== */
 
-static Xm2vDevice *gXm2vDevice = nullptr;
+// The bridge's device. A process that finds what the device can do in the registry (XcmCaps, below) gets its Metal device
+// at once and opens this one behind it, on another thread: whoever needs the handle first waits for it there. Metal
+// makes the device while the application's first window waits for it, and what the open takes (a Vulkan instance and
+// a device made on the host: 0.6 s on an NVIDIA host) is time the main thread has work for. An open that fails there
+// ends the process (initWithAcceleratorPort).
+static Xm2vDevice *gXm2vDeviceOpened = nullptr;
+static std::atomic<bool> gDeviceOpening{false};
+static dispatch_group_t gDeviceOpenGroup;
+static Xm2vDevice *xcmDeviceHandle() {
+    if (__builtin_expect(gDeviceOpening.load(std::memory_order_acquire), 0))
+        dispatch_group_wait(gDeviceOpenGroup, DISPATCH_TIME_FOREVER);
+    return gXm2vDeviceOpened;
+}
+#define gXm2vDevice xcmDeviceHandle()
+
+// What Metal asks of a device before it draws with it. The first process that opens the GPU after a boot (WindowServer)
+// leaves this on the accelerator's registry entry (kexts/XnuDrm: the property "XnuMetalCaps", written once), and later
+// processes answer from it while their own device is still opening. In memory only: a new boot asks the device again.
+struct XcmCaps {
+    uint32_t magic, version;            // 'XCAP', 1
+    char backend[16];                   // "venus" or "remote": the driver the answers are of
+    char name[128];
+    uint64_t maxBufferLength, threads[3];
+    uint32_t nFamilies, sampleCountMask; // sampleCountMask: bit (1u << c) for c in {1,2,4,8,16}; 0 = uncached
+    struct { int64_t family; uint64_t yes; } families[32];
+};
+static const uint32_t kXcmCapsMagic = 0x58434150, kXcmCapsVersion = 1;
+static const int64_t kXcmCapsFamilies[] = { 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010,   // Apple1..
+                                            2001, 2002, 3001, 3002, 3003, 4001, 4002, 5001, 5002 };  // Mac, Common, MacCatalyst, Metal3, Metal4
+static XcmCaps gCaps;
+static bool gCapsKnown;     // set before the device object is made, never changed after
 static uint64_t gRegistryID = 0x584e554350550001ULL;
 static id gSingletonDevice = nil;
 
 static NSString *xcmDev_name(id, SEL) {
+    if (gCapsKnown && gCaps.name[0]) return [NSString stringWithUTF8String:gCaps.name];
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     static const void *cachedDev = nullptr;
     static NSString *cachedName = nil;
@@ -2552,11 +2738,11 @@ static NSString *xcmDev_name(id, SEL) {
     }
     os_unfair_lock_unlock(&lock);
     char buf[256] = {};
-    NSString *name = (xm2v_device_name(gXm2vDevice, buf, sizeof(buf)) > 0 && buf[0])
+    NSString *name = (xm2v_device_name((const Xm2vDevice *)d, buf, sizeof(buf)) > 0 && buf[0])
         ? [NSString stringWithUTF8String:buf]
         : @"XnuMetal";
     os_unfair_lock_lock(&lock);
-    if (gXm2vDevice == d) { cachedDev = d; cachedName = name; }
+    if (gXm2vDeviceOpened == d) { cachedDev = d; cachedName = name; }
     os_unfair_lock_unlock(&lock);
     return name;
 }
@@ -2566,6 +2752,7 @@ static BOOL xcmDev_isHeadless(id, SEL) { return NO; }
 static BOOL xcmDev_isRemovable(id, SEL) { return NO; }
 static BOOL xcmDev_hasUnifiedMemory(id, SEL) { return YES; }
 static NSUInteger xcmDev_maxBufferLength(id, SEL) {
+    if (gCapsKnown && gCaps.maxBufferLength) return (NSUInteger)gCaps.maxBufferLength;
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     static const void *cachedDev = nullptr;
     static NSUInteger cachedMax = 0;
@@ -2578,10 +2765,10 @@ static NSUInteger xcmDev_maxBufferLength(id, SEL) {
         return v;
     }
     os_unfair_lock_unlock(&lock);
-    NSUInteger v = (NSUInteger)xm2v_device_max_buffer_length(gXm2vDevice);
+    NSUInteger v = (NSUInteger)xm2v_device_max_buffer_length((const Xm2vDevice *)d);
     if (!v) v = 256 * 1024 * 1024;
     os_unfair_lock_lock(&lock);
-    if (gXm2vDevice == d) { cachedDev = d; cachedMax = v; }
+    if (gXm2vDeviceOpened == d) { cachedDev = d; cachedMax = v; }
     os_unfair_lock_unlock(&lock);
     return v;
 }
@@ -2600,6 +2787,7 @@ static uint64_t xcmDev_recommendedMaxWorkingSetSize(id self, SEL) {
     return ws;
 }
 static MTLSize xcmDev_maxThreadsPerThreadgroup(id, SEL) {
+    if (gCapsKnown) return MTLSizeMake((NSUInteger)gCaps.threads[0], (NSUInteger)gCaps.threads[1], (NSUInteger)gCaps.threads[2]);
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     static const void *cachedDev = nullptr;
     static MTLSize cachedSize = {256, 256, 256};
@@ -2613,10 +2801,10 @@ static MTLSize xcmDev_maxThreadsPerThreadgroup(id, SEL) {
     }
     os_unfair_lock_unlock(&lock);
     uint64_t v[3] = {256, 256, 256};
-    xm2v_device_max_threads_per_threadgroup(gXm2vDevice, v);
+    xm2v_device_max_threads_per_threadgroup((const Xm2vDevice *)d, v);
     MTLSize s = MTLSizeMake((NSUInteger)v[0], (NSUInteger)v[1], (NSUInteger)v[2]);
     os_unfair_lock_lock(&lock);
-    if (gXm2vDevice == d) { cachedDev = d; cachedSize = s; }
+    if (gXm2vDeviceOpened == d) { cachedDev = d; cachedSize = s; }
     os_unfair_lock_unlock(&lock);
     return s;
 }
@@ -2630,7 +2818,37 @@ static NSUInteger xcmDev_minTileAlign(id, SEL, MTLPixelFormat) { return 16; }
 static NSUInteger xcmDev_align16(id, SEL) { return 16; }
 static NSUInteger xcmDev_rwTexTier(id, SEL) { return MTLReadWriteTextureTier2; }
 static BOOL xcmDev_yes(id, SEL) { return YES; }
-static BOOL xcmDev_supportsSampleCount(id, SEL, NSUInteger c) { return c == 1; }
+// The device's own answer: the counts its textures take as render targets and as multisample textures in a shader
+static BOOL xcmDev_supportsSampleCount(id, SEL, NSUInteger c) {
+    if (c == 0) return NO;
+    if (gCapsKnown && gCaps.sampleCountMask)
+        return (c < 32) ? ((gCaps.sampleCountMask & (1u << c)) != 0) : NO;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static const void *cachedDev = nullptr;
+    static uint32_t cachedKnown = 0, cachedYes = 0;
+    const void *d = gXm2vDevice;
+    if (!d) return NO;
+    if (c < 32) {
+        uint32_t bit = 1u << c;
+        os_unfair_lock_lock(&lock);
+        if (cachedDev == d && (cachedKnown & bit)) {
+            BOOL yes = (cachedYes & bit) != 0;
+            os_unfair_lock_unlock(&lock);
+            return yes;
+        }
+        os_unfair_lock_unlock(&lock);
+        bool yes = xm2v_device_supports_texture_sample_count((const Xm2vDevice *)d, c);
+        os_unfair_lock_lock(&lock);
+        if (gXm2vDeviceOpened == d) {
+            if (cachedDev != d) { cachedDev = d; cachedKnown = 0; cachedYes = 0; }
+            cachedKnown |= bit;
+            if (yes) cachedYes |= bit;
+        }
+        os_unfair_lock_unlock(&lock);
+        return yes ? YES : NO;
+    }
+    return xm2v_device_supports_texture_sample_count((const Xm2vDevice *)d, c) ? YES : NO;
+}
 static BOOL xcmDev_supportsFeatureSet(id, SEL, NSUInteger) { return YES; }
 // A device's families do not change, and the bridge audits its whole format table to answer for one. Metal asks
 // several times for every MTLPixelFormatGetInfoForDevice, which CoreAnimation calls for each surface it makes: half of
@@ -2640,6 +2858,9 @@ static bool xcmBridgeSupportsFamily(int64_t family) {
     static const void *dev;
     static struct { int64_t family; bool yes; } known[32];
     static unsigned n;
+    if (gCapsKnown) {
+        for (uint32_t i = 0; i < gCaps.nFamilies; i++) if (gCaps.families[i].family == family) return gCaps.families[i].yes != 0;
+    }
     const void *d = gXm2vDevice;
     if (!d) return false;
     os_unfair_lock_lock(&lock);
@@ -2852,6 +3073,7 @@ static id xcmDev_newTexture(id self, SEL, MTLTextureDescriptor *desc) {
     td.array_length = desc.arrayLength;
     td.resource_options = (uint64_t)desc.resourceOptions;
     td.usage = (uint64_t)desc.usage;
+    td.swizzle = xcmSwizzleWord(desc.swizzle);
     Xm2vTexture *t = xm2v_texture_new(gXm2vDevice, &td);
     if (!t) {
         const char *err = xm2v_last_error() ?: "?";
@@ -3054,7 +3276,8 @@ static NSString *xcmQuoteArg(NSString *text) {
 }
 
 static NSString *xcmCompileArguments(MTLCompileOptions *options) {
-    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:@"--driver-mode=metal", @"-x", @"metal", nil];
+    // -w: warnings are not reported
+    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:@"--driver-mode=metal", @"-x", @"metal", @"-w", nil];
     NSUInteger version = (options && options.languageVersion) ? (NSUInteger)options.languageVersion : (NSUInteger)MTLLanguageVersion3_1;
     unsigned major = (unsigned)(version >> 16), minor = (unsigned)(version & 0xffff);
     [args addObject:[NSString stringWithFormat:(major >= 3 ? @"-std=metal%u.%u" : @"-std=macos-metal%u.%u"), major, minor]];
@@ -3113,19 +3336,16 @@ static id xcmDev_newLibraryWithSource(id self, SEL, NSString *source, MTLCompile
     memcpy(req.data() + 8, &optionBytes, 8);
     memcpy(req.data() + 16, text.bytes, text.length);
     memcpy(req.data() + 16 + sourceBytes, argC, optionBytes);
-    NSString *warnings = nil, *failure = nil;
-    NSData *metallib = xcmCodeGenRequest(13, req, &warnings, &failure);
+    NSString *failure = nil;
+    NSData *metallib = xcmCodeGenRequest(13, req, &failure);
     if (!metallib) {
         if (xcmTraceOn()) fprintf(stderr, "XCM newLibraryWithSource failed: %s\n", failure.UTF8String ?: "?");
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
                                             userInfo:@{NSLocalizedDescriptionKey: failure ?: @"Metal source compilation failed"}];
         return nil;
     }
-    id<MTLLibrary> lib = xcmDev_newLibraryFromNSData(self, metallib, "source", error);
-    if (lib && warnings.length && error)
-        *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileWarning
-                                 userInfo:@{NSLocalizedDescriptionKey: warnings}];
-    return lib;
+    // A source that compiles leaves `error` nil, warnings or not, as a Mac's own device does
+    return xcmDev_newLibraryFromNSData(self, metallib, "source", error);
 }
 static void xcmDev_newLibraryWithSourceAsync(id self, SEL, NSString *source, MTLCompileOptions *options, MTLNewLibraryCompletionHandler handler) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -3172,8 +3392,8 @@ static id xcmDev_newLibraryWithStitched(id self, SEL, MTLStitchedLibraryDescript
     pushWord(0x7074666d); pushWord(0); // 'ptfm'
     pushWord(0x61726964); pushWord(0); // 'arid'
 
-    NSString *warnings = nil, *failure = nil;
-    NSData *metallib = xcmCodeGenRequest(14, req, &warnings, &failure);
+    NSString *failure = nil;
+    NSData *metallib = xcmCodeGenRequest(14, req, &failure);
     if (!metallib) {
         if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain
                                                 code:MTLLibraryErrorCompileFailure
@@ -3325,6 +3545,10 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
     rd.depth_attachment_pixel_format = (uint64_t)desc.depthAttachmentPixelFormat;
     rd.stencil_attachment_pixel_format = (uint64_t)desc.stencilAttachmentPixelFormat;
     rd.sample_count = desc.rasterSampleCount;
+    rd.alpha_to_coverage = desc.isAlphaToCoverageEnabled;
+    rd.alpha_to_one = desc.isAlphaToOneEnabled;
+    rd.rasterization_enabled = desc.isRasterizationEnabled;
+    rd.input_primitive_topology = (uint64_t)desc.inputPrimitiveTopology;
     std::vector<Xm2vVertexAttribute> vattrs;
     std::vector<Xm2vVertexLayout> vlayouts;
     if (MTLVertexDescriptor *vd = desc.vertexDescriptor) {
@@ -3916,17 +4140,75 @@ static std::string xcmResolveIcdLibraryPath(const std::string &icdJsonPath) {
     return full.fileSystemRepresentation;
 }
 
+static id xcmMakeDeviceObject(unsigned port);
+
+// What the registry has of the device, when it is of the driver this process would open (gCaps, gCapsKnown).
+static bool xcmCapsFromRegistry(unsigned port, const char *backend) {
+    if (!port) return false;
+    CFTypeRef p = IORegistryEntryCreateCFProperty(port, CFSTR("XnuMetalCaps"), kCFAllocatorDefault, 0);
+    if (!p) return false;
+    bool ok = false;
+    if (CFGetTypeID(p) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)p) == (CFIndex)sizeof(XcmCaps)) {
+        XcmCaps c;
+        memcpy(&c, CFDataGetBytePtr((CFDataRef)p), sizeof(c));
+        c.backend[sizeof(c.backend) - 1] = 0; c.name[sizeof(c.name) - 1] = 0;
+        if (c.magic == kXcmCapsMagic && c.version == kXcmCapsVersion && !strcmp(c.backend, backend) &&
+            c.nFamilies <= sizeof(c.families) / sizeof(c.families[0])) {
+            gCaps = c;
+            ok = true;
+        }
+    }
+    CFRelease(p);
+    return ok;
+}
+
+// The open device's answers to the registry, for the processes that start later. Once a boot, and only WindowServer's
+// user or root may (the kext checks): any other process leaves it to them.
+static void xcmCapsToRegistry(unsigned port, const char *backend) {
+    if (!port || (getuid() != 0 && getuid() != 88)) return;
+    CFTypeRef have = IORegistryEntryCreateCFProperty(port, CFSTR("XnuMetalCaps"), kCFAllocatorDefault, 0);
+    if (have) { CFRelease(have); return; }
+    XcmCaps c = {};
+    c.magic = kXcmCapsMagic; c.version = kXcmCapsVersion;
+    strlcpy(c.backend, backend, sizeof(c.backend));
+    if (xm2v_device_name(gXm2vDeviceOpened, c.name, sizeof(c.name)) <= 0) c.name[0] = 0;
+    c.maxBufferLength = xm2v_device_max_buffer_length(gXm2vDeviceOpened);
+    c.threads[0] = c.threads[1] = c.threads[2] = 256;
+    xm2v_device_max_threads_per_threadgroup(gXm2vDeviceOpened, c.threads);
+    for (int64_t f : kXcmCapsFamilies) {
+        c.families[c.nFamilies].family = f;
+        c.families[c.nFamilies].yes = xm2v_device_supports_family(gXm2vDeviceOpened, f);
+        c.nFamilies++;
+    }
+    uint32_t scMask = 0;
+    for (NSUInteger sc : { (NSUInteger)1, (NSUInteger)2, (NSUInteger)4, (NSUInteger)8, (NSUInteger)16 }) {
+        if (xm2v_device_supports_texture_sample_count(gXm2vDeviceOpened, sc))
+            scMask |= (1u << sc);
+    }
+    c.sampleCountMask = scMask;
+    io_connect_t conn = IO_OBJECT_NULL;
+    if (IOServiceOpen(port, mach_task_self(), 0x584e4452 /* 'XNDR': the bridge's user client */, &conn) != KERN_SUCCESS) return;
+    kern_return_t kr = IOConnectCallStructMethod(conn, 3, &c, sizeof(c), nullptr, nullptr);
+    IOServiceClose(conn);
+    if (kr != KERN_SUCCESS) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: the device's capabilities were not taken by the kernel (%#x)", kr);
+}
+
 extern "C" id xnu_cpu_metal_open_device_direct(const char *loader, void *direct_driver_pfn,
                                                const char *icd_json, const char *cache_dir, unsigned port) {
     if (gSingletonDevice) return gSingletonDevice;
-    gXm2vDevice = xm2v_device_open_direct(loader, direct_driver_pfn, icd_json, cache_dir);
-    if (!gXm2vDevice) {
+    gXm2vDeviceOpened = xm2v_device_open_direct(loader, direct_driver_pfn, icd_json, cache_dir);
+    if (!gXm2vDeviceOpened) {
         const char *err = xm2v_last_error();
         fprintf(stderr, "XnuCpuMetal: xm2v_device_open failed (cache=%s): %s\n", cache_dir ?: "(null)", err ?: "?");
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: xm2v_device_open failed (prog=%{public}s uid=%u cache=%{public}s): %{public}s",
                      getprogname(), (unsigned)getuid(), cache_dir ?: "(null)", err ?: "?");
         return nil;
     }
+    return xcmMakeDeviceObject(port);
+}
+
+// The Metal device object. The bridge's device is open, or is being opened and its answers are in gCaps.
+static id xcmMakeDeviceObject(unsigned port) {
     if (port) {
         uint64_t rid = 0;
         if (IORegistryEntryGetRegistryEntryID(port, &rid) == KERN_SUCCESS && rid != 0)
@@ -3963,6 +4245,11 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     static dispatch_once_t once;
     dispatch_once(&once, ^{ kept = [NSMutableArray array]; });
     @synchronized(kept) { [kept addObject:self]; }
+
+    // One device a process, whichever thread asks first: a second one waits here and gets the first one's.
+    static std::mutex openLock;
+    std::lock_guard<std::mutex> opening(openLock);
+    if (gSingletonDevice) return gSingletonDevice;
 
     Dl_info info = {};
     std::string contentsDir;
@@ -4069,6 +4356,10 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
             tryCacheDir(fallback);
         }
     }
+    // None takes a write (a sandboxed process): the shaders are kept in memory alone
+    if (!cacheDir[0])
+        fprintf(stderr, "XnuCpuMetal: %s[%d]: no directory takes the shader cache: shaders are kept in memory alone\n",
+                getprogname(), (int)getpid());
 
     auto configureLavapipeEnv = [&]() {
         // Configure Mesa lavapipe LLVM JIT disk cache (bounded, overridable by caller).
@@ -4108,12 +4399,63 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
         }
     }
 
-    if (!customDriver && !useVenus) configureLavapipeEnv();
+    bool useRemote = (xcmEnv("XM2V_REMOTE") != nullptr);
+    if (!useRemote) {
+        char bargs[1024] = {};
+        size_t blen = sizeof(bargs) - 1;
+        if (sysctlbyname("kern.bootargs", bargs, &blen, nullptr, 0) == 0) {
+            const char *p = strstr(bargs, "xm2v-remote=");
+            useRemote = p && (p == bargs || p[-1] == ' ') && p[12] != '0';
+        }
+    }
 
-    void *directPfn = directDylib.empty() ? nullptr : xcmLoadDirectDriver(directDylib);
+    if (!customDriver && !useVenus && !useRemote) configureLavapipeEnv();
+
+    // The driver this process opens by itself (no override names another), where its device is one to open behind the
+    // Metal device: what the registry's answers must be of. Venus and xm2v-remote wait on the host and load no image
+    // behind the Metal device; lavapipe's open builds LLVM's JIT which acquires dyld's lock.
+    const char *backend = nullptr;
+    if (!customDriver && !forcedBackend && !(envLoader && envLoader[0])) {
+        if (useRemote) backend = "remote";
+        else if (useVenus) backend = "venus";
+    }
+
+    void *directPfn = (useRemote || directDylib.empty()) ? nullptr : xcmLoadDirectDriver(directDylib);
+
+    // Behind the Metal device nothing is loaded: the caller may be inside an image's initializer under a dlopen, where
+    // dyld lets no other thread load an image until the initializer returns, and a thread that loads one behind a
+    // caller waiting for the device would wait for the caller. In remote mode libxnu_m2v is already linked and loads no
+    // Vulkan driver; in Venus mode both driver and Vulkan loader are loaded on the caller's thread (patches/metal2vulkan/0005).
+    bool readyBehind = useRemote || (directPfn && dlopen(loader.c_str(), RTLD_NOW | RTLD_LOCAL));
+    if (backend && readyBehind && xcmCapsFromRegistry(port, backend)) {
+        gCapsKnown = true;
+        gDeviceOpenGroup = dispatch_group_create();
+        dispatch_group_enter(gDeviceOpenGroup);
+        gDeviceOpening.store(true, std::memory_order_release);
+        std::string cache(cacheDir);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            Xm2vDevice *d = xm2v_device_open_direct(loader.c_str(), directPfn, icdJson.c_str(), cache.c_str());
+            if (!d) {
+                // Metal has this process's device already, with the answers of the device WindowServer opened: no other
+                // driver can stand in for it now (lavapipe's limits are not the bridge's), and a device that makes
+                // nothing would fail later, somewhere else. The process stops here and says why.
+                const char *err = xm2v_last_error();
+                fprintf(stderr, "XnuCpuMetal: the %s device did not open behind its Metal device: %s\n", backend, err ?: "?");
+                os_log_fault(OS_LOG_DEFAULT, "XnuCpuMetal: the %{public}s device did not open behind its Metal device (prog=%{public}s uid=%u): %{public}s",
+                             backend, getprogname(), (unsigned)getuid(), err ?: "?");
+                abort();
+            }
+            gXm2vDeviceOpened = d;
+            gDeviceOpening.store(false, std::memory_order_release);
+            dispatch_group_leave(gDeviceOpenGroup);
+        });
+        return xcmMakeDeviceObject(port);
+    }
+
     id dev = nil;
-    if (directPfn || !icdJson.empty()) {
+    if (useRemote || directPfn || !icdJson.empty()) {
         dev = xnu_cpu_metal_open_device_direct(loader.c_str(), directPfn, icdJson.c_str(), cacheDir, port);
+        if (dev && backend) xcmCapsToRegistry(port, backend);
     }
     if (!dev && useVenus && !forcedBackend && !customDriver && !lvpDylib.empty()) {
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: Venus backend open failed (%{public}s), falling back to lavapipe",

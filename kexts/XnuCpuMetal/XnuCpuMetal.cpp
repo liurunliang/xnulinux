@@ -109,7 +109,8 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 			else if (!strncmp(name, "Apple", 5))
 				vendor = 0x106b;
 		}
-		if (vendor) setProperty("vendor-id", &vendor, sizeof(vendor));
+		// ANGLE's Metal backend rejects NVIDIA vendor-id (0x10de) on macOS; keep model name, omit 0x10de vendor-id.
+		if (vendor && vendor != 0x10de) setProperty("vendor-id", &vendor, sizeof(vendor));
 		setProperty("IOUserClientClass", "AGXDeviceUserClient");
 		registerService();
 		IOLog("xnucpumetal: Metal accelerator published on %s (%s, vendor=0x%04x)\n",

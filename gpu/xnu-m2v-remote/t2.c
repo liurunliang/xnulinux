@@ -57,12 +57,12 @@ int main(int argc, char **argv) {
     Xm2vVertexLayout lay[1] = { { 1, 20, 1, 1, false } };
     Xm2vRenderPipelineDesc pd; memset(&pd, 0, sizeof pd);
     pd.vertex_function = vs; pd.fragment_function = fs; pd.color_attachment_count = 1;
-    pd.color_attachments[0].pixel_format = 80; pd.color_attachments[0].write_mask = 15; pd.sample_count = 1;
+    pd.color_attachments[0].pixel_format = 80; pd.color_attachments[0].write_mask = 15; pd.sample_count = 1; pd.rasterization_enabled = true;
     pd.vertex_attributes = at; pd.vertex_attribute_count = 2; pd.vertex_layouts = lay; pd.vertex_layout_count = 1;
     Xm2vRenderPipeline *pso = xm2v_render_pipeline_new(dev, &pd); CK(pso);
-    Xm2vTextureDesc td = { 2, 80, W, H, 1, 1, 1, 1, 16, 5 };
+    Xm2vTextureDesc td = { 2, 80, W, H, 1, 1, 1, 1, 16, 5, XM2V_SWIZZLE_DEFAULT };
     Xm2vTexture *target = xm2v_texture_new(dev, &td); CK(target);
-    Xm2vTextureDesc sd = { 2, 80, 4, 4, 1, 1, 1, 1, 16, 1 };
+    Xm2vTextureDesc sd = { 2, 80, 4, 4, 1, 1, 1, 1, 16, 1, XM2V_SWIZZLE_DEFAULT };
     Xm2vTexture *src = xm2v_texture_new(dev, &sd); CK(src);
     unsigned char texel[4 * 4 * 4]; for (int i = 0; i < 16; i++) { texel[i * 4] = 64; texel[i * 4 + 1] = 0; texel[i * 4 + 2] = 0; texel[i * 4 + 3] = 0; }	// bgra: blue 64
     CK(xm2v_texture_replace_region(src, 0, 0, 0, 4, 4, 1, 0, 0, texel, 16, 0));
@@ -77,7 +77,7 @@ int main(int argc, char **argv) {
         tint[0] = round ? 0 : 0.5f; tint[1] = round ? 1 : 0; tint[2] = 0; tint[3] = 1;	// rgb
         Xm2vCommandBuffer *cb = xm2v_command_buffer_new(q); CK(cb);
         Xm2vRenderPassDesc rp; memset(&rp, 0, sizeof rp);
-        rp.color_attachment_count = 1; rp.color_attachments[0].texture = target; rp.color_attachments[0].load_action = 2; rp.color_attachments[0].store_action = 1;
+        rp.color_attachment_count = 1; rp.color_attachments[0].at.texture = target; rp.color_attachments[0].at.load_action = 2; rp.color_attachments[0].at.store_action = 1;
         Xm2vRenderEncoder *e = xm2v_render_encoder_new(cb, &rp); CK(e);
         CK(xm2v_render_encoder_set_pipeline(e, pso)); CK(xm2v_render_encoder_set_viewport(e, 0, 0, W, H, 0, 1));
         CK(xm2v_render_encoder_set_vertex_buffer(e, vb, 0, 1));
@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
         tint[0] = (i & 255) / 255.0f;
         Xm2vCommandBuffer *cb = xm2v_command_buffer_new(q);
         Xm2vRenderPassDesc rp; memset(&rp, 0, sizeof rp);
-        rp.color_attachment_count = 1; rp.color_attachments[0].texture = target; rp.color_attachments[0].load_action = 2; rp.color_attachments[0].store_action = 1;
+        rp.color_attachment_count = 1; rp.color_attachments[0].at.texture = target; rp.color_attachments[0].at.load_action = 2; rp.color_attachments[0].at.store_action = 1;
         Xm2vRenderEncoder *e = xm2v_render_encoder_new(cb, &rp);
         xm2v_render_encoder_set_pipeline(e, pso); xm2v_render_encoder_set_viewport(e, 0, 0, W, H, 0, 1);
         xm2v_render_encoder_set_vertex_buffer(e, vb, 0, 1); xm2v_render_encoder_set_fragment_buffer(e, ub, 0, 0);

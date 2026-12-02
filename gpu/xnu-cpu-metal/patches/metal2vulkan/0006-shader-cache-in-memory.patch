@@ -1,0 +1,146 @@
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/mod.rs b/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
+index 8346a54..886e6e7 100644
+--- a/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
+@@ -8,6 +8,8 @@
+ //!   write; if not, the call fails with [`Error::ShaderCache`], naming the path and the I/O error.
+ //!   After that, a failed read or write is a miss the [statistics](ShaderCacheStatistics) count,
+ //!   never an error.
++//!   A device made with [`ShaderCacheOptions::in_memory`] has no directory: every lookup past
++//!   its memo is a miss, nothing is written, and the call does not fail for want of one.
+ //! - **What it holds.** The compile layer's artifacts in their self-checking envelope: translated
+ //!   functions under their [`FunctionCompileKey`] and render pipelines under their
+ //!   [`PipelineKey`] (a compute pipeline is linked from its function, never kept,
+@@ -116,6 +118,12 @@ pub struct ShaderCacheOptions {
+     /// without being encoded; past it, or past 4096 of them, the least recently used are
+     /// dropped. A live pipeline state keeps what it uses whatever this says. Not zero.
+     pub memory_capacity: u64,
++    /// No directory: the device keeps what it translates and compiles in memory alone, under
++    /// [`memory_capacity`](Self::memory_capacity), and reads and writes no file
++    /// ([`directory`](Self::directory) and [`capacity`](Self::capacity) are not read). For a
++    /// process whose sandbox leaves it no directory that takes a write, where a device with a
++    /// directory cannot be made at all. `false` by default.
++    pub in_memory: bool,
+ }
+ 
+ impl Default for ShaderCacheOptions {
+@@ -124,6 +132,7 @@ impl Default for ShaderCacheOptions {
+             directory: None,
+             capacity: DEFAULT_CAPACITY,
+             memory_capacity: DEFAULT_MEMORY_CAPACITY,
++            in_memory: false,
+         }
+     }
+ }
+@@ -136,6 +145,14 @@ impl ShaderCacheOptions {
+             ..ShaderCacheOptions::default()
+         }
+     }
++
++    /// The cache in memory alone ([`in_memory`](Self::in_memory)), with the default cap.
++    pub fn in_memory() -> ShaderCacheOptions {
++        ShaderCacheOptions {
++            in_memory: true,
++            ..ShaderCacheOptions::default()
++        }
++    }
+ }
+ 
+ /// The most stages a graphics pipeline has (vertex, two tessellation stages, geometry,
+@@ -369,6 +386,12 @@ impl CacheSetup {
+         if options.capacity == 0 || options.memory_capacity == 0 {
+             return Err(invalid(call, Problem::ShaderCacheCapacity));
+         }
++        if options.in_memory {
++            return Ok(CacheSetup {
++                directory: Directory::none(this_build(), options.capacity),
++                memory_capacity: options.memory_capacity,
++            });
++        }
+         let root = match &options.directory {
+             Some(directory) => directory.clone(),
+             None => default_directory().map_err(Error::ShaderCache)?,
+diff --git a/crates/metal2vulkan-runtime/src/shader_cache/store.rs b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+index 1e93c11..b16afbe 100644
+--- a/crates/metal2vulkan-runtime/src/shader_cache/store.rs
++++ b/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+@@ -76,15 +76,29 @@ pub(crate) fn content() -> Hash256 {
+     Sha256::digest(CONTENT_TAG).into()
+ }
+ 
+-/// An opened cache directory: its build's directory exists and takes writes.
++/// An opened cache directory: its build's directory exists and takes writes. Or none
++/// ([`Directory::none`]), which a [`Store`] neither reads nor writes.
+ #[derive(Clone, Debug)]
+ pub(crate) struct Directory {
+     root: PathBuf,
+     build: Hash256,
+     capacity: u64,
++    /// There is a directory; `false` for [`Directory::none`], whose `root` is empty.
++    kept: bool,
+ }
+ 
+ impl Directory {
++    /// No directory, for `build` (`ShaderCacheOptions::in_memory`): a store of it finds every
++    /// entry absent and takes every write without keeping it.
++    pub(crate) fn none(build: Hash256, capacity: u64) -> Directory {
++        Directory {
++            root: PathBuf::new(),
++            build,
++            capacity,
++            kept: false,
++        }
++    }
++
+     /// Open `root` for `build` with a cap of `capacity` bytes: create it and the build's
+     /// directory (owner-only) and write and remove a probe file there. The error names the
+     /// directory that failed.
+@@ -93,6 +107,7 @@ impl Directory {
+             root,
+             build,
+             capacity,
++            kept: true,
+         };
+         let failed = |path: &Path| {
+             let path = path.to_path_buf();
+@@ -470,6 +485,9 @@ impl Store {
+ 
+     /// [`Store::holds`] of the file at `path`.
+     fn holds_at(&self, path: &Path) -> bool {
++        if !self.directory.kept {
++            return false;
++        }
+         if self.asked.as_ref().is_some_and(|asked| asked.holds(path)) {
+             return true;
+         }
+@@ -582,6 +600,9 @@ impl Store {
+     /// (`worker.rs`): its file is not in place until its `rename`, so the queue answers first. A
+     /// file larger than any entry is removed and found absent.
+     fn read(&self, path: &Path) -> Found {
++        if !self.directory.kept {
++            return Found::Absent;
++        }
+         if let Some(bytes) = self.asked.as_ref().and_then(|asked| asked.pending(path)) {
+             return Found::Queued(bytes);
+         }
+@@ -631,6 +652,10 @@ impl Store {
+     /// [`Store::write_soon`] of the file at `path`, named `name`.
+     fn write_soon_at(&self, path: PathBuf, name: &str, bytes: Vec<u8>) -> io::Result<u64> {
+         let length = bytes.len() as u64;
++        // No directory: the entry is the memo's alone.
++        if !self.directory.kept {
++            return Ok(length);
++        }
+         // An entry the queue could never hold whole is written here, as one past a bound is.
+         let takeable = length <= QUEUED_BYTES && length <= self.entry_limit();
+         let Some(asked) = self.asked.as_ref().filter(|_| takeable) else {
+@@ -715,6 +740,9 @@ impl Store {
+ 
+     /// [`Store::sweep`] (with `unused_builds`) or [`Store::evict`].
+     fn scan(&self, stop: &AtomicBool, unused_builds: bool) {
++        if !self.directory.kept {
++            return;
++        }
+         let now = SystemTime::now();
+         let own = hex(&self.directory.build);
+         let chunks = self.directory.chunks();

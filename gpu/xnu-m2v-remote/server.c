@@ -388,10 +388,20 @@ static void serve(void) {
             uint64_t nid = sv_u64(&m); void *cb = sv_obj(sv_u64(&m));
             Xm2vRenderPassDesc *d = sv_blob(&m, sizeof *d);
             if (sv_bad) { sv_short(h.op); sv_set(nid, 0); break; }
-            for (int i = 0; i < 8; i++) d->color_attachments[i].texture = sv_obj(sv_u64(&m));
-            d->depth_texture = sv_obj(sv_u64(&m)); d->stencil_texture = sv_obj(sv_u64(&m));
+            for (int i = 0; i < 10; i++) {   // the colours, depth, stencil: each its texture and its resolve texture
+                Xm2vRenderPassAttachment *a = i < 8 ? &d->color_attachments[i].at : i == 8 ? &d->depth : &d->stencil;
+                a->texture = sv_obj(sv_u64(&m)); a->resolve_texture = sv_obj(sv_u64(&m));
+            }
+            d->visibility_result_buffer = sv_obj(sv_u64(&m));
             void *o = cb && !sv_bad && d->color_attachment_count <= 8 ? xm2v_render_encoder_new(cb, d) : 0;
             sv_set(nid, o); if (!o) sv_fail(h.op);
+            break; }
+        case OP_xm2v_render_encoder_set_viewports: case OP_xm2v_render_encoder_set_scissor_rects: {
+            void *e = sv_obj(sv_u64(&m));
+            uint64_t n = sv_count(&m, h.op == OP_xm2v_render_encoder_set_viewports ? sizeof(Xm2vViewport) : sizeof(Xm2vScissorRect));
+            if (sv_bad || !e) { sv_null(h.op, 0); break; }
+            if (!(h.op == OP_xm2v_render_encoder_set_viewports ? xm2v_render_encoder_set_viewports(e, (void *)m, n)
+                                                               : xm2v_render_encoder_set_scissor_rects(e, (void *)m, n))) sv_fail(h.op);
             break; }
         case OP_xm2v_compute_encoder_set_bytes: case OP_xm2v_render_encoder_set_vertex_bytes: case OP_xm2v_render_encoder_set_fragment_bytes: {
             void *e = sv_obj(sv_u64(&m)); uint64_t index = sv_u64(&m), len = sv_u64(&m);
@@ -413,9 +423,16 @@ static void serve(void) {
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: %s [ADDRESS:]PORT|unix:PATH LOADER ICD_JSON [CACHE_DIR]\n", argv[0]); return 2; }
     loader = argv[2]; icd = argv[3];
-    if (argc > 4 && argv[4][0]) cache = argv[4];
-    else if (getenv("M2V_CACHE_DIR") && getenv("M2V_CACHE_DIR")[0]) cache = getenv("M2V_CACHE_DIR");
-    if (cache && cache[0]) mkdir(cache, 0700);
+    if (argc > 4) cache = argv[4];
+    else if (getenv("M2V_CACHE_DIR")) cache = getenv("M2V_CACHE_DIR");
+    if (cache && cache[0]) {
+        mkdir(cache, 0700);
+        if (access(cache, W_OK | X_OK) != 0) {
+            fprintf(stderr, "xm2v-server: cache %s not writable; keeping shaders in memory\n", cache);
+            cache = "";
+        }
+    }
+    const char *cache_label = (cache && cache[0]) ? cache : "(in-memory)";
     stats = getenv("XM2V_STATS") != 0;
     signal(SIGCHLD, SIG_IGN);	// no zombies
     bool is_unix = strncmp(argv[1], "unix:", 5) == 0;
@@ -429,7 +446,7 @@ int main(int argc, char **argv) {
         unlink(path);
         strncpy(su.sun_path, path, sizeof su.sun_path - 1);
         if (bind(ls, (void *)&su, sizeof su) || chmod(path, 0600) || listen(ls, 64)) { perror("bind"); return 1; }
-        fprintf(stderr, "xm2v-server: unix:%s, %s (cache %s)\n", path, icd, cache);
+        fprintf(stderr, "xm2v-server: unix:%s, %s (cache %s)\n", path, icd, cache_label);
     } else {
         char addr[64] = "127.0.0.1"; const char *port = argv[1], *colon = strrchr(argv[1], ':');
         if (colon) { snprintf(addr, sizeof addr, "%.*s", (int)(colon - argv[1]), argv[1]); port = colon + 1; }
@@ -439,7 +456,7 @@ int main(int argc, char **argv) {
         struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(atoi(port)) };
         if (inet_pton(AF_INET, addr, &sa.sin_addr) != 1) { fprintf(stderr, "%s is not an IPv4 address\n", addr); return 2; }
         if (bind(ls, (void *)&sa, sizeof sa) || listen(ls, 64)) { perror("bind"); return 1; }
-        fprintf(stderr, "xm2v-server: %s port %s, %s (cache %s)\n", addr, port, icd, cache);
+        fprintf(stderr, "xm2v-server: %s port %s, %s (cache %s)\n", addr, port, icd, cache_label);
     }
     for (;;) {
         fd = accept(ls, 0, 0);

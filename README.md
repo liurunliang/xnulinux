@@ -94,23 +94,26 @@ Working across both **arm64** and **x86_64** Linux setups:
   - **Runs on stock 4-level x86_64 Linux kernels** — **KASLR, KPTI, and Intel CET Kernel IBT** stay enabled, and
     contiguous guest RAM is allocated dynamically via `alloc_contig_pages()` (no `nokaslr`, `ibt=off`, `pti=off`, or
     `memmap=` GRUB parameters required; `install-grub` remains optional for static large carve-outs or `LA57` CPUs).
-  - Event-driven kernel char devices (`/dev/xnu-input`, bidirectional `/dev/xnu-console`, `/dev/xnu-fb`,
-    `/dev/xnu-audio`, `/dev/xnu-clip`, `/dev/xnu-extdisk`, `/dev/xnu-hostcall`) and sub-millisecond `XnuEthernet`
-    (~0.1–0.2 ms host RTT).
+  - Event-driven kernel char devices (`/dev/xnu-input`, bidirectional `/dev/xnu-console`, `/dev/xnu-chan0`/`/dev/xnu-chan1`
+    ↔ `/dev/xnuchan1` FKI v5 byte channels with host event delivery, `/dev/xnu-fb`, `/dev/xnu-audio`, `/dev/xnu-clip`,
+    `/dev/xnu-extdisk`, `/dev/xnu-hostcall`) and sub-millisecond `XnuEthernet` (~0.1–0.2 ms host RTT).
   - Hardware **`CompositorMetal`** GPU acceleration via `XnuCpuMetal.bundle` → `XnuDrm` → `xm2v-relay`/`xm2v-server`
-    over a local `0600` `AF_UNIX` socket (`/run/xnu-m2v.sock`) with persistent Vulkan shader caching, zero idle hostcall
-    polling, 150 µs active `ppoll` single-hop IPC, real host GPU identity/VRAM in IORegistry, and a 4-slot DisplayPipe
-    `SurfaceMap` cache on AMD (RADV), Intel (ANV), NVIDIA, or Mesa Lavapipe — paired with zero-copy `/dev/xnu-fb`
-    event-driven display output in both **DRM/KMS direct fullscreen scanout** (`DISPLAY_MODE=drm`, VSync page-flips,
-    native Retina HiDPI, zero idle blits) and the **windowed GTK3 viewer** (`xnu-viewer.py`, 60–120 Hz `poll()`, dynamic
-    resize, `Ctrl+Alt+F` fullscreen).
+    (protocol v6, 164 functions) over a local `0600` `AF_UNIX` socket (`/run/xnu-m2v.sock`) with persistent Vulkan shader
+    caching (plus in-memory shader cache fallback for sandboxed browser processes), IORegistry `XnuMetalCaps` + async
+    background device open for fast app launches, full ANGLE/Dawn/Skia Graphite rendering support (MSAA resolve, swizzles,
+    depth bias, indirect draws, visibility results), zero idle hostcall polling, 150 µs active `ppoll` single-hop IPC, real
+    host GPU identity/VRAM in IORegistry, and a 4-slot DisplayPipe `SurfaceMap` cache on AMD (RADV), Intel (ANV), NVIDIA,
+    or Mesa Lavapipe — paired with zero-copy `/dev/xnu-fb` event-driven display output in both **DRM/KMS direct fullscreen
+    scanout** (`DISPLAY_MODE=drm`, VSync page-flips, native Retina HiDPI, zero idle blits) and the **windowed GTK3 viewer**
+    (`xnu-viewer.py`, 60–120 Hz `poll()`, dynamic resize, `Ctrl+Alt+F` fullscreen).
   - Native desktop hardware subsystems: **bidirectional CoreAudio** (`XnuAudio` + `XnuAudio.driver` + `xnu-audiod` via
     PipeWire/PulseAudio/ALSA), **host power/battery** (`XnuPower`), **laptop backlight brightness**
     (`XnuBacklightHandler` ↔ `/sys/class/backlight/*`), **durable APFS/HFS+ disk sync + SSD TRIM hole-punching** +
     **runtime hotplug external USB/disk passthrough** (`XnuExtDisk` with APFS/HFS+/exFAT/FAT32), **Linux ↔ macOS Finder
-    shared folder** (`SHARE_DIR` / `xnu-shared.py`), **bidirectional clipboard** (`XnuClipboard`), **HID media keys,
-    relative mouse & multi-touch trackpad gestures**, **persistent NVRAM**, **APFS UUID auto-probing**, and **optional
-    L2 LAN bridge** (`NET_BRIDGE=br0`).
+    shared folder** (`SHARE_DIR` / `xnu-shared.py` WebDAV + relocated native `nfs` / `triggers` NFSv4 client), **bidirectional
+    clipboard** (`XnuClipboard`), **FKI v5 byte channel** (`XnuChan` `/dev/xnuchan1`), **HID media keys, relative mouse &
+    multi-touch trackpad gestures**, **persistent NVRAM**, **APFS UUID auto-probing**, and **optional L2 LAN bridge**
+    (`NET_BRIDGE=br0`).
   - **Strict AMFI, Tight SIP & Native Split APFS Volume Group**: locally built guest Mach-O binaries are ad-hoc signed and merged into the v2 Static TrustCache (`scripts/x86-trustcache.py` + `0015-linux64-x86_64-static-trustcache-platform.patch`), running real `AppleMobileFileIntegrity.kext` + Library Validation with **no `amfi_get_out_of_my_way=1`** (`AMFI=on` default). `scripts/x86-mk-apfs.py` builds a native Apple **Read-Only System + Read-Write Data APFS Volume Group** with all 19 native APFS firmlinks (`/usr/share/firmlinks`), `Preboot`, and `VM`, booting with **tight SIP (`lp-sip0=2048` / `0x800`)** — SIP filesystem protection and AMFI Launch Constraints engaged.
   - On genuine Intel Macs (verified end-to-end on `Macmini7,1`, with T2 MMIO SMC support in `XnuSmcNub`), unmodified
     `AppleSMC.kext` and `Dont_Steal_Mac_OS_X.kext` attach directly to physical SMC hardware, booting a native APFS
@@ -175,7 +178,7 @@ strict AMFI (`AMFI=on`), tight SIP (`lp-sip0=0x800`), and native split RO System
 All build steps run directly on x86_64 Linux without a macOS build host. Quick overview (see
 [`docs/x86_64.md`](docs/x86_64.md) for the complete pipeline, Intel Mac SMC/APFS notes, and options):
 
-1. Build toolchain, XNU, rootfs, 10 native kexts, linked `kc-x86_64.bin`, macOS userland components (`XnuCpuMetal.bundle`, `XnuAudio.driver`, `xnu-clip-agent`, `xnu-desktop`), and (optionally) a native multi-volume APFS image:
+1. Build toolchain, XNU, rootfs, 11 native kexts, linked `kc-x86_64.bin`, macOS userland components (`XnuCpuMetal.bundle`, `XnuAudio.driver`, `xnu-clip-agent`, `xnu-desktop`), and (optionally) a native multi-volume APFS image:
    `scripts/x86-xnu-fetch.py` → `scripts/x86-xnu-build-toolchain.py` → `scripts/x86-xnu-build.py` → `scripts/x86-mk-rootfs.py` → `scripts/x86-build-kexts.py` → `scripts/x86-kclink.py` → `scripts/x86-build-metal-bundle.sh` → `scripts/x86-setup-desktop.py` → `scripts/x86-mk-apfs.py` (or `scripts/x86-prep-apfs.sh` for an existing Intel Mac APFS install).
 2. Add a standalone GRUB entry once (`scripts/x86-boot.sh install-grub`), reboot into it, verify with `scripts/x86-boot.sh check`, then launch:
    - Windowed viewer: `sudo scripts/x86-boot.sh` + `python3 tools/hosted/xnu-viewer.py`
@@ -186,7 +189,7 @@ All build steps run directly on x86_64 Linux without a macOS build host. Quick o
 
 | Document | Topic |
 |---|---|
-| [`docs/x86_64.md`](docs/x86_64.md) | Intel macOS 26.7.3 (Tahoe) on x86_64 Linux: architecture, 10 native kexts, DRM/KMS HiDPI, CoreAudio, Power, Clipboard, Hotplug Disks, Intel Mac SMC/T2, APFS, build & deployment |
+| [`docs/x86_64.md`](docs/x86_64.md) | Intel macOS 26.7.3 (Tahoe) on x86_64 Linux: architecture, 11 native kexts, FKI v5 channels, DRM/KMS HiDPI, CoreAudio, Power, Clipboard, Hotplug Disks, NFSv4, Intel Mac SMC/T2, APFS, build & deployment |
 | [`docs/hosted-service.md`](docs/hosted-service.md) | Shipping xnulinux as a hosted service and user-side Apple payload installation |
 | [`docs/production.md`](docs/production.md) | PoC-to-production roadmap, Venus GPU bridge status, and performance measurements |
 | [`docs/free-kc.md`](docs/free-kc.md) | Linking a kernel collection without a full XNU build |
@@ -201,10 +204,10 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI. 
 
 | Path | License | What |
 |---|---|---|
-| `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels (CPUs, memory, faults, hostcall, `/dev/xnu-{fb,audio,clip,extdisk}`, power telemetry), and the in-tree driver |
+| `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels (CPUs, memory, faults, hostcall, FKI v5 byte channels `/dev/xnu-chan{0,1}`, `/dev/xnu-{fb,audio,clip,extdisk,input,console}`, power telemetry); `linux/` is a minimal in-tree driver of the FKI v0 subset only |
 | `xnu-ko/` | APSL-2.0 | `xnu.ko`: loads XNU's kernel collection and runs it; calls Linux only through `fki_*` |
 | `xnu-patches/`, `xnu-patches-x86_64/` | APSL-2.0 | The `LINUX64` machine layer and arm64/x86_64 XNU patches, plus shared `linux64_abi.h` headers |
-| `kexts/` | APSL-2.0 | Native hosted kexts (`XnuCPU`, `XnuDisk`/`XnuExtDisk`, `XnuFramebuffer`, `XnuDrm`, `XnuCpuMetal`, `XnuSmcNub`, `XnuAudio`, `XnuPower`, `XnuClipboard`, `XnuEAN`, `XnuSysCfg`) |
+| `kexts/` | APSL-2.0 | Native hosted kexts (`XnuCPU`, `XnuDisk`/`XnuExtDisk`, `XnuFramebuffer`, `XnuDrm`, `XnuCpuMetal`, `XnuSmcNub`, `XnuAudio`, `XnuPower`, `XnuClipboard`, `XnuChan`, `XnuEAN`, `XnuSysCfg`) |
 | `kexts/XnuDisplay/`, `kexts/XnuEthernet/`, `kexts/XnuInput/` | BSD-2-Clause-Patent | Derived from [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)'s kexts |
 | `gpu/xnu-cpu-metal/` | GPL-2.0-or-later | The Metal plugin over metal2vulkan (GPL-2.0-or-later); `XnuCpuMetalShim.h` is BSD-2-Clause-Patent (from [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)) |
 | `gpu/xnu-m2v-remote/` | GPL-2.0-or-later | The Metal plugin's renderer on another machine or local Vulkan host (`xm2v-server` / `xm2v-relay`) |

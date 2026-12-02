@@ -38,3 +38,20 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - `/Library/GPUBundles` is trusted only with `CSR_ALLOW_UNRESTRICTED_FS` (boot-arg `lp-sip0=2` in the hosted kernel).
 - The device class must conform to `MTLDeviceSPI` (`MTLAddDevice` asserts it).
 - `targetDeviceArchitecture` must be an `MTLTargetDeviceArchitecture` (the AIR type here), or binary archives assert.
+- A browser's GPU process (Chrome's) may write no file but the system Metal cache's own, by name, so no directory takes
+  the shader cache: the device then opens with its shaders kept in memory (`patches/metal2vulkan/0006`), and says so
+  once. Its sandbox lets it open the bridge's user client because that hangs off an `IOAccelerator`.
+- That process is arm64e (Chrome's "Aperitif" helpers) and draws through ANGLE, Dawn and Skia Graphite, which need what
+  CoreAnimation does not: multisample passes that resolve into a texture, store actions set by the encoder, depth bias,
+  indirect draws, the copies with `options:`, the device's own answer to `supportsTextureSampleCount:`
+  (`scripts/test-render-ci.sh` draws each and reads it back).
+- The accelerator's parent must not carry the host GPU's `vendor-id`: ANGLE's Metal backend refuses a Mac whose GPU is
+  NVIDIA's ("unsupported due to scarcity of the hardware"), looks for the vendor from the device's parent upwards, and
+  Chrome then falls back to software for everything. Without one Dawn logs "Failed to find vendor id" and goes on.
+- NVIDIA's shader compiler (580.178.04) ends the host's render worker on one comparison of metal2vulkan's flat-grid
+  kernels (ANGLE's index conversion); `patches/metal2vulkan/0007` asks the same question another way.
+- A texture's swizzle (its descriptor's, or a view's) reaches metal2vulkan: ANGLE reads a depth texture as
+  `(d, 0, 0, 1)` through a view swizzled `(red, zero, zero, one)`, where the unswizzled read is Metal's `(d, d, d, 1)`.
+- A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler
+  addresses read at a run-time index. `patches/metal2vulkan/0008` keeps the two members' addresses apart there (each
+  access is at its member's offset modulo the element's size), so a texture is still one of the textures.

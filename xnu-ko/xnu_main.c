@@ -160,10 +160,22 @@ static int hostdisk_rw;
 module_param(hostdisk, charp, 0444);
 module_param(hostdisk_rw, int, 0444);
 static void *hd_file; static fki_u64 hd_size;
-/* Console input for XNU's /dev/console: bytes appended to this host file are typed in (LINUX64_CALL_CONSOLE_READ) */
-static char *console_in;
-module_param(console_in, charp, 0444);
-static void *ci_file; static fki_u64 ci_off;
+/*
+ * fki's byte channels (fki.h: /dev/xnu-chan0, /dev/xnu-chan1 on the host). Channel 0 is this module's: what a host
+ * process writes to it is typed into XNU's /dev/console (LINUX64_CALL_CONSOLE_READ). The others are XNU's to open
+ * (LINUX64_CALL_CHAN); xnu_chans has a bit for each one it has open. XNU opens and closes its channels one at a
+ * time (bsd/kern/linux64_host.c), so the bits change one at a time.
+ */
+#define CONSOLE_CHAN 0
+static int console_open;
+static volatile unsigned int xnu_chans;
+/*
+ * The host's events for XNU (fki_events()): at the return of every call on XNU's CPU 0, the events of XNU's channels
+ * go into its linux64_host_events and that CPU's linux64_ipi_pending word is set (linux64_abi.h).
+ */
+static volatile unsigned int *xnu_host_events, *xnu_ipi_pending;
+_Static_assert(FKI_CHANNELS <= LINUX64_CHANNELS && FKI_EVENT_CHAN(1) == LINUX64_EVENT_CHAN(1) &&
+	       FKI_CHAN_OPEN == LINUX64_CHAN_OPEN && FKI_CHAN_HUP == LINUX64_CHAN_HUP, "fki's channels are linux64_abi.h's");
 /*
  * Input events for XnuInput (kexts/XnuInput): a host file of 8-byte records {u16 type, u16 code, s32 value} as Linux's evdev
  * (tools/hosted/xnu-input.py appends them); LINUX64_CALL_INPUT_READ reads the whole records written since the load.
@@ -173,7 +185,7 @@ module_param(input_in, charp, 0444);
 static char *keystore;		/* the hosted keystore's file (XnuEAN's EAN blobs): read and written through LINUX64_CALL_KEYSTORE_RW */
 module_param(keystore, charp, 0444);
 static void *ks_file;
-/* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW) */
+/* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW, _SYNC) */
 static char *disk;
 module_param(disk, charp, 0444);
 static void *dk_file; static fki_u64 dk_size;
@@ -612,6 +624,91 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 	}
 }
 
+/*
+ * Before a call on XNU's CPU 0 returns to XNU: the host's events for XNU's channels, into XNU's memory, where XNU
+ * takes them with that CPU's interrupts (linux64_ipi_take: after its idle and preempted calls, and wherever its kernel
+ * turns its interrupts back on). After every call, not only those two: a call that let Linux run (disk I/O) may have
+ * run the very process that raised the event, on this CPU, where fki's kick found no foreign kernel to interrupt.
+ */
+static void host_events_post(unsigned slot)
+{
+	unsigned int ev;
+
+	if (linux_cpu_of_slot[slot] != 0)
+		return;
+	ev = fki_events() & xnu_chans;	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
+	if (!ev || !xnu_host_events)
+		return;
+	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
+	__atomic_fetch_or(xnu_host_events, ev, __ATOMIC_RELEASE);
+	__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+}
+
+/*
+ * The console's input: what the host's processes write to channel 0, one after another (`printf 'ls\n' >
+ * /dev/xnu-chan0` opens, writes and closes). Each one's close is the end of a stream for this end, which stays open for
+ * the whole run: when it has read all of it, it begins again in one step, and the next process's write, which found no
+ * room until then, goes. It never finds this end closed in between, where it would be refused.
+ */
+static long console_input(void *buf, unsigned long len)
+{
+	unsigned long in, out;
+	long n = fki_chan_read(CONSOLE_CHAN, buf, len);
+
+	if (n == 0 && (fki_chan_state(CONSOLE_CHAN, &in, &out) & FKI_CHAN_HUP) && !in)
+		fki_chan_reopen(CONSOLE_CHAN);
+	return n;
+}
+
+/* XNU's end of a channel: LINUX64_CALL_CHAN. The result, or a negative errno. */
+static long xnu_chan(struct linux64_chan_req *q)
+{
+	unsigned int n = q->chan, bit;
+	unsigned long in = 0, out = 0;
+	long r;
+
+	if (n >= FKI_CHANNELS)
+		return -19;
+	bit = 1U << n;
+	if (q->op == LINUX64_CHAN_OP_OPEN) {
+		if (xnu_chans & bit)
+			return -16;
+		xnu_chans |= bit;	/* before the end is open: an event of its first moments is XNU's already */
+		r = fki_chan_open(n);
+		if (r)
+			xnu_chans &= ~bit;
+		return r;
+	}
+	if (!(xnu_chans & bit))		/* not XNU's: the console's, or one it has not opened */
+		return -9;
+	switch (q->op) {
+	case LINUX64_CHAN_OP_CLOSE:
+		fki_chan_close(n);
+		xnu_chans &= ~bit;
+		return 0;
+	case LINUX64_CHAN_OP_READ:
+		return fki_chan_read(n, q->buf, (unsigned long)q->len);
+	case LINUX64_CHAN_OP_WRITE:
+		return fki_chan_write(n, q->buf, (unsigned long)q->len);
+	case LINUX64_CHAN_OP_STATE:
+		r = fki_chan_state(n, &in, &out);
+		q->in = in;
+		q->out = out;
+		return r;
+	}
+	return -22;
+}
+
+/* The run is over, or the module goes: XNU's ends close (their devices read the end of the stream) */
+static void xnu_chans_close(void)
+{
+	for (unsigned int n = 0; n < FKI_CHANNELS; n++)
+		if (xnu_chans & (1U << n)) {
+			fki_chan_close(n);
+			xnu_chans &= ~(1U << n);
+		}
+}
+
 /* XNU calls into the host: enum linux64_call (linux64_abi.h); a non-zero return ends the run */
 static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2);
 long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
@@ -650,7 +747,10 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		logs("xnu: run stopped by the host (stop_run)");
 		r = 1;
 	}
-	if (!r) hot->in_xnu_state = 1;
+	if (!r) {
+		host_events_post(in_s);
+		hot->in_xnu_state = 1;
+	}
 	return r;
 }
 
@@ -887,23 +987,27 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		fki_icache_flush(a1, a2);
 		return 0;
 	}
-	if (call == LINUX64_CALL_CONSOLE_READ) {		/* console input: new bytes of console_in */
+	if (call == LINUX64_CALL_CONSOLE_READ) {		/* console input: what the host wrote to channel 0, 0 when nothing waits */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
-		q->result = 0;
-		if (ci_file) {
-			long n = fki_file_rw(ci_file, 0, q->buf, (unsigned long)q->len, ci_off);
-			if (n > 0) { ci_off += n; q->result = n; }
-		}
+		q->result = console_open ? console_input(q->buf, (unsigned long)q->len) : 0;
+		return 0;
+	}
+	if (call == LINUX64_CALL_CHAN) {		/* one of XNU's byte channels: q->result = the op's result or -errno */
+		struct linux64_chan_req *q = (struct linux64_chan_req *)a1;
+		if (q) q->result = xnu_chan(q);
 		return 0;
 	}
 	if (call == LINUX64_CALL_INPUT_READ) {		/* input events: whole 8-byte records of input_in, into q->buf */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
 		q->result = 0;
-		if (in_file && q->len >= 8) {
+		if (!in_file)		/* no input_in (or it did not open): no event will come, and XnuInput stops asking */
+			q->result = -19;
+		else if (q->len >= 8) {
 			long n = fki_file_rw(in_file, 0, q->buf, (unsigned long)(q->len & ~7ULL), in_off);
-			if (n > 0) { n &= ~7L; in_off += n; q->result = n; }
+			if (n > 0) { n &= ~7L; in_off += n; }
+			q->result = n;
 		}
 		return 0;
 	}
@@ -934,6 +1038,10 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
 		if (q) q->result = dk_file ? fki_file_rw(dk_file, (int)q->write, q->buf, (unsigned long)q->len, q->off) : -6;
 		if (q && q->result > 0) acct_disk_slot[this_slot()] += (unsigned long)q->result;
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_SYNC) {		/* the block disk's file to stable storage: *a1 = 0 or -errno */
+		if (a1) *(long long *)a1 = dk_file ? fki_file_sync(dk_file) : -6;
 		return 0;
 	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
@@ -2104,7 +2212,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	      a_slide = macho_sym(&img, "_linux64_slide"), a_el0 = macho_sym(&img, "_linux64_el0"),
 	      a_el0_caps = macho_sym(&img, "_linux64_el0_caps"),
 	      a_abi = macho_sym(&img, "_linux64_abi_version"),
-	      a_host_abi = macho_sym(&img, "_linux64_host_abi_version");
+	      a_host_abi = macho_sym(&img, "_linux64_host_abi_version"),
+	      a_events = macho_sym(&img, "_linux64_host_events"), a_pending = macho_sym(&img, "_linux64_ipi_pending");
 	logkv("xnu: arm_init at", a_init);
 	if (!a_init || !a_hook || !a_slide) { logs("xnu: arm_init or linux64_hook missing (kernel without the LINUX64 patch?)"); return -2; }
 	if ((a_init & 3) || !va_in_loaded_segs_prot(&img, a_init, 4, 5) ||
@@ -2127,6 +2236,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		return -22;
 	}
 	*(unsigned int *)a_host_abi = LINUX64_ABI_VERSION;
+	if (!a_events || (a_events & 3) || !va_in_loaded_segs_prot(&img, a_events, 4, 3) ||
+	    !a_pending || (a_pending & 3) || !va_in_loaded_segs_prot(&img, a_pending, LINUX64_CPU_SLOTS * 4, 3)) {
+		logs("xnu: _linux64_host_events or _linux64_ipi_pending missing or invalid (stale kernel incompatible with host ABI)");
+		return -22;
+	}
+	xnu_host_events = (volatile unsigned int *)a_events;
+	xnu_ipi_pending = (volatile unsigned int *)a_pending;
 	if (el0_mode) {
 		if (!a_el0 || !a_el0_caps ||
 		    (a_el0 & 3) || !va_in_loaded_segs_prot(&img, a_el0, 4, 3) ||
@@ -2257,6 +2373,9 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		fki_thread_stop(cpu_thread[c]);
 		cpu_thread[c] = 0;
 	}
+	xnu_host_events = 0;
+	xnu_ipi_pending = 0;
+	xnu_chans_close();
 	if (!el0_mode)
 		fki_fault_unregister();
 	logkv("xnu: kernel faults forwarded to XNU", kfaults);
@@ -2423,7 +2542,10 @@ static void xnu_cleanup(void)
 	if (hd_file) { fki_file_close(hd_file); hd_file = 0; }
 	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
 	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }
-	if (ci_file) { fki_file_close(ci_file); ci_file = 0; }
+	xnu_host_events = 0;
+	xnu_ipi_pending = 0;
+	xnu_chans_close();
+	if (console_open) { fki_chan_close(CONSOLE_CHAN); console_open = 0; }
 	if (in_file) { fki_file_close(in_file); in_file = 0; }
 }
 
@@ -2462,12 +2584,9 @@ static int __init xnu_init(void)
 		err = fki_blob_get(trustcache, &tc_data, &tc_size, &tc_blob);
 		if (err) { logkv("xnu: cannot read the trust cache, err", (u64_t)err); goto fail; }
 	}
-	if (console_in) {
-		fki_u64 sz = 0;
-		ci_file = fki_file_open(console_in, 0, &sz);
-		ci_off = sz;	/* only what is written after the load */
-		if (!ci_file) logs("xnu: cannot open console_in");
-	}
+	err = fki_chan_open(CONSOLE_CHAN);	/* (only what is written after the load: an end that opens has nothing to read) */
+	if (err) { logkv("xnu: cannot open the console's channel, err", (u64_t)err); goto fail; }
+	console_open = 1;
 	if (keystore) {
 		fki_u64 sz;
 		ks_file = fki_file_open(keystore, 1, &sz);

@@ -841,18 +841,37 @@ size_t xm2v_command_buffer_error(const Xm2vCommandBuffer *c, char *out, size_t s
 
 /* ---- encoders ---- */
 
+// An attachment's texture and the texture it resolves into: both the pass's, and both written by it
+static uint8_t *xr_attachment(uint8_t *m, Xm2vCommandBuffer *cb, const Xm2vRenderPassAttachment *a) {
+    m = xr_u64(m, XID(a->texture)); m = xr_u64(m, XID(a->resolve_texture));
+    xr_ref_texture((struct xh *)cb, (struct xh *)a->texture, true); xr_ref_texture((struct xh *)cb, (struct xh *)a->resolve_texture, true);
+    return m;
+}
 Xm2vRenderEncoder *xm2v_render_encoder_new(Xm2vCommandBuffer *cb, const Xm2vRenderPassDesc *d) {
+    static const Xm2vRenderPassAttachment none;
     xr_lock();
     struct xh *nh = xr_new(K_Xm2vRenderEncoder, (struct xh *)cb);
     uint8_t *m = xr_begin(OP_xm2v_render_encoder_new, 0);
     m = xr_u64(m, nh->id); m = xr_u64(m, XID(cb)); m = xr_bytes(m, d, sizeof *d);
-    for (int i = 0; i < 8; i++) { Xm2vTexture *t = (uint32_t)i < d->color_attachment_count ? d->color_attachments[i].texture : 0; m = xr_u64(m, XID(t)); xr_ref_texture((struct xh *)cb, (struct xh *)t, true); }
-    m = xr_u64(m, XID(d->depth_texture)); m = xr_u64(m, XID(d->stencil_texture));
-    xr_ref_texture((struct xh *)cb, (struct xh *)d->depth_texture, true); xr_ref_texture((struct xh *)cb, (struct xh *)d->stencil_texture, true);
+    for (int i = 0; i < 8; i++) m = xr_attachment(m, cb, (uint32_t)i < d->color_attachment_count ? &d->color_attachments[i].at : &none);
+    m = xr_attachment(m, cb, &d->depth); m = xr_attachment(m, cb, &d->stencil);
+    // the counts of the samples that passed: a buffer the GPU writes
+    m = xr_u64(m, XID(d->visibility_result_buffer));
+    if (d->visibility_result_buffer) xr_ref_buffer((struct xh *)cb, (struct xh *)d->visibility_result_buffer, 1);
     xr_end(m);
     xr_unlock();
     return (Xm2vRenderEncoder *)nh;
 }
+// Viewports or scissor rectangles: their count, and the array as it is
+static bool xr_set_array(uint32_t op, void *enc, const void *items, uint64_t count, size_t each) {
+    if (!enc || !items) return false;
+    xr_lock();
+    uint8_t *m = xr_begin(op, 0); m = xr_u64(m, XID(enc)); m = xr_u64(m, count); xr_end_raw(m, items, count * each);
+    xr_unlock();
+    return true;
+}
+bool xm2v_render_encoder_set_viewports(Xm2vRenderEncoder *e, const Xm2vViewport *v, uint64_t n) { return xr_set_array(OP_xm2v_render_encoder_set_viewports, e, v, n, sizeof *v); }
+bool xm2v_render_encoder_set_scissor_rects(Xm2vRenderEncoder *e, const Xm2vScissorRect *r, uint64_t n) { return xr_set_array(OP_xm2v_render_encoder_set_scissor_rects, e, r, n, sizeof *r); }
 static bool xr_set_bytes(uint32_t op, void *enc, const void *bytes, size_t len, uint32_t index) {
     if (!enc || !bytes) return false;
     xr_lock();

@@ -3,7 +3,9 @@
 # In the VM, after scripts/vm-xnu-rebuild.sh: the kit a user links Apple's kexts with on their own machine
 # (scripts/apple-kc/link.sh), so that what is distributed holds nothing of Apple's:
 #   KIT/kernel.macho     the hosted kernel, as vm-xnu-rebuild.sh linked it (its segment slots fit macOS 27.2's collection)
-#   KIT/kexts/NAME/      xnulinux's own kexts, the objects and the description scripts/kclink links them from
+#   KIT/kexts/NAME/      the kexts of ours in the collection (out/k27/natives.txt: xnulinux's own kexts and the NFS client
+#                        built from Apple's open sources, scripts/free-kc/lib.sh), the objects and the description
+#                        scripts/kclink links them from
 #   KIT/kc-free.bin      the collection without Apple's kexts (scripts/free-kc/build.sh), when it was built
 #   KIT/kit.json         what link.sh needs to make the same collection vm-xnu-rebuild.sh makes: the kernelcache it must
 #                        be given (sha256) and where Apple has it, the Apple kexts to keep (scripts/apple-kc/keep.txt),
@@ -36,7 +38,9 @@ specs = []
 for path in natives:
     spec = json.loads(Path(path).read_text())
     name = spec['name']
-    objects = Path(dvm, spec['objects'])     # relative to macOS-DroidVM's root, where vm-xnu-rebuild.sh links
+    # relative to macOS-DroidVM's root, where vm-xnu-rebuild.sh links (xnulinux's kexts), or absolute (the open-source
+    # NFS kexts, scripts/free-kc/genspec.py); objects are copied by file name, which kcc.py makes unique within a kext
+    objects = Path(dvm, spec['objects'])
     d = kit / 'kexts' / name
     d.mkdir(parents=True)
     copied = []

@@ -354,7 +354,10 @@ bool XnuDisplayNub::start(IOService *provider)
     chosen->release();
   }
   setProperty("class-code", &classCode, sizeof(classCode));
-  setProperty("vendor-id", &vendorId, sizeof(vendorId));
+  // ANGLE's Metal backend refuses a Mac whose ancestor carries NVIDIA vendor-id (0x10de),
+  // forcing Chrome to fall back to software rendering; omit vendor-id for NVIDIA hosts.
+  if (vendorId != 0x10deU)
+    setProperty("vendor-id", &vendorId, sizeof(vendorId));
   setProperty("device-id", &deviceId, sizeof(deviceId));
   if (gpuModel[0])
     setProperty("model", gpuModel, static_cast<unsigned>(strlen(gpuModel) + 1));
@@ -376,7 +379,8 @@ bool XnuDisplayNub::start(IOService *provider)
       if (agdc->init()) {
         if (gpuModel[0])
           agdc->setProperty("model", gpuModel, static_cast<unsigned>(strlen(gpuModel) + 1));
-        agdc->setProperty("vendor-id", &vendorId, sizeof(vendorId));
+        if (vendorId != 0x10deU)
+          agdc->setProperty("vendor-id", &vendorId, sizeof(vendorId));
         if (agdc->attach(this)) {
           if (!agdc->start(this))
             agdc->detach(this);

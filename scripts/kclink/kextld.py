@@ -24,6 +24,8 @@ PLACEMENT = {
     ('__TEXT', '__ustring'): ('__TEXT', '__ustring'),
     ('__DATA', '__const'): ('__DATA_CONST', '__const'),
     ('__DATA_CONST', '__const'): ('__DATA_CONST', '__const'),
+    ('__DATA', '__auth_ptr'): ('__DATA_CONST', '__auth_ptr'),
+    ('__DATA_CONST', '__auth_ptr'): ('__DATA_CONST', '__auth_ptr'),
     ('__DATA', '__kalloc_type'): ('__DATA_CONST', '__kalloc_type'),
     ('__DATA_CONST', '__kalloc_type'): ('__DATA_CONST', '__kalloc_type'),
     ('__DATA', '__kalloc_var'): ('__DATA_CONST', '__kalloc_var'),
@@ -32,6 +34,7 @@ PLACEMENT = {
     ('__DATA', '__mod_init_func'): ('__DATA_CONST', '__mod_init_func'),
     ('__DATA', '__mod_term_func'): ('__DATA_CONST', '__mod_term_func'),
     ('__DATA', '__data'): ('__DATA', '__data'),
+    ('__DATA', '__refgrps'): ('__DATA', '__refgrps'),
     ('__DATA', '__bss'): ('__DATA', '__bss'),
     ('__DATA', '__common'): ('__DATA', '__common'),
 }

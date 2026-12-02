@@ -3,12 +3,12 @@
 # scripts/xnu-console.sh against a stand-in VM booted the way scripts/xnulinux-boot.sh boots it: the hosted console's
 # lines are in the kernel log (pr_info, read through journald) and not on the VM console (`dmesg -n`), so the captured
 # serial log has none of them. The script and scripts/vm.sh run as they are; ssh runs its command in the stand-in VM,
-# whose journalctl follows a file and whose "hosted console shell" answers each line that arrives in console-in.
+# whose journalctl follows a file and whose "hosted console shell" answers each line written to the console's channel.
 . "$(dirname "$0")/lib.sh"
 sandbox_repo
 echo 127.0.0.1 > "$T/vm.ip"; : > "$T/vmkey"	# what scripts/vm.sh reads next to the repository
 echo '[    1.000000] systemd[1]: Reached target multi-user.target' > "$T/serial-cap.log"	# scripts/vm-run-serial.sh's capture
-: > "$VM/journal"; : > "$VM/var/tmp/console-in"
+: > "$VM/journal"; : > "$VM/dev/xnu-chan0"
 stub_ssh
 vmstub sudo <<'EOF'
 exec "$@"
@@ -20,7 +20,7 @@ case " $* " in *" -k "*) ;; *) echo "journalctl (stand-in): not the kernel log: 
 case " $* " in *" -f "*" -o cat "*|*" -o cat "*" -f "*) exec tail -n 0 -F "$VM/journal";; esac	# -o cat: the message alone
 echo "journalctl (stand-in): only -f with -o cat: $*" >&2; exit 1
 EOF
-tail -n 0 -F "$VM/var/tmp/console-in" 2>/dev/null | while IFS= read -r l; do	# the hosted system
+tail -n 0 -F "$VM/dev/xnu-chan0" 2>/dev/null | while IFS= read -r l; do	# the hosted system
   printf '%s\n' 'fki: xnu: a kernel line that is not the console' "fki: darwin console: xnulinux# $l" \
     "fki: darwin console: reply to $l" >> "$VM/journal"
 done &
@@ -30,7 +30,7 @@ mkfifo "$T/in"
 exec 3> "$T/in"
 wait_for 3 called '^journalctl '; sleep 0.5	# the reader has had time to start, as a person types later than that
 echo 'uname -a' >&3
-check 'a line typed arrives in the console input of the hosted system' wait_for 5 grep -qx 'uname -a' "$VM/var/tmp/console-in"
+check 'a line typed arrives in the console input of the hosted system' wait_for 5 grep -qx 'uname -a' "$VM/dev/xnu-chan0"
 check 'what the console prints back is shown, while the console is otherwise quiet' wait_for 5 grep -qx 'reply to uname -a' "$T/out"
 echo 'second' >&3
 check '... for the next line too' wait_for 5 grep -qx 'reply to second' "$T/out"

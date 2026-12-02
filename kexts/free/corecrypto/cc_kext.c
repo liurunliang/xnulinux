@@ -356,3 +356,48 @@ corecrypto_stop(kmod_info_t *ki, void *d)
 	(void)ki, (void)d;
 	return KERN_FAILURE;	/* the kernel's crypto cannot go away */
 }
+
+/* Direct KPI entry points for kexts that depend on com.apple.kec.corecrypto (e.g. com.apple.filesystems.nfs GSS). */
+const struct ccmode_cbc *
+ccaes_cbc_encrypt_mode(void)
+{
+	return xc_aes_cbc_encrypt();
+}
+
+const struct ccmode_cbc *
+ccaes_cbc_decrypt_mode(void)
+{
+	return xc_aes_cbc_decrypt();
+}
+
+const struct ccmode_cbc *
+ccdes3_cbc_encrypt_mode(void)
+{
+	return xc_des3_cbc_encrypt();
+}
+
+const struct ccmode_cbc *
+ccdes3_cbc_decrypt_mode(void)
+{
+	return xc_des3_cbc_decrypt();
+}
+
+void
+ccdes_key_set_odd_parity(void *key, size_t length)
+{
+	xc_des_key_set_odd_parity(key, length);
+}
+
+size_t
+ccpad_cts3_encrypt(const struct ccmode_cbc *cbc, cccbc_ctx *ctx, cccbc_iv *iv, size_t nbytes, const void *in,
+    void *out)
+{
+	return xc_cts3_encrypt(cbc, ctx, iv, nbytes, in, out);
+}
+
+size_t
+ccpad_cts3_decrypt(const struct ccmode_cbc *cbc, cccbc_ctx *ctx, cccbc_iv *iv, size_t nbytes, const void *in,
+    void *out)
+{
+	return xc_cts3_decrypt(cbc, ctx, iv, nbytes, in, out);
+}

@@ -1,0 +1,364 @@
+diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
+index a21eeb8..20b8437 100644
+--- a/crates/metal2vulkan/src/memory/provenance.rs
++++ b/crates/metal2vulkan/src/memory/provenance.rs
+@@ -2806,7 +2806,7 @@ impl Walk<'_, '_> {
+         }
+         m.charge(map_entry_bytes::<InstId, ()>())?;
+         self.cx.cells.facts.accesses.insert(id);
+-        let slot = Slot::of(f.range);
++        let slot = Slot::of(f);
+         let cells: Vec<InstId> = roots
+             .iter()
+             .filter_map(|r| match r {
+@@ -2822,7 +2822,8 @@ impl Walk<'_, '_> {
+     }
+ 
+     /// Join the classes of the pointers stored into and loaded from each cell slot: a load at an
+-    /// exact offset reads the pointers stored there, and an access at an unknown offset meets
++    /// exact offset reads the pointers stored there, an access at a residue meets the slots its
++    /// offset may be ([`Slot::meets`]), and an access at an unknown offset meets
+     /// every slot of its cell; every access of a pool meets every other pool's access, since data
+     /// moves pointers' bytes between pools. A slot copy moves a source slot's pointers to its destination slot,
+     /// so they join that slot's too. The stores and loads that meet this way form the cell's slot
+@@ -2851,6 +2852,9 @@ impl Walk<'_, '_> {
+             // representative is a value, not a constant (a constant only seeds), and values sort
+             // before constants within a slot.
+             let key = |s: Slot| if wild { Slot::Any } else { s };
++            // Each slot of the cell, with its first access and its representative.
++            let mut runs: Vec<(Slot, InstId, Option<Value>)> = Vec::new();
++            let mut runs_bytes = 0usize;
+             let mut k = i;
+             while let Some((_, s, _, first)) = at(self, k).filter(|_| k < j) {
+                 m.tick(1)?;
+@@ -2874,6 +2878,10 @@ impl Walk<'_, '_> {
+                         }
+                     }
+                 }
++                if let Err(e) = push_working(&mut runs, (key(s), first, rep), &mut runs_bytes, m) {
++                    m.release(runs_bytes);
++                    return Err(e);
++                }
+                 // Data moves pointers' bytes between pools: every pool's accesses meet.
+                 if self.cx.cells.facts.pooled.contains(&cell) {
+                     match pools {
+@@ -2890,6 +2898,26 @@ impl Walk<'_, '_> {
+                 }
+                 k = e.max(k + 1);
+             }
++            // A residue's accesses meet those of every slot its offsets may be.
++            let met = (|| {
++                for (x, &(s, first, rep)) in runs.iter().enumerate() {
++                    for &(t, other, other_rep) in runs.iter().skip(x + 1) {
++                        m.tick(1)?;
++                        let stepped =
++                            matches!(s, Slot::Step { .. }) || matches!(t, Slot::Step { .. });
++                        if !stepped || !s.meets(t) {
++                            continue;
++                        }
++                        groups.union(first, other);
++                        if let (Some(a), Some(b)) = (rep, other_rep) {
++                            self.join_class(a, b, m)?;
++                        }
++                    }
++                }
++                Ok::<(), Error>(())
++            })();
++            m.release(runs_bytes);
++            met?;
+             i = j.max(i + 1).min(len);
+         }
+         self.cx.cells.facts.groups = groups.finish(m)?;
+@@ -2930,7 +2958,7 @@ impl Walk<'_, '_> {
+                             continue;
+                         }
+                         let to = match slot {
+-                            Slot::Any => Slot::Any,
++                            Slot::Any | Slot::Step { .. } => Slot::Any,
+                             Slot::At(o) => match ends.image(o, len) {
+                                 Some(t) => Slot::At(t),
+                                 None => continue,
+diff --git a/crates/metal2vulkan/src/memory/provenance/cells.rs b/crates/metal2vulkan/src/memory/provenance/cells.rs
+index 6248375..c740bb0 100644
+--- a/crates/metal2vulkan/src/memory/provenance/cells.rs
++++ b/crates/metal2vulkan/src/memory/provenance/cells.rs
+@@ -7,9 +7,12 @@
+ //! the join of theirs, and the cell holds each pointer in its lowered representation
+ //! (`lower::access::cell`).
+ //!
+-//! **Slots.** A pointer access into a cell lands at its exact byte offset ([`Slot::At`]) or, when
+-//! the offset is not a translation-time constant, anywhere ([`Slot::Any`]). A load at `o` reads the
+-//! pointers stored at `o` and at `Any`; a load at `Any` reads every slot of the cell.
++//! **Slots.** A pointer access into a cell lands at its exact byte offset ([`Slot::At`]); when the
++//! offset is a constant plus run-time multiples of strides that are whole pointers, at one of the
++//! offsets of its residue ([`Slot::Step`]: an array of structs indexed at run time, one member of
++//! the element); or, when the offset is anything else, anywhere ([`Slot::Any`]). A load reads the
++//! pointers stored at every slot its own may be ([`Slot::meets`]): a load at `o` those stored at
++//! `o`, at a residue `o` is of and at `Any`; a load at `Any` those of every slot of the cell.
+ //!
+ //! **Closure.** The analysis first assumes every alloca forwards, runs the fixpoint, and then
+ //! verifies each alloca against the final facts ([`verify`]). An alloca is **open** (its pointer
+@@ -97,20 +100,65 @@ use crate::air::ir::{
+ use crate::budget::{tree_bytes, Meter};
+ use crate::error::Error;
+ 
+-use super::{grow, map_entry_bytes, push_working, Cx, Extent, OffsetRange, PtrFact, Root};
++use super::{grow, map_entry_bytes, push_working, Cx, Extent, PtrFact, Root, Shape};
+ 
+ /// Where a pointer access into a cell lands.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub(crate) enum Slot {
+     /// At this byte offset from the cell's start.
+     At(i64),
++    /// At an offset that is `rem` modulo `step`, both whole pointers (`0 <= rem < step`): no
++    /// such offset lies partly over another, or over an exact slot that is a whole pointer too.
++    Step { rem: i64, step: i64 },
+     /// Anywhere in the cell.
+     Any,
+ }
+ 
+ impl Slot {
+-    pub(crate) fn of(range: OffsetRange) -> Slot {
+-        range.exact().map_or(Slot::Any, Slot::At)
++    pub(crate) fn of(f: PtrFact) -> Slot {
++        if let Some(o) = f.range.exact() {
++            return Slot::At(o);
++        }
++        let Shape::Strided { base, strides } = f.shape else {
++            return Slot::Any;
++        };
++        let step = strides.iter().fold(0u64, |mut a, mut b| {
++            while b != 0 {
++                (a, b) = (b, a % b);
++            }
++            a
++        });
++        match i64::try_from(step) {
++            Ok(step) if step > 0 && step % POINTER_BYTES == 0 && base % POINTER_BYTES == 0 => {
++                Slot::Step {
++                    rem: base.rem_euclid(step),
++                    step,
++                }
++            }
++            _ => Slot::Any,
++        }
++    }
++
++    /// Whether an access at this slot and one at `o` may be of the same bytes. An exact slot that
++    /// is not a whole pointer may lie partly over a residue's, and meets every one.
++    pub(crate) fn meets(self, o: Slot) -> bool {
++        let one = |at: i64, rem: i64, step: i64| {
++            at % POINTER_BYTES != 0 || at.wrapping_sub(rem).rem_euclid(step) == 0
++        };
++        match (self, o) {
++            (Slot::Any, _) | (_, Slot::Any) => true,
++            (Slot::At(a), Slot::At(b)) => a == b,
++            (Slot::At(a), Slot::Step { rem, step }) | (Slot::Step { rem, step }, Slot::At(a)) => {
++                one(a, rem, step)
++            }
++            (Slot::Step { rem: r, step: s }, Slot::Step { rem, step }) => {
++                let (mut a, mut b) = (s, step);
++                while b != 0 {
++                    (a, b) = (b, a % b);
++                }
++                r.wrapping_sub(rem).rem_euclid(a) == 0
++            }
++        }
+     }
+ }
+ 
+@@ -369,7 +417,7 @@ impl Cells {
+         {
+             m.tick(1)?;
+             let meets = match slot {
+-                Slot::Any => true,
++                Slot::Any | Slot::Step { .. } => true,
+                 Slot::At(o) => lo < o.saturating_add(POINTER_BYTES) && o < hi,
+             };
+             if meets {
+@@ -407,7 +455,7 @@ impl Cx<'_> {
+                 _ => None,
+             })
+             .collect();
+-        let slot = Slot::of(f.range);
++        let slot = Slot::of(f);
+         let mut out = PtrFact::BOTTOM;
+         let mut zeroed = false;
+         for a in cells {
+@@ -420,7 +468,7 @@ impl Cx<'_> {
+             let all = (a, Slot::At(i64::MIN))..=(a, Slot::Any);
+             for (&(_, s), x) in self.cells.contents.range(all) {
+                 m.tick(1)?;
+-                if pooled || slot == Slot::Any || s == Slot::Any || s == slot {
++                if pooled || slot.meets(s) {
+                     out = PtrFact {
+                         roots: self.sets.join(out.roots, x.roots, m)?,
+                         range: out.range.join(x.range),
+@@ -474,7 +522,7 @@ impl Cx<'_> {
+                     _ => None,
+                 })
+                 .collect();
+-            let slot = Slot::of(pf.range);
++            let slot = Slot::of(pf);
+             for a in cells {
+                 // A pool keeps its pointers whatever their slots.
+                 let slot = if self.cells.facts.pooled.contains(&a) {
+@@ -526,7 +574,7 @@ impl Cx<'_> {
+     /// in them, when the pointer addresses only forwarding cells at a translation-time constant
+     /// offset; `None` otherwise (the fill is then a data access of its bytes, [`verify`]).
+     fn zero_bytes(&self, pf: PtrFact, len: u64) -> Option<(Vec<InstId>, i64, i64)> {
+-        let Slot::At(lo) = Slot::of(pf.range) else {
++        let Slot::At(lo) = Slot::of(pf) else {
+             return None;
+         };
+         let hi = lo.checked_add(i64::try_from(len).ok()?)?;
+@@ -549,7 +597,7 @@ impl Cx<'_> {
+         if df == PtrFact::BOTTOM || sf == PtrFact::BOTTOM {
+             return Ok(None);
+         }
+-        let (Slot::At(d), Slot::At(s)) = (Slot::of(df.range), Slot::of(sf.range)) else {
++        let (Slot::At(d), Slot::At(s)) = (Slot::of(df), Slot::of(sf)) else {
+             return Ok(None);
+         };
+         let (droots, sroots) = (self.sets.get(df.roots), self.sets.get(sf.roots));
+@@ -719,7 +767,7 @@ impl Cx<'_> {
+             for (&(_, slot), x) in self.cells.contents.range(all) {
+                 m.tick(1)?;
+                 let to = match slot {
+-                    Slot::Any => Slot::Any,
++                    Slot::Any | Slot::Step { .. } => Slot::Any,
+                     Slot::At(o) => match ends.image(o, len) {
+                         Some(t) => Slot::At(t),
+                         None => continue,
+@@ -787,6 +835,9 @@ struct Use {
+     slots: BTreeMap<i64, TypeId>,
+     /// The pointer type of a pointer access at an unknown offset.
+     wild: Option<TypeId>,
++    /// The residues of the pointer accesses at a run-time multiple of a stride (`(rem, step)` of
++    /// [`Slot::Step`]), with the pointer type accessed there.
++    steps: BTreeMap<(i64, i64), TypeId>,
+     /// The bytes of each data access, `[lo, hi)`, ordered, each once.
+     data: BTreeSet<(i64, i64)>,
+     /// Some data access has bytes that are not translation-time constants.
+@@ -991,6 +1042,11 @@ impl Round {
+                 u.slots
+                     .len()
+                     .saturating_mul(map_entry_bytes::<i64, TypeId>())
++                    .saturating_add(
++                        u.steps
++                            .len()
++                            .saturating_mul(map_entry_bytes::<(i64, i64), TypeId>()),
++                    )
+                     .saturating_add(u.data.len().saturating_mul(range))
+                     .saturating_add(u.zero.len().saturating_mul(range))
+             })
+@@ -1217,7 +1273,12 @@ impl Verdict {
+ 
+ /// Whether every pointer access of `u` is of a thread-space pointer: one work unit per slot.
+ fn thread_only(cx: &Cx<'_>, u: &Use, m: &mut Meter) -> Result<bool, Error> {
+-    for t in u.wild.iter().chain(u.slots.values()) {
++    for t in u
++        .wild
++        .iter()
++        .chain(u.slots.values())
++        .chain(u.steps.values())
++    {
+         m.tick(1)?;
+         if cx.space_of(*t) != Some(AddrSpace::Thread) {
+             return Ok(false);
+@@ -1658,7 +1719,7 @@ impl Kept {
+                         // keeps clear of every pointer slot, and of a wild access, which no data
+                         // may meet ([`disciplined`]).
+                         if let Some(k) = self.cells.get_mut(c) {
+-                            if *k && (u.wild.is_some() || !clear_of_slots(u, at, hi)) {
++                            if *k && (u.unknown() || !clear_of_slots(u, at, hi)) {
+                                 *k = false;
+                                 changed = true;
+                             }
+@@ -1683,7 +1744,7 @@ fn copy_disciplined(
+ ) -> Result<bool, Error> {
+     for c in ends.src.iter().chain(&ends.dst) {
+         m.tick(1)?;
+-        if uses.get(c).is_none_or(|u| u.wild.is_some()) {
++        if uses.get(c).is_none_or(Use::unknown) {
+             return Ok(false);
+         }
+     }
+@@ -1729,7 +1790,12 @@ fn copy_disciplined(
+ impl Use {
+     /// Some pointer is stored into or loaded from the alloca: only then does forwarding matter.
+     fn pointers(&self) -> bool {
+-        self.wild.is_some() || !self.slots.is_empty()
++        self.unknown() || !self.slots.is_empty()
++    }
++
++    /// Some pointer access is at an offset that is not a translation-time constant.
++    fn unknown(&self) -> bool {
++        self.wild.is_some() || !self.steps.is_empty()
+     }
+ }
+ 
+@@ -1739,11 +1805,11 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
+     if u.open {
+         return Ok(false);
+     }
++    if u.unknown() && (!u.data.is_empty() || u.data_unknown || !u.zero.is_empty()) {
++        return Ok(false);
++    }
+     if let Some(w) = u.wild {
+-        if !u.data.is_empty() || u.data_unknown || !u.zero.is_empty() {
+-            return Ok(false);
+-        }
+-        for t in u.slots.values() {
++        for t in u.slots.values().chain(u.steps.values()) {
+             m.tick(1)?;
+             if *t != w {
+                 return Ok(false);
+@@ -1751,6 +1817,23 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
+         }
+         return Ok(true);
+     }
++    // The accesses at a residue: each is of the pointer type of every access it meets, another
++    // residue's or an exact slot's.
++    let step = |&(rem, step): &(i64, i64)| Slot::Step { rem, step };
++    for (i, (a, t)) in u.steps.iter().enumerate() {
++        for (b, other) in u.steps.iter().skip(i + 1) {
++            m.tick(1)?;
++            if t != other && step(a).meets(step(b)) {
++                return Ok(false);
++            }
++        }
++        for (&o, other) in &u.slots {
++            m.tick(1)?;
++            if t != other && step(a).meets(Slot::At(o)) {
++                return Ok(false);
++            }
++        }
++    }
+     if u.data_unknown {
+         return Ok(false);
+     }
+@@ -1845,7 +1928,7 @@ fn note_access(
+                 u.open = true;
+                 continue;
+             }
+-            match Slot::of(f.range) {
++            match Slot::of(f) {
+                 Slot::At(o) => {
+                     if !u.slots.contains_key(&o) {
+                         m.charge(map_entry_bytes::<i64, TypeId>())?;
+@@ -1854,6 +1937,14 @@ fn note_access(
+                         u.open = true;
+                     }
+                 }
++                Slot::Step { rem, step } => {
++                    if !u.steps.contains_key(&(rem, step)) {
++                        m.charge(map_entry_bytes::<(i64, i64), TypeId>())?;
++                    }
++                    if u.steps.insert((rem, step), ty).is_some_and(|t| t != ty) {
++                        u.open = true;
++                    }
++                }
+                 Slot::Any => {
+                     if u.wild.replace(ty).is_some_and(|t| t != ty) {
+                         u.open = true;

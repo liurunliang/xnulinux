@@ -23,10 +23,24 @@ jobs:
         run: make -C "$KDIR" M="$PWD/fki-ko" modules
       - name: xnu.ko
         run: make -C "$KDIR" M="$PWD/xnu-ko" KBUILD_EXTRA_SYMBOLS="$PWD/fki-ko/Module.symvers" modules
+      - name: ifacetest.ko (arm64)
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        run: |
+          mkdir -p "$RUNNER_TEMP/iface/fki-ko"
+          cp fki-ko/test/iface/main.c fki-ko/test/iface/asm.S fki-ko/test/iface/Makefile "$RUNNER_TEMP/iface/"
+          cp fki-ko/fki.h "$RUNNER_TEMP/iface/fki-ko/"
+          make -C "$KDIR" M="$RUNNER_TEMP/iface" KBUILD_EXTRA_SYMBOLS="$PWD/fki-ko/Module.symvers" modules
+          test -e "$RUNNER_TEMP/iface/ifacetest.ko"
       - name: Module licenses
         run: |
           test "$(modinfo -F license fki-ko/fki.ko)" = GPL
           test "$(modinfo -F license xnu-ko/xnu.ko)" = Proprietary
+  chan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: fki's byte channels in user space (AddressSanitizer)
+        run: fki-ko/test/chan/run.sh
   apple-kc:
     runs-on: ubuntu-24.04
     steps:

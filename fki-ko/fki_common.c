@@ -215,6 +215,7 @@ void fki_linux_runs_ext(void (*fn)(void *), void *arg)
 struct fki_idle_args { fki_u64 ns; const volatile unsigned int *wake; };
 
 static struct task_struct *fki_idle_task[NR_CPUS];	/* the task sleeping in fki_idle_until on each CPU, for wakeups */
+static atomic_t fki_event_bits;				/* host events raised and not taken yet (fki_events) */
 
 static void fki_idle_body(void *p)
 {
@@ -225,8 +226,8 @@ static void fki_idle_body(void *p)
 	preempt_enable();
 	set_current_state(TASK_IDLE);
 	WRITE_ONCE(fki_idle_task[smp_processor_id()], current);
-	smp_mb();	/* pairs with fki_kick_cpu: it sees this task, or this sees the word it set first */
-	if (!a->wake || !READ_ONCE(*a->wake))
+	smp_mb();	/* pairs with fki_kick_cpu: it sees this task, or this sees the word (or the host event) it set first */
+	if ((!a->wake || !READ_ONCE(*a->wake)) && !(smp_processor_id() == fki_cpu_map(0) && atomic_read(&fki_event_bits)))
 		schedule_hrtimeout_range(&t, 50000, HRTIMER_MODE_REL);
 	__set_current_state(TASK_RUNNING);
 	WRITE_ONCE(fki_idle_task[smp_processor_id()], NULL);
@@ -295,6 +296,27 @@ void fki_kick_cpu(int cpu)
 	}
 }
 EXPORT_SYMBOL(fki_kick_cpu);
+
+/* ---- host events ---- */
+
+/*
+ * From any Linux context: the events are pending, and the foreign kernel's first CPU is made to look. Raised on that
+ * CPU itself there is nothing to wake or interrupt: the foreign kernel is off it, inside a call of fki's that let Linux
+ * run, and asks for its events (fki_events) when that call returns.
+ */
+void fki_event_raise(unsigned int events)
+{
+	atomic_or(events, &fki_event_bits);
+	preempt_disable();	/* fki_kick_cpu() asks which CPU this is */
+	fki_kick_cpu(0);
+	preempt_enable();
+}
+
+unsigned int fki_events(void)
+{
+	return atomic_read(&fki_event_bits) ? atomic_xchg(&fki_event_bits, 0) : 0;
+}
+EXPORT_SYMBOL(fki_events);
 
 void fki_realtime(fki_u64 *sec, fki_u64 *nsec)
 {
@@ -522,23 +544,27 @@ long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off
 }
 EXPORT_SYMBOL(fki_file_pwrite);
 
-struct fki_sync_args { void *file; int ret; };
+/* The arguments are on the foreign stack: read before Linux runs and written after, with IRQs and preemption off. */
+struct fki_sync_args { void *file; long ret; };
 static void fki_file_sync_body(void *p)
 {
 	struct fki_sync_args *a = p;
+	struct file *f = a->file;
+	long ret;
 
 	local_irq_enable();
 	preempt_enable();
-	a->ret = vfs_fsync((struct file *)a->file, 0);
+	ret = vfs_fsync(f, 0);
 	preempt_disable();
 	local_irq_disable();
+	a->ret = ret;
 }
 
-int fki_file_sync(void *file)
+long fki_file_sync(void *file)
 {
-	struct fki_sync_args a = { file, -EBADF };
+	struct fki_sync_args a = { .file = file, .ret = -EIO };
 
-	if (!file || !(((struct file *)file)->f_mode & FMODE_WRITE))
+	if (!file)
 		return -EBADF;
 	fki_linux_runs(fki_file_sync_body, &a);
 	return a.ret;
@@ -550,18 +576,19 @@ static void fki_file_discard_body(void *p)
 {
 	struct fki_discard_args *a = p;
 	struct file *f = a->file;
+	loff_t off = (loff_t)a->off;
+	loff_t len = (loff_t)a->len;
 	int r;
 
 	local_irq_enable();
 	preempt_enable();
 	/* Works for both sparse regular files (hole punch) and block devices (TRIM/discard). */
-	r = vfs_fallocate(f, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-			  (loff_t)a->off, (loff_t)a->len);
+	r = vfs_fallocate(f, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, len);
 	if (r == -EOPNOTSUPP || r == -EINVAL)
 		r = 0;	/* harmless no-op on filesystems/devices without discard support */
-	a->ret = r;
 	preempt_disable();
 	local_irq_disable();
+	a->ret = r;
 }
 
 int fki_file_discard(void *file, fki_u64 off, fki_u64 len)
@@ -596,6 +623,12 @@ static int __init fki_init(void)
 	err = fki_arch_init();
 	if (err)
 		return err;
+	err = fki_chan_init();
+	if (err) {
+		pr_err("fki: no byte channels (%d)\n", err);
+		fki_arch_exit();
+		return err;
+	}
 	skb_queue_head_init(&fki_net_rxq);
 	err = fki_hostcall_init();
 	if (err)
@@ -645,6 +678,7 @@ static void __exit fki_exit(void)
 	fki_audio_exit();
 	fki_fb_exit();
 	fki_hostcall_exit();
+	fki_chan_exit();
 	if (fki_netdev) {
 		unregister_netdev(fki_netdev);
 		free_netdev(fki_netdev);

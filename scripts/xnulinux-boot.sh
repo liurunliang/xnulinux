@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# In the VM: boot the hosted macOS. Builds fki.ko and xnu.ko against the running kernel (stops on a compile error, never
-# boots stale modules), brings up the hosted system's network (xnu0) and GPU bridge (xnudrmd, when there is a render node),
+# In the VM: boot the hosted macOS. Builds fki.ko (unless the kernel has fki built in) and xnu.ko against the running
+# kernel (stops on a compile error, never boots stale modules), brings up the hosted system's network (xnu0) and GPU bridge (xnudrmd, when there is a render node),
 # and loads xnu.ko on the disk mk-macvm-disk.sh made. Returns once XNU is running; xnu.ko stays loaded until the hosted
 # system halts or `xnulinux-boot.sh stop` ends it.
 #
@@ -12,14 +12,14 @@
 #
 # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
 # environment:
-#   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  CONSOLE_IN (/var/tmp/console-in)  INPUT_IN (/var/tmp/xnu-input)
+#   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
 set -euo pipefail
 # a relative MAC_CONF or DISK in the environment is a file where the caller is (docs/free-kc.md: MAC_CONF=pd.conf DISK=pd.img)
 for v in MAC_CONF DISK; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
 cd "$(dirname "$0")/.."
-[ -f /etc/xnulinux.conf ] && . /etc/xnulinux.conf	# for stop as well: the sync is typed into this system's CONSOLE_IN
+[ -f /etc/xnulinux.conf ] && . /etc/xnulinux.conf
 irqs_back() {	# Linux's device interrupts back on the CPUs they had before the start took them off XNU's (/run: gone at a reboot, as they are)
   local f v; [ -s /run/xnu-irq-affinity ] || return 0
   while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && echo "$v" | sudo tee "$f" >/dev/null 2>&1 || true; done < /run/xnu-irq-affinity
@@ -31,7 +31,10 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced fi
     irqs_back
     echo "no hosted system is running"; exit 0
   fi
-  printf 'sync\n' >> "${CONSOLE_IN:-/var/tmp/console-in}"; sleep 3
+  # typed into the hosted console (fki's channel 0). A run that is over takes nothing (EPIPE), and one whose console no
+  # longer reads (a hosted kernel that hangs) would keep the write waiting for good: 5 s. It is stopped all the same
+  if e=$(printf 'sync\n' | sudo timeout 5 tee -a /dev/xnu-chan0 2>&1 >/dev/null); then sleep 3
+  else [ $? != 124 ] || e="not taken within 5 s"; echo "no sync typed into the hosted console: ${e##*: }" >&2; fi
   echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
   # every XNU CPU sees the stop at its next host call; one in a long one (disk I/O while the VM shuts down) takes a while
   for _ in $(seq 1 600); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break; sleep 0.2; done
@@ -47,7 +50,7 @@ WAIT=0; [ "${1:-}" = --wait ] && WAIT=1
 MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's, or mk-puredarwin-disk.sh's output
 [ -f "$MAC_CONF" ] && . "$MAC_CONF"
 DISK=${DISK:-/var/tmp/mac.img}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; CPUS=${CPUS:-1}
-CONSOLE_IN=${CONSOLE_IN:-/var/tmp/console-in}; INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
+INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
@@ -58,35 +61,49 @@ build() {	# a module; on failure its compiler errors, modpost's, and what make s
   local log; log=$(make -s -C "$K" M="$PWD/$1" ${2:-} modules 2>&1) ||
     { { echo "$log" | grep -iE "error|\*\*\*" || echo "$log" | tail -5; } | head -20 >&2; exit 1; }
 }
-build fki-ko
-build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+# fki built into the host kernel: vmlinux exports its symbols (the kernel's Module.symvers says so whether or not the
+# driver has parameters, the only case it has a /sys/module entry). There is then no fki.ko to build or load, and a
+# built-in fki of another FKI version is refused by xnu.ko's version check instead of an insmod of fki.ko that collides
+# with the kernel's symbols. Without a Module.symvers there are no headers to build against: the start stops here.
+FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
+if [ -n "$FKI_BUILTIN" ]; then
+  build xnu-ko
+else
+  build fki-ko
+  build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+fi
 # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
 # VM console, where a CPU printing waits for the console with interrupts off. Level 2, not 1: the console takes what is
 # below its level, and fki_log_alert's lines (an XNU panic, an XNU CPU gone silent) are KERN_ALERT (1)
 sudo dmesg -n "${CONLEVEL:-2}"
-# fki has the hosted kernel's DRAM from its load at boot (scripts/vm-install-fki-service.sh): reload it only when it changed,
-# with the same carve-out
-CARVE="carve_base=$(cat /sys/module/fki/parameters/carve_base 2>/dev/null || echo 0x200000000) carve_mb=$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || echo 8156)"
-# Not loaded at all: its load at boot failed (after a kernel update fki.ko was still the old kernel's, until the build
-# above). Then with what xnulinux-fki.service loads it with, which is where a host's own carve-out is written down.
-if [ ! -d /sys/module/fki ]; then
-  # (no such unit on a host where fki.ko is loaded by hand: sed's failure must not end the script here, under set -e)
-  UNIT_ARGS=$(sed -n 's|^ExecStart=.*/fki-ko/fki\.ko  *||p' /etc/systemd/system/xnulinux-fki.service 2>/dev/null | head -1 || true)
-  [ -z "$UNIT_ARGS" ] || CARVE=$UNIT_ARGS
-fi
-# (an fki.ko from before cpu_list has none: set -e must not stop here)
-CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true); [ -z "$CPULIST" ] || CARVE="$CARVE cpu_list=$CPULIST"
-if [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ]; then
-  sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
-  sudo rmmod fki 2>/dev/null || true
-  sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
+# fki has the hosted kernel's DRAM from its load at boot (scripts/vm-install-fki-service.sh): load it when it is not
+# loaded, reload it only when it changed, with the same carve-out
+if [ -z "$FKI_BUILTIN" ]; then
+  CARVE="carve_base=$(cat /sys/module/fki/parameters/carve_base 2>/dev/null || echo 0x200000000) carve_mb=$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || echo 8156)"
+  # Not loaded at all: its load at boot failed (after a kernel update fki.ko was still the old kernel's, until the build
+  # above). Then with what xnulinux-fki.service loads it with, which is where a host's own carve-out is written down.
+  if [ ! -d /sys/module/fki ]; then
+    # (no such unit on a host where fki.ko is loaded by hand: sed's failure must not end the script here, under set -e)
+    UNIT_ARGS=$(sed -n 's|^ExecStart=.*/fki-ko/fki\.ko  *||p' /etc/systemd/system/xnulinux-fki.service 2>/dev/null | head -1 || true)
+    [ -z "$UNIT_ARGS" ] || CARVE=$UNIT_ARGS
+  fi
+  # (an fki.ko from before cpu_list has none: set -e must not stop here)
+  CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true); [ -z "$CPULIST" ] || CARVE="$CARVE cpu_list=$CPULIST"
+  # srcversion is empty on both sides on a kernel without CONFIG_MODULE_SRCVERSION_ALL: not loaded is its own test
+  SRCVERSION=$(modinfo -F srcversion fki-ko/fki.ko)
+  if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$SRCVERSION" ]; then
+    sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
+    sudo rmmod fki 2>/dev/null || true
+    sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
+  fi
 fi
 [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" != 0 ] ||
   echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the allocation from CMA may fail" >&2
 bash scripts/vm-net-up.sh
 
-# the hosted system's files on the host: console and input queues, the framebuffer xnu.ko writes, the keystore
-: > "$CONSOLE_IN"; : > "$INPUT_IN"; : > "$FB_DUMP"
+# the hosted system's files on the host: the input queue, the framebuffer xnu.ko writes, the keystore (its console's
+# input is no file: what is written to /dev/xnu-chan0, fki's channel 0, while it runs)
+: > "$INPUT_IN"; : > "$FB_DUMP"
 rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"	# fresh each boot, as the disk was made (persisting it: production.md)
 # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
 # boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
@@ -185,7 +202,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-    console_in="$CONSOLE_IN" input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
+    input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
     > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
   sleep 5
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry

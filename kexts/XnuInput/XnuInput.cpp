@@ -510,9 +510,14 @@ void XnuInput::report()
 
 void XnuInput::pollThread(void *self, wait_result_t)
 {
+  constexpr long kHostENoDev = -19; // Linux's ENODEV (no host input source)
   XnuInput *input = static_cast<XnuInput *>(self);
   for (unsigned quiet = fastPollTicks;;) {
     long bytes = linux64_input_read(input->fEvents, sizeof(input->fEvents));
+    if (bytes == kHostENoDev) {
+      IOLog("XnuInput: no host input source; polling stopped\n");
+      return;
+    }
     for (long i = 0; i + 8 <= bytes; i += 8)
       input->event(input->fEvents[i / 8]);
     if (bytes >= 8) {

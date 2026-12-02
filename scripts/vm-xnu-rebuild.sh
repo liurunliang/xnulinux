@@ -49,8 +49,8 @@ if ! cmp -s /tmp/segaddrs.before k27/segaddrs.sh; then
   JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -3
 fi
 # xnulinux's own kexts (kexts/*/NAME.json + NAME.cpp), built against the k27 kernel's objects. With or without Apple's
-# kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk and XnuDrm too,
-# and compiles its kexts against build/netinc; with the kernelcache they are linked into the collection below
+# kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk, XnuDrm and XnuChan
+# too, and compiles its kexts against build/netinc; with the kernelcache they are linked into the collection below
 NATIVE=()
 # IONetworkingFamily's kernel headers (IOKit/network/*.h) for XnuEthernet: Apple's open source IONetworkingFamily-188 (APSL,
 # fetched here, not kept in the repository), whose __PRIVATE_SPI__ declarations name the reserved slots 2-5 the shipped family
@@ -73,6 +73,12 @@ for j in "$POC"/kexts/*/*.json; do
   NATIVE+=("$j")
 done
 if [ -e out/kc/kc27.bin ]; then
+  # the NFS client, com.apple.kext.triggers and com.apple.filesystems.nfs, from Apple's open sources as kc-free.bin has
+  # them (scripts/free-kc/lib.sh), not from the kernelcache: Apple's prelinked nfs sits at a fixed address inside the
+  # kernel's __TEXT_EXEC slot once the hosted kernel outgrows Apple's, and a kext kept from the kernelcache cannot move
+  . "$POC"/scripts/free-kc/lib.sh
+  nfs_kexts
+  NATIVE+=("$O/specs/triggers.json" "$O/specs/nfs.json")
   printf '%s\n' "${NATIVE[@]}" > out/k27/natives.txt	# the kexts of ours in this collection, for scripts/apple-kc/package.sh
   # the collection (scripts/kclink): the kernel, xnulinux's kexts, and the Apple kexts of scripts/apple-kc/keep.txt from
   # macOS 27.2's kernelcache

@@ -7,7 +7,8 @@
  * functions (fki_region_alloc is calloc of the page-rounded size, so a write past the region is reported where the
  * kernel has the guard page after a vmalloc area; a firmware file is a copy of exactly the image's size) and world.S
  * (XNU is not run: entering it comes back as if its first call into the host were a halt, and what it was entered
- * with is kept). The host is a case's to shape: its CPUs and their MPIDRs, its counter, what it can do (host_*).
+ * with is kept; a case may make XNU's calls of the run itself first, in_run). The host is a case's to shape: its CPUs
+ * and their MPIDRs, its counter, what it can do, its byte channels and events (host_*).
  * The three files' inline AArch64 statements (system registers, PAC, cache maintenance, the stop state's
  * compare-and-swap) are compiled out and what they would have set reads as 0, so the test runs on any host; nothing it
  * checks depends on them.
@@ -111,13 +112,112 @@ void fki_thread_stop(void *thread) {}
 int fki_thread_should_stop(void) { return 1; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
 void fki_thread_wake(void *thread) {}
+/*
+ * A host file is 1 MB long when opened. Read past that (what was appended after the load, as input_in's records are):
+ * host_in, or host_in_err when it is not 0. fki_file_sync answers host_sync and counts the calls.
+ */
+static const void *host_in; static unsigned long host_in_len; static long host_in_err, host_sync; static int host_syncs;
 void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
-long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off) { return -9; }
+long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off)
+{
+	if (write || off < 1 << 20) return -9;
+	if (host_in_err) return host_in_err;
+	off -= 1 << 20;
+	if (off >= host_in_len) return 0;
+	if (len > host_in_len - off) len = host_in_len - off;
+	memcpy(buf, (const char *)host_in + off, len);
+	return (long)len;
+}
+long fki_file_sync(void *file) { host_syncs++; return host_sync; }
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off) { return -9; }
 void fki_file_close(void *file) {}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
 long fki_net_recv(void *buf, unsigned long len) { return 0; }
 long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max) { return -19; }
+/*
+ * The host's byte channels, answering as fki_chan.c does (fki.h). A channel's device is open or not (dev), has written
+ * in[] (in_len bytes of it not read yet) and has room for what is written to it in out[] (out_len bytes taken so far).
+ * A stream is over for the end that was left in it (hup, dev_hup) until that end closes or opens again.
+ * host_events: what fki_events() answers next.
+ */
+static struct host_chan {
+	int foreign, dev;		/* the foreign end is open; the device is */
+	int hup, dev_hup;		/* the foreign end's stream is over; the device's is */
+	int closes;			/* fki_chan_close()'s calls */
+	unsigned char in[16], out[8];
+	unsigned long in_len, out_len;
+} host_chan[FKI_CHANNELS];
+static unsigned int host_events;
+static void dev_open(unsigned int n, int open)
+{
+	struct host_chan *c = &host_chan[n];
+
+	if (!open && c->dev && c->foreign && !c->dev_hup) c->hup = 1;
+	if (open && !c->dev) c->out_len = 0;	/* an end that opens has nothing to read */
+	c->dev = open; c->dev_hup = 0;
+}
+/* The device's write: 1 when it went (the foreign end is open, and has left the stream before this one) */
+static int dev_writes(unsigned int n, const char *bytes)
+{
+	struct host_chan *c = &host_chan[n];
+
+	if (!c->dev || !c->foreign || c->hup || c->dev_hup) return 0;
+	c->in_len = strlen(bytes); memcpy(c->in, bytes, c->in_len);
+	return 1;
+}
+static void foreign_left(struct host_chan *c) { if (c->dev && !c->hup) c->dev_hup = 1; c->hup = 0; }
+int fki_chan_open(unsigned int n)
+{
+	if (n >= FKI_CHANNELS) return -19;
+	if (host_chan[n].foreign) return -16;
+	host_chan[n].foreign = 1; host_chan[n].in_len = 0;
+	return 0;
+}
+void fki_chan_close(unsigned int n)
+{
+	if (n >= FKI_CHANNELS) return;
+	foreign_left(&host_chan[n]); host_chan[n].foreign = 0; host_chan[n].closes++;
+}
+int fki_chan_reopen(unsigned int n)
+{
+	if (n >= FKI_CHANNELS) return -19;
+	if (!host_chan[n].foreign) return -9;
+	foreign_left(&host_chan[n]); host_chan[n].in_len = 0;
+	return 0;
+}
+long fki_chan_read(unsigned int n, void *buf, unsigned long len)
+{
+	struct host_chan *c = &host_chan[n < FKI_CHANNELS ? n : 0];
+
+	if (n >= FKI_CHANNELS) return -19;
+	if (!c->foreign) return -9;
+	if (len > c->in_len) len = c->in_len;
+	memcpy(buf, c->in, len); memmove(c->in, c->in + len, c->in_len - len); c->in_len -= len;
+	return (long)len;
+}
+long fki_chan_write(unsigned int n, const void *buf, unsigned long len)
+{
+	struct host_chan *c = &host_chan[n < FKI_CHANNELS ? n : 0];
+
+	if (n >= FKI_CHANNELS) return -19;
+	if (!c->foreign) return -9;
+	if (!c->dev || c->hup) return -32;
+	if (c->dev_hup) return 0;
+	if (len > sizeof(c->out) - c->out_len) len = sizeof(c->out) - c->out_len;
+	memcpy(c->out + c->out_len, buf, len); c->out_len += len;
+	return (long)len;
+}
+unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *out)
+{
+	struct host_chan *c = &host_chan[n < FKI_CHANNELS ? n : 0];
+
+	*in = *out = 0;
+	if (n >= FKI_CHANNELS || !c->foreign) return 0;
+	*in = c->in_len;
+	if (c->dev && !c->hup && !c->dev_hup) *out = sizeof(c->out) - c->out_len;
+	return (c->dev ? FKI_CHAN_OPEN : 0) | (c->hup ? FKI_CHAN_HUP : 0);
+}
+unsigned int fki_events(void) { unsigned int e = host_events; host_events = 0; return e; }
 int fki_contig_alloc(unsigned long size, struct fki_region *r) { asked = size; return -12; }
 void fki_contig_free(struct fki_region *r) {}
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa) { return -95; }
@@ -148,9 +248,11 @@ int fki_utcb_fpu_read(void *utcb, void *buf, unsigned long len) { return -95; }
 int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len) { return -95; }
 
 /* ---- world.S ---- */
+static void (*in_run)(void);		/* a case's: XNU's calls into the host while it runs, before the one that ends the run */
 long xnu_world_call(unsigned long fn, unsigned long arg)
 {
 	entered.fn = fn; entered.arg = arg; entered.calls++;
+	if (in_run) in_run();
 	stop_state |= STOP_COMMIT;	/* a call that ends the run commits the stop: by the compare-and-swap, here */
 	return xnu_hook(LINUX64_CALL_HALT, 0, 0);
 }
@@ -219,6 +321,8 @@ static void sym(const char *name, u64_t value)
  * fixup: the first threaded fixup's offset. Installed as the default image.
  */
 #define FIXUP (2 * PG + 0x100)
+#define EVENTS (2 * PG + 32)		/* linux64_host_events */
+#define PENDING (2 * PG + 0x400)	/* linux64_ipi_pending[LINUX64_CPU_SLOTS] */
 #define TARGET (KV + PG)
 static void kernel(u64_t ts_addr, u32_t fixup)
 {
@@ -239,6 +343,8 @@ static void kernel(u64_t ts_addr, u32_t fixup)
 	sym("_linux64_host_abi_version", KV + 2 * PG + 16);
 	sym("_linux64_el0", KV + 2 * PG + 24);
 	sym("_linux64_el0_caps", KV + 2 * PG + 28);
+	sym("_linux64_host_events", KV + EVENTS);
+	sym("_linux64_ipi_pending", KV + PENDING);
 	memcpy(file + 0x1000, ts, sizeof(ts));
 	*(u32_t *)(file + PG + 0x100) = LINUX64_ABI_VERSION;
 	*(u64_t *)(file + FIXUP) = ptr | 2ULL << 51;	/* the next one two strides on */
@@ -854,6 +960,254 @@ static int c_rd_512(void) { small(); blobs(137 * 512, 0); return insmod(0, hande
 static int c_tc_only(void) { small(); blobs(0, 16384 - 8); fb_width = want.fb_w = 0; return insmod(0, handed); }	/* with its header, 16 KB exactly */
 static int c_hostdisk(void) { small(); host_files = 1; hostdisk = "/var/tmp/root.img"; want.md0 = 1; return insmod(0, handed); }
 
+/* disk=: a flush is the host's fsync of its file, its error as it is; without disk=, -ENXIO and no fsync */
+static int synced(void)
+{
+	long long r = 1;
+	int bad = 0;
+
+	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	CK(r == 0 && host_syncs == 1, "a flush: %lld after %d fsyncs, not 0 after 1", r, host_syncs);
+	host_sync = -5;
+	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	CK(r == -5 && host_syncs == 2, "a flush whose fsync fails with -EIO: %lld after %d fsyncs", r, host_syncs);
+	return bad;
+}
+static int c_disk_sync(void) { small(); host_files = 1; disk = "/var/tmp/disk.img"; return insmod(0, synced); }
+static int not_synced(void)
+{
+	long long r = 1;
+	int bad = 0;
+
+	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	CK(r == -6 && host_syncs == 0, "a flush without a disk: %lld after %d fsyncs, not -6 after 0", r, host_syncs);
+	return bad;
+}
+static int c_disk_sync_none(void) { small(); return insmod(0, not_synced); }
+
+/* input_in: whole records appended since the load, then 0 while none wait, a read error as it is (the next read starts
+ * where it would have); without it, -ENODEV */
+static long input_read(void *buf, unsigned long len)
+{
+	struct linux64_buf_req q = { .buf = buf, .len = len, .result = 1 };
+
+	xnu_hook_body(LINUX64_CALL_INPUT_READ, (unsigned long)&q, 0);
+	return (long)q.result;
+}
+static int input_events(void)
+{
+	static const struct { unsigned short type, code; int value; } ev[] = { { 1, 30, 1 }, { 0, 0, 0 }, { 1, 30, 0 } };
+	unsigned char buf[20];
+	long n;
+	int bad = 0;
+
+	host_in = ev; host_in_len = sizeof(ev) - 4;	/* the third record half written */
+	n = input_read(buf, sizeof(buf));
+	CK(n == 16 && !memcmp(buf, ev, 16), "the first read: %ld bytes, not the first two records", n);
+	n = input_read(buf, sizeof(buf));
+	CK(n == 0, "with half a record waiting: %ld, not 0", n);
+	host_in_len = sizeof(ev);
+	n = input_read(buf, sizeof(buf));
+	CK(n == 8 && !memcmp(buf, &ev[2], 8), "the third record once whole: %ld bytes", n);
+	CK(input_read(buf, sizeof(buf)) == 0, "with none waiting: not 0");
+	host_in_len = sizeof(ev) + sizeof(ev);	/* three more records (the same again) */
+	host_in = memcpy(malloc(host_in_len), ev, sizeof(ev)); memcpy((char *)host_in + sizeof(ev), ev, sizeof(ev));
+	host_in_err = -12;			/* the host's read fails for once (-ENOMEM) */
+	CK((n = input_read(buf, sizeof(buf))) == -12, "a read error: %ld, not -12", n);
+	host_in_err = 0;
+	n = input_read(buf, sizeof(buf));
+	CK(n == 16 && !memcmp(buf, ev, 16), "after the read error, the records it did not read: %ld bytes", n);
+	free((void *)host_in);
+	return bad;
+}
+static int c_input(void) { small(); host_files = 1; input_in = "/var/tmp/input"; return insmod(0, input_events); }
+static int no_input(void)
+{
+	unsigned char buf[64];
+	long n = input_read(buf, sizeof(buf));
+	int bad = 0;
+
+	CK(n == -19, "without input_in: %ld, not -ENODEV", n);
+	return bad;
+}
+static int c_input_none(void) { small(); return insmod(0, no_input); }
+
+/*
+ * The console's input is what a host process wrote to channel 0 (the module's own end of it, open from the load to the
+ * unload): as much as is asked for, then the rest, then 0. One process after another writes there, each one's close the
+ * end of a stream: the module, having read all of one, begins again without closing its end, and only then does the next
+ * process's write go. XNU does not get at that channel.
+ */
+static long chan_op(unsigned int chan, unsigned int op, void *buf, unsigned long len, struct linux64_chan_req *state)
+{
+	struct linux64_chan_req q = { .chan = chan, .op = op, .buf = buf, .len = len, .result = 1 };
+
+	xnu_hook_body(LINUX64_CALL_CHAN, (unsigned long)&q, 0);
+	if (state) *state = q;
+	return (long)q.result;
+}
+static long console_read(void *buf, unsigned long len)
+{
+	struct linux64_buf_req q = { .buf = buf, .len = len, .result = 1 };
+
+	xnu_hook_body(LINUX64_CALL_CONSOLE_READ, (unsigned long)&q, 0);
+	return (long)q.result;
+}
+static int console_typed(void)
+{
+	char buf[8];
+	long n;
+	int bad = 0;
+
+	CK(host_chan[0].foreign, "the module has not opened channel 0");
+	host_chan[0].closes = 0;
+	CK((n = console_read(buf, sizeof(buf))) == 0, "nothing typed yet: %ld, not 0", n);
+	dev_open(0, 1); dev_writes(0, "ls\n"); dev_open(0, 0);	/* as `printf 'ls\n' > /dev/xnu-chan0` leaves it */
+	CK((n = console_read(buf, 2)) == 2 && !memcmp(buf, "ls", 2), "two bytes asked of three typed: %ld", n);
+	CK((n = console_read(buf, sizeof(buf))) == 1 && buf[0] == '\n', "the third: %ld", n);
+	dev_open(0, 1);			/* the next process is there before the module has read the end of the first one's stream */
+	CK(host_chan[0].hup && !dev_writes(0, "ps\n"), "its write goes while the first stream's end is not read");
+	CK((n = console_read(buf, sizeof(buf))) == 0, "none left: %ld, not 0", n);
+	CK(!host_chan[0].hup && host_chan[0].foreign && !host_chan[0].closes && !host_chan[0].dev_hup,
+	    "having read the end of the stream, the module did not begin again in one step (%d closes)", host_chan[0].closes);
+	for (int i = 0; i < 3; i++) {	/* and so on, one process after another */
+		CK(dev_writes(0, "ps\n"), "process %d's write does not go", i);
+		dev_open(0, 0);
+		dev_open(0, 1);
+		CK((n = console_read(buf, sizeof(buf))) == 3 && !memcmp(buf, "ps\n", 3), "what process %d typed: %ld", i, n);
+		CK(host_chan[0].hup, "with its bytes read but not yet the end of its stream, the module began again");
+		CK((n = console_read(buf, sizeof(buf))) == 0 && !host_chan[0].hup && !host_chan[0].closes, "the end of process %d's stream: %ld", i, n);
+	}
+	CK((n = chan_op(0, LINUX64_CHAN_OP_OPEN, 0, 0, 0)) == -16, "XNU opening the console's channel: %ld, not -EBUSY", n);
+	CK(dev_writes(0, "x"), "the write does not go");
+	CK((n = chan_op(0, LINUX64_CHAN_OP_READ, buf, sizeof(buf), 0)) == -9 && host_chan[0].in_len == 1, "XNU reading it: %ld, not -EBADF", n);
+	dev_open(0, 0);
+	return bad;
+}
+static int c_console(void)
+{
+	int bad;
+
+	small(); bad = insmod(0, console_typed);
+	if (host_chan[0].foreign) { printf("test: channel 0 is still open after the unload\n"); bad = 1; }
+	return bad;
+}
+
+/*
+ * One of XNU's channels (LINUX64_CALL_CHAN on channel 1), the host answering as fki does: its ops' results are fki's,
+ * a write that only partly fits and one that does not at all included; the device's open, close and open again are in
+ * its state; a channel is XNU's from its open to its close, and what XNU left open is closed with the module.
+ */
+static int chan_ops(void)
+{
+	struct linux64_chan_req st;
+	char buf[16];
+	long n;
+	int bad = 0;
+
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, 0)) == -9, "the state of a channel XNU has not opened: %ld, not -EBADF", n);
+	CK((n = chan_op(FKI_CHANNELS, LINUX64_CHAN_OP_OPEN, 0, 0, 0)) == -19, "opening a channel the host has not: %ld, not -ENODEV", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_OPEN, 0, 0, 0)) == 0 && host_chan[1].foreign, "open: %ld", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_OPEN, 0, 0, 0)) == -16, "a second open: %ld, not -EBUSY", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_WRITE, "abc", 3, 0)) == -32, "a write before the device is open: %ld, not -EPIPE", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == 0 && !st.in && !st.out, "the state then: %ld, in %llu out %llu", n, X(st.in), X(st.out));
+	dev_open(1, 1);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == LINUX64_CHAN_OPEN && !st.in && st.out == 8,
+	    "the state with the device open: %ld, in %llu out %llu", n, X(st.in), X(st.out));
+	CK((n = chan_op(1, LINUX64_CHAN_OP_WRITE, "01234", 5, 0)) == 5, "5 bytes into room for 8: %ld", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_WRITE, "56789", 5, 0)) == 3, "5 more into room for 3: %ld, not the 3 that fit", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_WRITE, "89", 2, 0)) == 0, "into a full ring: %ld, not 0", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == LINUX64_CHAN_OPEN && st.out == 0, "its state: %ld, out %llu", n, X(st.out));
+	CK(host_chan[1].out_len == 8 && !memcmp(host_chan[1].out, "01234567", 8), "the device has not the 8 bytes written, in order");
+	host_chan[1].out_len = 6;	/* the device read two */
+	CK((n = chan_op(1, LINUX64_CHAN_OP_WRITE, "89a", 3, 0)) == 2, "3 bytes into room for 2: %ld", n);
+	dev_writes(1, "hello");
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == LINUX64_CHAN_OPEN && st.in == 5, "5 bytes waiting: state %ld, in %llu", n, X(st.in));
+	CK((n = chan_op(1, LINUX64_CHAN_OP_READ, buf, 2, 0)) == 2 && !memcmp(buf, "he", 2), "a read of 2: %ld", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_READ, buf, sizeof(buf), 0)) == 3 && !memcmp(buf, "llo", 3), "a read of the rest: %ld", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_READ, buf, sizeof(buf), 0)) == 0, "a read with none waiting: %ld, not 0", n);
+	dev_writes(1, "bye"); dev_open(1, 0);	/* the device's last words, and its close */
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == LINUX64_CHAN_HUP && st.in == 3 && !st.out,
+	    "the device closed with 3 bytes unread: state %ld, in %llu out %llu", n, X(st.in), X(st.out));
+	CK((n = chan_op(1, LINUX64_CHAN_OP_WRITE, "x", 1, 0)) == -32, "a write to the closed device: %ld, not -EPIPE", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_READ, buf, sizeof(buf), 0)) == 3 && !memcmp(buf, "bye", 3), "what it wrote before it closed: %ld", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == LINUX64_CHAN_HUP && !st.in, "the end of the stream: state %ld, in %llu", n, X(st.in));
+	dev_open(1, 1);			/* the host's process is back: the stream that is over stays over */
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == (LINUX64_CHAN_OPEN | LINUX64_CHAN_HUP) && !st.in && !st.out,
+	    "the device open again: state %ld, in %llu out %llu", n, X(st.in), X(st.out));
+	CK((n = chan_op(1, LINUX64_CHAN_OP_WRITE, "x", 1, 0)) == -32, "a write then: %ld, not -EPIPE", n);
+	CK((n = chan_op(1, 99, 0, 0, 0)) == -22, "an op that is none: %ld, not -EINVAL", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_CLOSE, 0, 0, 0)) == 0 && !host_chan[1].foreign, "close: %ld", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_READ, buf, sizeof(buf), 0)) == -9, "a read after the close: %ld, not -EBADF", n);
+	CK((n = chan_op(1, LINUX64_CHAN_OP_OPEN, 0, 0, 0)) == 0, "open again: %ld", n);	/* and left open */
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == LINUX64_CHAN_OPEN && st.out == 8, "a new stream with the process that is back: state %ld, out %llu",
+	    n, X(st.out));
+	return bad;
+}
+static int c_chan(void)
+{
+	int bad;
+
+	small(); bad = insmod(0, chan_ops);
+	if (host_chan[1].foreign) { printf("test: the channel XNU left open is still open after the unload\n"); bad = 1; }
+	return bad;
+}
+
+/*
+ * The host's events (fki_events()) reach XNU at the return of a call on its CPU 0, while it runs: the events of the
+ * channels XNU has open, in its linux64_host_events, with that CPU's linux64_ipi_pending word, after whatever call it
+ * was. Nothing is written where there is no event, or none of XNU's. The run over, XNU's channels are closed.
+ */
+static int run_bad;
+static void events_in_run(void)
+{
+	volatile unsigned int *events = (void *)(region.va + EVENTS), *pending = (void *)(region.va + PENDING);
+	long long r;
+	struct linux64_chan_req q = { .chan = 1, .op = LINUX64_CHAN_OP_OPEN, .result = 1 };
+	int bad = 0;
+
+	host_events = FKI_EVENT_CHAN(1);
+	xnu_hook(LINUX64_CALL_IDLE, 0, 0);
+	CK(!*events && !pending[0], "an event of a channel XNU has not opened: events %#x, pending %u", *events, pending[0]);
+	CK(!host_events, "... and it was left pending in the host (it is nobody's: taken and dropped)");
+	xnu_hook(LINUX64_CALL_CHAN, (unsigned long)&q, 0);
+	CK(q.result == 0 && !*events && !pending[0], "the open, with no event: result %lld, events %#x, pending %u", (long long)q.result, *events, pending[0]);
+	host_events = FKI_EVENT_CHAN(0) | FKI_EVENT_CHAN(1);	/* the console's channel too: the module's own */
+	xnu_hook(LINUX64_CALL_IDLE, 0, 0);
+	CK(*events == LINUX64_EVENT_CHAN(1) && pending[0] == 1, "after an idle call: events %#x, pending %u", *events, pending[0]);
+	*events = 0; pending[0] = 0;	/* XNU took them */
+	host_events = FKI_EVENT_CHAN(1);
+	xnu_hook(LINUX64_CALL_PREEMPTED, 1, 0);
+	CK(*events == LINUX64_EVENT_CHAN(1) && pending[0] == 1, "after a preempted call: events %#x, pending %u", *events, pending[0]);
+	pending[0] = 0;			/* an event XNU has not taken yet stays */
+	host_events = FKI_EVENT_CHAN(0);
+	xnu_hook(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	CK(*events == LINUX64_EVENT_CHAN(1) && !pending[0], "the console's event alone: events %#x, pending %u", *events, pending[0]);
+	*events = 0;
+	host_events = FKI_EVENT_CHAN(1);
+	xnu_hook(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);	/* a call that lets Linux run: what raised the event may have run then */
+	CK(*events == LINUX64_EVENT_CHAN(1) && pending[0] == 1, "after a disk call: events %#x, pending %u", *events, pending[0]);
+	*events = 0; pending[0] = 0;
+	xnu_hook(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	CK(!*events && !pending[0], "a call with no event: events %#x, pending %u", *events, pending[0]);
+	run_bad = bad;
+}
+static int events_after(void)
+{
+	int bad = run_bad;
+
+	CK(!host_chan[1].foreign, "the run is over and XNU's channel is still open");
+	return bad;
+}
+static int c_events(void) { small(); in_run = events_in_run; return insmod(0, events_after); }
+static int c_no_events(void)
+{
+	small();
+	for (char *n = (char *)file + st->stroff; n < (char *)file + st->stroff + st->strsize; n += strlen(n) + 1)
+		if (!strcmp(n, "_linux64_host_events")) n[1] = 'L';
+	return insmod(-22, 0) || !strstr(last_log, "_linux64_host_events");
+}
+
 /* what a load is refused for, with nothing left held: no image; a kernel without the hook; one built for another linux64_abi.h */
 static int c_no_image(void) { small(); blobs(4096, 4096); firmware[0].name = "elsewhere"; return insmod(-2, 0); }
 static int c_no_hook(void)
@@ -1230,6 +1584,14 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "a RAM disk of whole sectors, not whole 4 KB pages: md0 holds all of it", c_rd_512 },
 	{ "a trust cache that ends on a page, no framebuffer", c_tc_only },
 	{ "hostdisk: rd=md0 and no RAMDisk", c_hostdisk },
+	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
+	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
+	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
+	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
+	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },
+	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
+	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
+	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },
 	{ "a 1366 x 767 framebuffer", c_fb_odd },

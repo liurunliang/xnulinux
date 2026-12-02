@@ -95,6 +95,16 @@ static int is_cpu(int c)
 
 struct inside { int irqs_off, preempt, cpu, fki_cpu, own_stack; };
 
+/*
+ * Without CONFIG_PREEMPT_COUNT (e.g. voluntary-preempt cloud builds),
+ * preempt_disable() is barrier() and does not increment the thread's
+ * preempt count: interrupts off is all that shows inside fki_enter().
+ */
+static int in_atomic_foreign(void)
+{
+	return irqs_disabled() && (!IS_ENABLED(CONFIG_PREEMPT_COUNT) || preempt_count());
+}
+
 static long inside_fn(void *p)
 {
 	struct inside *s = p;
@@ -128,7 +138,8 @@ static void t_enter(void)
 		k1[0] = read_sysreg_s(SYS_APIAKEYLO_EL1);
 		k1[1] = read_sysreg_s(SYS_APIAKEYHI_EL1);
 	}
-	CHECK(s.irqs_off && s.preempt != pre && s.own_stack, "inside fki_enter(): interrupts %s, preempt count %#x (%#x outside), on %s stack",
+	CHECK(s.irqs_off && (!IS_ENABLED(CONFIG_PREEMPT_COUNT) || s.preempt != pre) && s.own_stack,
+	      "inside fki_enter(): interrupts %s, preempt count %#x (%#x outside), on %s stack",
 	      s.irqs_off ? "off" : "ON", s.preempt, pre, s.own_stack ? "the test's own" : "the TASK's");
 	CHECK(s.fki_cpu == s.cpu, "fki_cpu_id() = %d on Linux's CPU %d", s.fki_cpu, s.cpu);
 	if (pac) {
@@ -184,7 +195,7 @@ static long idle_fn(void *p)
 
 	fki_idle_until(i->past ? fki_counter() - 1 : fki_counter() + div64_u64(i->ns * f, NSEC_PER_SEC), i->max_ns, i->wake);
 	i->us = ktime_us_delta(ktime_get(), t0);
-	i->atomic = irqs_disabled() && preempt_count();
+	i->atomic = in_atomic_foreign();
 	return 0;
 }
 
@@ -526,6 +537,90 @@ out:
 		dev_put(xnu0);
 }
 
+/* ---- byte channels and host events ---- */
+
+/*
+ * Channel 1 with a Linux process on its device (chanpeer.c, which run.sh started: it sleeps in read(), writes back
+ * what it reads, 300 ms later writes "late", then reads until the end of the stream). The foreign kernel's calls are
+ * made as xnu.ko makes them: inside fki_enter(), where the write has to wake the sleeping reader from; and what the
+ * process does comes as the channel's host event, which ends the idle call of the foreign kernel's CPU 0.
+ */
+static const char chan_msg[] = "from the foreign kernel, inside fki_enter()";
+struct chan_run {
+	int open, busy, nochan, atomic, same, late_same;
+	unsigned int state0, state1, ev1, ev2;
+	unsigned long out0;
+	long wrote, got, late, closed;
+	s64 echo_us, late_us;
+};
+
+/* idle until one of the channel's events is pending, 3 s at most: the events taken, and how long it took */
+static unsigned int chan_wait(s64 *us)
+{
+	ktime_t t0 = ktime_get();
+	unsigned int ev = 0;
+
+	do {
+		fki_idle_until(fki_counter() + 3 * fki_counter_frequency(), 3ULL * NSEC_PER_SEC, NULL);
+		ev |= fki_events();
+	} while (!(ev & FKI_EVENT_CHAN(1)) && ktime_us_delta(ktime_get(), t0) < 3000000);
+	*us = ktime_us_delta(ktime_get(), t0);
+	return ev;
+}
+
+static long chan_fn(void *p)
+{
+	struct chan_run *c = p;
+	unsigned long in, out;
+	char b[64];
+
+	c->open = fki_chan_open(1);
+	c->busy = fki_chan_open(1);
+	c->nochan = fki_chan_open(FKI_CHANNELS);
+	if (c->open)
+		return 0;
+	fki_events();	/* (what was pending before: not this run's) */
+	c->state0 = fki_chan_state(1, &in, &out);
+	c->out0 = out;
+	c->wrote = fki_chan_write(1, chan_msg, sizeof(chan_msg));
+	c->atomic = in_atomic_foreign();
+	c->ev1 = chan_wait(&c->echo_us);
+	c->got = fki_chan_read(1, b, sizeof(b));
+	c->same = c->got == sizeof(chan_msg) && !memcmp(b, chan_msg, sizeof(chan_msg));
+	c->ev2 = chan_wait(&c->late_us);	/* asleep in the idle call when this one comes */
+	c->late = fki_chan_read(1, b, sizeof(b));
+	c->late_same = c->late == 4 && !memcmp(b, "late", 4);
+	c->state1 = fki_chan_state(1, &in, &out);
+	fki_chan_close(1);
+	c->closed = fki_chan_read(1, b, sizeof(b));
+	return 0;
+}
+
+static void t_chan(void)
+{
+	struct chan_run c = {};
+	int err = fki_bind_cpu(0);
+
+	if (err) {
+		CHECK(0, "fki_bind_cpu(0) = %d", err);
+		return;
+	}
+	in_foreign(chan_fn, &c, NULL);
+	CHECK(!c.open && c.busy == -EBUSY && c.nochan == -ENODEV, "fki_chan_open(1) = %d, again = %d, of a channel that is not there = %d", c.open, c.busy, c.nochan);
+	if (c.open)
+		return;
+	CHECK(c.state0 == FKI_CHAN_OPEN && c.out0, "fki_chan_state(1), a process having the device open: %#x, room for %lu bytes", c.state0, c.out0);
+	CHECK(c.wrote == sizeof(chan_msg) && c.atomic, "fki_chan_write(%zu bytes) = %ld, to a reader asleep in read(); interrupts and preemption %s after it",
+	      sizeof(chan_msg), c.wrote, c.atomic ? "off again" : "NOT off again");
+	CHECK((c.ev1 & FKI_EVENT_CHAN(1)) && c.echo_us < 1000000 && c.same,
+	      "the process writes them back: fki_idle_until(3 s) is over and fki_events() = %#x after %lld us; fki_chan_read() = %ld, %s",
+	      c.ev1, c.echo_us, c.got, c.same ? "the same bytes" : "NOT the same bytes");
+	CHECK((c.ev2 & FKI_EVENT_CHAN(1)) && c.late_us > 150000 && c.late_us < 1500000 && c.late_same,
+	      "it writes 4 more bytes 300 ms later, the foreign CPU asleep in fki_idle_until(3 s): back, with fki_events() = %#x, after %lld us; fki_chan_read() = %ld",
+	      c.ev2, c.late_us, c.late);
+	CHECK(c.state1 == FKI_CHAN_OPEN && c.closed == -EBADF, "the state then: %#x; after fki_chan_close(1), fki_chan_read() = %ld", c.state1, c.closed);
+}
+
 /* ---- files ---- */
 
 static long kread(const char *name, void *buf, unsigned long len, loff_t off, loff_t *size)
@@ -550,7 +645,7 @@ static long io_fn(void *p)
 
 	for (o = p; o->buf; o++) {
 		o->r = fki_file_rw(o->file, o->write, o->buf, o->len, o->off);
-		o->atomic = irqs_disabled() && preempt_count();
+		o->atomic = in_atomic_foreign();
 	}
 	return 0;
 }
@@ -846,6 +941,7 @@ static void t_fp(void)
 
 static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "enter", t_enter }, { "clock", t_clock }, { "idle", t_idle }, { "cpus", t_cpus }, { "net", t_net }, { "netwake", t_netwake },
+	{ "chan", t_chan },
 	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "fp", t_fp },
 };
 

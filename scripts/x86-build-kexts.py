@@ -38,6 +38,7 @@ DEFAULT_KEXTS = {
     "XnuAudio": [ROOT / "kexts/XnuAudio/XnuAudio.cpp"],
     "XnuPower": [ROOT / "kexts/XnuPower/XnuPower.cpp"],
     "XnuClipboard": [ROOT / "kexts/XnuClipboard/XnuClipboard.cpp"],
+    "XnuChan": [ROOT / "kexts/XnuChan/XnuChan.cpp"],
 }
 
 

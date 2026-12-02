@@ -22,11 +22,15 @@ KEXTS = {   # name: (Info.plist below SRC, bundle id when the plist leaves it to
     'IOStorageFamily': ('pd/src/Kernel/Extensions/IOStorageFamily/Info.plist', None, None, None, ['osmalloc']),
     'HFSEncodings': ('pd/src/Kernel/Extensions/HFSEncodings/Info.plist', None, None, None, []),
     'hfs': ('pd/src/Kernel/Extensions/hfs/Info.plist', None, None, None, ['loadtag']),
+    'IONetworkingFamily': ('IONetworkingFamily/Info.plist', 'com.apple.iokit.IONetworkingFamily', None, None, []),
+    'triggers': ('autofs/triggers/Info.plist', 'com.apple.kext.triggers', '_triggers_start', '_triggers_stop', []),
+    'nfs': ('nfs/kext/macosx-Info.plist', 'com.apple.filesystems.nfs', '_nfs_kext_start', '_nfs_kext_stop', []),
 }
 for name in sys.argv[4:]:
     plist, bundle, start, stop, compat = KEXTS[name]
     info = plistlib.load(open(SRC / plist, 'rb'))
-    info.setdefault('CFBundleIdentifier', bundle)
+    if bundle and (not info.get('CFBundleIdentifier') or '$(' in str(info.get('CFBundleIdentifier'))):
+        info['CFBundleIdentifier'] = bundle
     objects = json.loads((O / name / 'objects.json').read_text())
     for c in compat:
         objects += json.loads((O / 'compat' / c / 'objects.json').read_text())
@@ -40,5 +44,7 @@ for name in sys.argv[4:]:
             'objects': str(O / name / 'objects-kc.json'), 'start': start, 'stop': stop,
             'libraries': info.get('OSBundleLibraries', {}), 'personalities': info.get('IOKitPersonalities', {}),
             'plist': {'AppleKernelExternalComponent': True} if info['CFBundleIdentifier'].startswith('com.apple.kec.') else {}}
+    if info.get('OSBundleCompatibleVersion') and '$(' not in str(info['OSBundleCompatibleVersion']):
+        spec['compatible_version'] = str(info['OSBundleCompatibleVersion'])
     (OUT / f'{name}.json').write_text(json.dumps(spec, indent=1, default=str) + '\n')
     print(f'{name}: {spec["bundle"]}, {len(objects)} objects, {len(spec["personalities"])} personalities')

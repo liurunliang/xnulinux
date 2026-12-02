@@ -1,7 +1,7 @@
 # xnu-m2v-remote: the Metal device's renderer on another machine
 
 The hosted macOS draws on a GPU that is not in its machine: an arm64 host without one, and an x86_64 machine with one
-beside it. The cut is the C interface between the Metal plugin and metal2vulkan (`xnu_m2v.h`, 145 functions, in
+beside it. The cut is the C interface between the Metal plugin and metal2vulkan (`xnu_m2v.h`, 164 functions, in
 `gpu/xnu-cpu-metal/src/xnu-m2v-bridge`): the bridge itself builds and runs unchanged on Linux x86_64 with the machine's
 Vulkan driver, and in the hosted system `libxnu_m2v.dylib` sends each call there. The plugin is not changed.
 

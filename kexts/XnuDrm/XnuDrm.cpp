@@ -22,6 +22,7 @@
 #include <mach/kmod.h>
 #include <sys/errno.h>
 #include <libkern/copyio.h>
+#include <sys/kauth.h>
 #include "../../gpu/xnu-drm/xnudrm_proto.h"
 
 extern "C" long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
@@ -54,6 +55,7 @@ class AGXDeviceUserClient : public IOUserClient {
 	IOReturn doCall(IOExternalMethodArguments *a);
 	IOReturn doMap(IOExternalMethodArguments *a);
 	IOReturn doUnmap(IOExternalMethodArguments *a);
+	IOReturn doSetCaps(IOExternalMethodArguments *a);
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
 	IOReturn clientClose() override;
@@ -222,6 +224,28 @@ IOReturn AGXDeviceUserClient::doUnmap(IOExternalMethodArguments *a)
 	return kIOReturnBadArgument;
 }
 
+// What the Metal device can do (a blob the Metal plugin makes and reads: gpu/xnu-cpu-metal, XcmCaps), kept on the service
+// the client was opened on as the property "XnuMetalCaps". The first process to open the GPU after a boot (WindowServer)
+// leaves it here once it has the device; a process that starts later takes it from the registry and does not wait for
+// its own device to answer. Written once a boot, by WindowServer's user or root: it says what every later process will
+// believe of the GPU.
+IOReturn AGXDeviceUserClient::doSetCaps(IOExternalMethodArguments *a)
+{
+	if (!a->structureInput || a->structureInputSize < 16 || a->structureInputSize > 4096) return kIOReturnBadArgument;
+	uid_t uid = kauth_cred_getuid(kauth_cred_get());
+	if (uid != 0 && uid != 88) return kIOReturnNotPermitted;	// 88: _windowserver
+	IOService *sv = getProvider();
+	if (!sv) return kIOReturnNotAttached;
+	OSData *d = OSData::withBytes(a->structureInput, a->structureInputSize);
+	if (!d) return kIOReturnNoMemory;
+	IOLockLock(gCallLock);	// written once: of two callers at once, one finds it there
+	IOReturn ret = kIOReturnExclusiveAccess;
+	if (!sv->getProperty("XnuMetalCaps")) ret = sv->setProperty("XnuMetalCaps", d) ? kIOReturnSuccess : kIOReturnNoMemory;
+	IOLockUnlock(gCallLock);
+	d->release();
+	return ret;
+}
+
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
     OSObject *, void *)
 {
@@ -229,6 +253,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
 	case 0: if (a->scalarInputCount != 4 || a->scalarOutputCount != 1) return kIOReturnBadArgument; return doCall(a);
 	case 1: if (a->scalarInputCount != 2 || a->scalarOutputCount != 2) return kIOReturnBadArgument; return doMap(a);
 	case 2: if (a->scalarInputCount != 1) return kIOReturnBadArgument; return doUnmap(a);
+	case 3: return doSetCaps(a);
 	}
 	return kIOReturnUnsupported;
 }

@@ -1147,10 +1147,11 @@ def main():
     keep_sys = set()
     sys_stack = list(args.keep_sys)
     if sys_kc is not None:
-        # Include zero-dependency filesystem kexts for Linux<->macOS shared folders
-        # (WebDAV) and external FAT32/exFAT USB flash drives (XnuExtDisk).
+        # Include filesystem kexts for Linux<->macOS shared folders (WebDAV/NFSv4)
+        # and external FAT32/exFAT USB flash drives (XnuExtDisk).
         for fs_bid in (
             "com.apple.filesystems.webdav",
+            "com.apple.filesystems.nfs",
             "com.apple.filesystems.exfat",
             "com.apple.filesystems.msdosfs",
         ):

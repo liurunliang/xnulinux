@@ -20,6 +20,7 @@ xm2v_library_extern_function_name_at xm2v_library_new_function_specialized xm2v_
 xm2v_library_new_function_with_descriptor xm2v_argument_encoder_constant_data xm2v_compute_pipeline_new_with_linked
 xm2v_render_pipeline_new xm2v_command_buffer_commit xm2v_command_buffer_wait_until_completed xm2v_command_buffer_error
 xm2v_render_encoder_new xm2v_compute_encoder_set_bytes xm2v_render_encoder_set_vertex_bytes xm2v_render_encoder_set_fragment_bytes
+xm2v_render_encoder_set_viewports xm2v_render_encoder_set_scissor_rects
 xm2v_shared_event_notify xm2v_shared_event_wait_until xm2v_pixel_format_is_ycbcr xm2v_command_buffer_status xm2v_command_buffer_new xm2v_command_buffer_release xm2v_texture_gpu_resource_id xm2v_sampler_gpu_resource_id xm2v_buffer_gpu_address
 xm2v_argument_encoder_set_argument_buffer xm2v_argument_encoder_set_argument_buffer_array_element xm2v_argument_encoder_set_buffer
 xm2v_argument_encoder_set_texture xm2v_argument_encoder_set_sampler xm2v_argument_encoder_set_compute_pipeline
@@ -27,14 +28,16 @@ xm2v_argument_encoder_set_render_pipeline'''.split())
 # creations answered (ok or not): rare, and their callers act on a failure
 SYNC_NEW = set('''xm2v_library_new_function xm2v_library_new_extern_function xm2v_compute_pipeline_new xm2v_function_new_argument_encoder
 xm2v_argument_encoder_new_nested xm2v_shared_event_new_with_handle xm2v_shared_event_new_handle'''.split())
-SYNC_BOOL = set('''xm2v_device_supports_family'''.split())
+SYNC_BOOL = set('''xm2v_device_supports_family xm2v_device_supports_texture_sample_count'''.split())
 # buffers the GPU may write: (function, parameter)
 WRITES = {('xm2v_blit_encoder_copy_buffer_to_buffer', 'dst'), ('xm2v_blit_encoder_copy_texture_to_buffer', 'dst'),
           ('xm2v_blit_encoder_fill_buffer', 'buf'), ('xm2v_blit_encoder_synchronize_buffer', 'buf'),
           ('xm2v_compute_encoder_set_buffer', 'buf'), ('xm2v_compute_encoder_use_buffer', 'buf'), ('xm2v_render_encoder_use_buffer', 'buf')}
 # textures the GPU may write (a texture over a buffer: its bytes are the buffer's); the rest are only read
 TEX_WRITES = {('xm2v_blit_encoder_copy_buffer_to_texture', 'dst'), ('xm2v_blit_encoder_copy_texture_to_texture', 'dst'),
+              ('xm2v_blit_encoder_copy_texture', 'dst'), ('xm2v_blit_encoder_copy_texture_slices', 'dst'),
               ('xm2v_blit_encoder_generate_mipmaps', 'tex'), ('xm2v_blit_encoder_synchronize_texture', 'tex'),
+              ('xm2v_blit_encoder_synchronize_texture_slice_level', 'tex'),
               ('xm2v_compute_encoder_set_texture', 'tex')}
 ENDS = lambda n: n.endswith('_encoder_end')
 protos = re.findall(r'^\s*((?:const\s+)?[A-Za-z_][\w ]*?[\s\*]+)(xm2v_\w+)\s*\(([^;{]*?)\)\s*;', src, flags=re.M | re.S)
@@ -92,7 +95,7 @@ for ret, name, params in protos:
         desc = [n for k, base, n in kinds if k == 'b' and base == 'Xm2vTextureDesc']
         if desc: c.append(f'    nh->fmt = {desc[0]}->pixel_format;')
         elif any(n == 'pixel_format' for k, base, n in kinds): c.append(f'    nh->fmt = pixel_format ? pixel_format : ((struct xh *){first[2]})->fmt;')
-    if isnew and name.endswith('_new_texture') or name.endswith('_new_linear_texture') or name.endswith('_ycbcr') or name == 'xm2v_texture_new_view':
+    if isnew and name.endswith('_new_texture') or name.endswith('_new_linear_texture') or name.endswith('_ycbcr') or name in ('xm2v_texture_new_view', 'xm2v_texture_new_view_with_swizzle'):
         if first and first[1] == 'Xm2vBuffer': c.append(f'    nh->buf = (struct xh *){first[2]}; xr_retain(nh->buf);')
         if first and first[1] == 'Xm2vTexture': c.append(f'    nh->buf = ((struct xh *){first[2]})->buf; if (nh->buf) xr_retain(nh->buf);')
     if release or end: c.append(f'    xr_free((struct xh *){first[2]});')

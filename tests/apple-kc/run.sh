@@ -34,6 +34,21 @@ check "package.sh: no kernelcache, no kit" eval '! package "$T/kit2" && [ ! -e "
 : > "$T/w/dvm/out/kc/kc27.bin"
 check "package.sh: an empty kernelcache, no kit" eval '! package "$T/kit2" && [ ! -e "$T/kit2" ]'
 
+# a kext described as scripts/free-kc/genspec.py describes the open-source ones (triggers, nfs): its object list and
+# objects by absolute path, outside macOS-DroidVM's tree; the kit has them under its own name, relative to the kit
+dvm; mkdir -p "$T/w/free-kc/obj/nfs" "$T/w/free-kc/obj/specs"
+for o in kext gss_gss_krb5_mech; do echo "$o" > "$T/w/free-kc/obj/nfs/$o.o"; done
+echo "[\"$T/w/free-kc/obj/nfs/kext.o\", \"$T/w/free-kc/obj/nfs/gss_gss_krb5_mech.o\"]" > "$T/w/free-kc/obj/nfs/objects-kc.json"
+echo "{\"name\":\"nfs\",\"bundle\":\"com.apple.filesystems.nfs\",\"objects\":\"$T/w/free-kc/obj/nfs/objects-kc.json\"}" > "$T/w/free-kc/obj/specs/nfs.json"
+echo "$T/w/free-kc/obj/specs/nfs.json" >> "$T/w/dvm/out/k27/natives.txt"
+check "package.sh: a kext described by absolute paths (genspec.py's) is in the kit with its objects" eval 'package "$T/kit3" &&
+	[ "$(cat "$T/kit3/kexts/nfs/gss_gss_krb5_mech.o")" = gss_gss_krb5_mech ] && python3 -c "
+import json, sys; k = sys.argv[1]
+assert json.load(open(k + \"/kexts/nfs/objects.json\")) == [\"kexts/nfs/kext.o\", \"kexts/nfs/gss_gss_krb5_mech.o\"]
+assert json.load(open(k + \"/kexts/nfs/nfs.json\"))[\"objects\"] == \"kexts/nfs/objects.json\"
+assert json.load(open(k + \"/kit.json\"))[\"native\"] == [\"kexts/K/K.json\", \"kexts/nfs/nfs.json\"]
+" "$T/kit3"'
+
 # link.sh in a copy of the tree whose kclink.py writes its OUTPUT argument and whose kc-amfi-platform.py does nothing
 mkdir -p "$T/poc/scripts/apple-kc" "$T/poc/scripts/kclink" "$T/lk/kit" "$T/bin"; cp "$POC/scripts/apple-kc/link.sh" "$T/poc/scripts/apple-kc/"
 printf 'import sys\nopen(sys.argv[3], "w").write("NEW\\n"); print("wrote", sys.argv[3])\n' > "$T/poc/scripts/kclink/kclink.py"

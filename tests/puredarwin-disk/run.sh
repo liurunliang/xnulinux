@@ -21,7 +21,7 @@ if [ "$(uname -s)" = Linux ]; then
   sudo mount -t hfsplus -o ro "${L}p1" "$M"
 else
   trap 'sudo hdiutil detach -quiet "$M" 2>/dev/null || true; rm -rf "$W"' EXIT
-  sudo hdiutil attach -quiet -readonly -owners on -nobrowse -imagekey diskimage-class=CRawDiskImage -mountpoint "$M" "$W/pd.img"
+  sudo hdiutil attach -readonly -owners on -nobrowse -imagekey diskimage-class=CRawDiskImage -mountpoint "$M" "$W/pd.img" >/dev/null
 fi
 sudo python3 "$HERE/check.py" "$W/pd.img" "$W/pd.conf" "$W/root.tar.gz" "$M"
 echo "mk-puredarwin-disk.sh on $(uname -s): ok"

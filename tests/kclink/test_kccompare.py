@@ -8,6 +8,7 @@ of the prelink info itself. The collections are those of mkcollection.py.
     python3 tests/kclink/test_kccompare.py
 """
 import os
+import struct
 import sys
 import unittest
 
@@ -122,6 +123,25 @@ class Compared(unittest.TestCase):
                                    f'{BASE + 0x40000:#x}+0x8000')
         self.assertTrue(lines[1].startswith(f"prelink info {ONE}: [('Padding', None, 'xxxx"), lines[1])
         self.assertEqual(lines[2], '2 differences')
+
+    def test_a_segment_that_only_one_has(self):
+        """A top-level segment in one collection and none in the other is a difference, whichever is named first (the
+        segments were paired up, and the one left over was never looked at)."""
+        buf = bytearray(self.w.read('a.kc'))
+        ncmds, p, last = struct.unpack_from('<I', buf, 16)[0], 32, None
+        for _ in range(ncmds):
+            cmd, size = struct.unpack_from('<II', buf, p)
+            if cmd == 0x19:
+                last = p
+            p += size
+        name = bytes(buf[last + 8:last + 24]).rstrip(b'\0').decode()
+        struct.pack_into('<I', buf, last, 0x1b)                 # no longer a segment: the collection has one fewer
+        self.w.write('b.kc', bytes(buf))
+        for x, y in (('a.kc', 'b.kc'), ('b.kc', 'a.kc')):
+            lines = self.compare(x, y)
+            self.assertEqual(lines[-1], '1 differences', lines)
+            self.assertTrue(lines[0].startswith('  segment '), lines)
+            self.assertIn(f'{name} ', lines[0])
 
     def test_a_key_of_the_prelink_info_itself(self):
         template = self.w.read('template.kc')

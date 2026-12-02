@@ -8,6 +8,6 @@
 cd "$(dirname "$0")/.."
 case "$1" in
   mark) bash scripts/vm.sh 'sudo journalctl -k -n1 -q -o short-monotonic | sed "s/^\[ *\([0-9.]*\)\].*/\1/"';;
-  send) printf '%s\n' "$2" | timeout 30 bash scripts/vm.sh 'cat >> /var/tmp/console-in'; sleep "${3:-10}";;
+  send) printf '%s\n' "$2" | timeout 30 bash scripts/vm.sh 'sudo tee -a /dev/xnu-chan0 > /dev/null'; sleep "${3:-10}";;
   since) bash scripts/vm.sh 'sudo journalctl -k -b -q -o short-monotonic --no-pager' | awk -v m="$2" 'substr($0,2,12)+0 > m+0';;
 esac

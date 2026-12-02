@@ -343,26 +343,36 @@ def main():
         return None
 
     kept_syms = {}
+    native_linked = {}
 
     def base_vtable(spec):
-        """The address of the spec's `vtable` superclass's vtable, in the kept kext that has it."""
+        """The address of the spec's `vtable` superclass's vtable, in the kept or already-linked native kext that has it."""
         vt = spec['vtable']
-        if vt['base_kext'] not in keep:
-            fail(f'{spec["bundle"]}: vtable base kext {vt["base_kext"]} not kept')
-        if vt['base_kext'] not in kept_syms:
-            syms = {}
-            for n, t, sc, d, v in old_entries[vt['base_kext']].symbols():
-                if not t & N_STAB and (t & N_TYPE) == N_SECT:
-                    syms.setdefault(n, set()).add(u64(v + slide))
-            kept_syms[vt['base_kext']] = syms
         name = f'__ZTV{len(vt["base"])}{vt["base"]}'
-        found = kept_syms[vt['base_kext']].get(name, set())
-        if len(found) != 1:
-            fail(f'{spec["bundle"]}: {len(found)} vtables {name} in {vt["base_kext"]}')
-        a = next(iter(found))
-        # its end: the next symbol of the kext
-        end = min((v for vs in kept_syms[vt['base_kext']].values() for v in vs if v > a), default=a)
-        return a, (end - a - 16) // 8
+        if vt['base_kext'] in keep:
+            if vt['base_kext'] not in kept_syms:
+                syms = {}
+                for n, t, sc, d, v in old_entries[vt['base_kext']].symbols():
+                    if not t & N_STAB and (t & N_TYPE) == N_SECT:
+                        syms.setdefault(n, set()).add(u64(v + slide))
+                kept_syms[vt['base_kext']] = syms
+            found = kept_syms[vt['base_kext']].get(name, set())
+            if len(found) != 1:
+                fail(f'{spec["bundle"]}: {len(found)} vtables {name} in {vt["base_kext"]}')
+            a = next(iter(found))
+            # its end: the next symbol of the kext
+            end = min((v for vs in kept_syms[vt['base_kext']].values() for v in vs if v > a), default=a)
+            return a, (end - a - 16) // 8
+        if vt['base_kext'] in native_linked:
+            bkx, br = native_linked[vt['base_kext']]
+            if name not in bkx.globals:
+                fail(f'{spec["bundle"]}: 0 vtables {name} in {vt["base_kext"]}')
+            a = bkx.addr_of(bkx.globals[name])
+            seg_end = next(bkx.segs[s]['addr'] + bkx.segs[s]['size'] for s in bkx.segs
+                           if bkx.segs[s]['size'] and bkx.segs[s]['addr'] <= a < bkx.segs[s]['addr'] + bkx.segs[s]['size'])
+            end = min((v for v in br['symbols'].values() if a < v < seg_end), default=seg_end)
+            return a, (end - a - 16) // 8
+        fail(f'{spec["bundle"]}: vtable base kext {vt["base_kext"]} not kept')
 
     def slot(vtable, j):
         a, n = vtable
@@ -403,6 +413,7 @@ def main():
         for va, f in r['fixups'].items():
             fixups[va - hdr] = f
         natives.update(r['symbols'])
+        native_linked[spec['bundle']] = (kx, r)
         linked.append((spec, kx, r))
         print(f'{spec["bundle"]}: linked, header at {kx.segs["__TEXT"]["addr"]:#x}, {len(r["fixups"])} pointers')
 
