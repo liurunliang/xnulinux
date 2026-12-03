@@ -161,7 +161,7 @@ poweroff -f
 
 def build_desktop_overlay(
     out_tar: Path, share_dir: Path, bundle_dir: Path, user: str, pw: str, uid: int,
-    enable_spotlight: bool = False, include_prelogin_shell: bool = True,
+    enable_spotlight: bool = False,
 ):
     # Read the existing preferences and the installed macOS version from the image.
     sv = plistlib.loads((share_dir / "SystemVersion.plist").read_bytes())
@@ -189,67 +189,6 @@ def build_desktop_overlay(
     awake_bytes = plistlib.dumps({
         "Label": "xnulinux.awake", "RunAtLoad": True,
         "ProgramArguments": ["/usr/bin/pmset", "-a", "displaysleep", "0", "sleep", "0", "disksleep", "0"],
-    })
-    desktop_plist_bytes = plistlib.dumps({
-        "Label": "xnulinux.desktop",
-        "RunAtLoad": True,
-        "ProcessType": "Interactive",
-        "ThrottleInterval": 2,
-        "KeepAlive": {"SuccessfulExit": False},
-        "ProgramArguments": ["/Library/Application Support/xnulinux/xnu-desktop", "--user", user],
-        "StandardOutPath": "/var/log/xnulinux-desktop.log",
-        "StandardErrorPath": "/var/log/xnulinux-desktop.log",
-    })
-    # On-demand real macOS desktop MachServices needed by Finder, Terminal,
-    # TextEdit, Preview, etc. when loginwindow does not bootstrap gui/501:
-    #   - pboard: system clipboard (pbcopy/pbpaste/NSPasteboard Cmd+C/Cmd+V)
-    #   - ThumbnailsAgent + quicklookd: real colorful Finder app/file icons & Quick Look
-    #   - WindowManager: macOS window management MachServices
-    pboard_plist_bytes = plistlib.dumps({
-        "Label": "xnulinux.pboard",
-        "POSIXSpawnType": "Interactive",
-        "ProgramArguments": ["/usr/libexec/pboard"],
-        "MachServices": {
-            "com.apple.pasteboard.1": True,
-            "com.apple.coreservices.uauseractivitypasteboardclient.xpc": True,
-        },
-    })
-    thumbnails_plist_bytes = plistlib.dumps({
-        "Label": "xnulinux.thumbnails",
-        "POSIXSpawnType": "Adaptive",
-        "Program": "/System/Library/Frameworks/QuickLookThumbnailing.framework/Support/com.apple.quicklook.ThumbnailsAgent",
-        "MachServices": {
-            "com.apple.quicklook.ThumbnailsAgent": True,
-            "com.apple.quicklook.ThumbnailsAgent.CacheDelete": True,
-        },
-    })
-    quicklook_plist_bytes = plistlib.dumps({
-        "Label": "xnulinux.quicklook",
-        "POSIXSpawnType": "Adaptive",
-        "ProgramArguments": [
-            "/System/Library/Frameworks/QuickLook.framework/Resources/quicklookd.app/Contents/MacOS/quicklookd",
-        ],
-        "MachServices": {
-            "com.apple.quicklook": True,
-            "com.apple.quicklookd.xpc": True,
-        },
-        "WorkingDirectory": "/tmp",
-    })
-    windowmanager_plist_bytes = plistlib.dumps({
-        "Label": "xnulinux.windowmanager",
-        "POSIXSpawnType": "App",
-        "Program": "/System/Library/CoreServices/WindowManager.app/Contents/MacOS/WindowManager",
-        "EnvironmentVariables": {
-            "HOME": f"/Users/{user}",
-            "USER": user,
-            "LOGNAME": user,
-        },
-        "MachServices": {
-            "com.apple.windowmanager.dragserver": True,
-            "com.apple.windowmanager.external": True,
-            "com.apple.windowmanager.server": True,
-        },
-        "ThrottleInterval": 2,
     })
     nosaver_bytes = plistlib.dumps({
         "Label": "xnulinux.nosaver", "RunAtLoad": True, "LimitLoadToSessionType": "Aqua",
@@ -375,23 +314,6 @@ def build_desktop_overlay(
             add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.share.plist", share_plist_bytes, 0o644)
             print("  Staged shared folder auto-mounter: /Library/LaunchDaemons/xnulinux.share.plist")
 
-        # Stage native xnu-desktop shell + prelogin helper + LaunchDaemons if requested
-        desktop_bin = bundle_dir.parent / "xnu-desktop"
-        prelogin_dylib = bundle_dir.parent / "libxnu_prelogin_win.dylib"
-        if include_prelogin_shell and desktop_bin.is_file():
-            add_tar_dir(tf, "Library/Application Support", 0o755)
-            add_tar_dir(tf, "Library/Application Support/xnulinux", 0o755)
-            add_tar_bytes(tf, "Library/Application Support/xnulinux/xnu-desktop", desktop_bin.read_bytes(), 0o755)
-            if prelogin_dylib.is_file():
-                add_tar_bytes(tf, "Library/Application Support/xnulinux/libxnu_prelogin_win.dylib",
-                              prelogin_dylib.read_bytes(), 0o755)
-            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.desktop.plist", desktop_plist_bytes, 0o644)
-            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.pboard.plist", pboard_plist_bytes, 0o644)
-            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.thumbnails.plist", thumbnails_plist_bytes, 0o644)
-            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.quicklook.plist", quicklook_plist_bytes, 0o644)
-            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.windowmanager.plist", windowmanager_plist_bytes, 0o644)
-            print(f"  Staged desktop shell: {desktop_bin} -> /Library/Application Support/xnulinux/xnu-desktop")
-
 
 def main():
     ap = argparse.ArgumentParser(description="Configure macOS 26.x Intel HFS+ rootfs for desktop boot")
@@ -401,8 +323,6 @@ def main():
     ap.add_argument("--password", default="xnulinux")
     ap.add_argument("--uid", type=int, default=501)
     ap.add_argument("--enable-spotlight", action="store_true", help="Enable the guest metadata indexer and Spotlight jobs")
-    ap.add_argument("--no-prelogin-shell", action="store_true",
-                    help="Configure pure native macOS desktop (omit xnu-desktop and system-domain prelogin LaunchDaemons; for genuine Intel Macs with hardware Apple SMC)")
     args = ap.parse_args()
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", args.user) or not 1 <= args.uid <= 2**31 - 1:
         ap.error("--user must be a local account name and --uid must be a positive user ID")
@@ -452,24 +372,20 @@ rm -rf /mnt/Library/GPUBundles/XnuCpuMetal.bundle
     overlay_tar = work / "desktop-overlay.tar"
     build_desktop_overlay(
         overlay_tar, share, bundle_dir, args.user, args.password, args.uid,
-        args.enable_spotlight, include_prelogin_shell=not args.no_prelogin_shell,
+        args.enable_spotlight,
     )
-
-    clean_prelogin_sh = ""
-    if args.no_prelogin_shell:
-        clean_prelogin_sh = """
-rm -f /mnt/Library/LaunchDaemons/xnulinux.desktop.plist \
-      /mnt/Library/LaunchDaemons/xnulinux.pboard.plist \
-      /mnt/Library/LaunchDaemons/xnulinux.thumbnails.plist \
-      /mnt/Library/LaunchDaemons/xnulinux.quicklook.plist \
-      /mnt/Library/LaunchDaemons/xnulinux.windowmanager.plist
-rm -rf "/mnt/Library/Application Support/xnulinux"
-"""
 
     print("=== [3/3] Extracting desktop overlay into HFS+ rootfs ===")
     run_hfs_vm(work, hfs_img, share, f"""
 umask 0
-{clean_prelogin_sh}
+# Remove any legacy pre-login dummy desktop shims that conflict with native gui/501 login sessions
+rm -f /mnt/Library/LaunchDaemons/xnulinux.desktop.plist \
+      /mnt/Library/LaunchDaemons/xnulinux.pboard.plist \
+      /mnt/Library/LaunchDaemons/xnulinux.thumbnails.plist \
+      /mnt/Library/LaunchDaemons/xnulinux.quicklook.plist \
+      /mnt/Library/LaunchDaemons/xnulinux.windowmanager.plist \
+      "/mnt/Library/Application Support/xnulinux/xnu-desktop" \
+      "/mnt/Library/Application Support/xnulinux/libxnu_prelogin_win.dylib"
 # BusyBox tar preserves numeric uid/gid and replaces existing files by default,
 # but does not accept GNU --numeric-owner/--overwrite flags.
 tar -xf /dev/vdb -C /mnt || {{ echo "TAR_EXTRACT_FAIL"; poweroff -f; }}
@@ -497,7 +413,7 @@ ls -ld /mnt/private/var/db/dslocal/nodes/Default /mnt/Users/{args.user}
     tc_base = bundle_dir.parent / "macos26-os.apple.tc"
     if tc_tool.is_file() and (tc_base.is_file() or tc_out.is_file()):
         tc_targets = [str(bundle_dir)]
-        for extra in ("XnuAudio.driver", "xnu-clip-agent", "xnu-desktop", "libxnu_prelogin_win.dylib"):
+        for extra in ("XnuAudio.driver", "xnu-clip-agent"):
             ep = bundle_dir.parent / extra
             if ep.exists():
                 tc_targets.append(str(ep))

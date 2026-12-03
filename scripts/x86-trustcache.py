@@ -5,7 +5,7 @@
 Apple's AMFI (AppleMobileFileIntegrity.kext) validates code signatures against the
 static TrustCache passed by xnu.ko at /chosen/memory-map/TrustCache.  When locally
 cross-compiled x86_64 Mach-O binaries (XnuCpuMetal.bundle, libxnu_m2v.dylib,
-XnuAudio.driver, xnu-clip-agent, xnu-desktop, libxnu_prelogin_win.dylib) are linked
+XnuAudio.driver, xnu-clip-agent) are linked
 with `-Wl,-adhoc_codesign` and their 20-byte SHA-256 CDHashes are merged into the
 v2 static TrustCache, AMFI recognizes them as trusted static-cache binaries without
 requiring `amfi_get_out_of_my_way=1`.

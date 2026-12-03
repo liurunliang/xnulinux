@@ -179,7 +179,7 @@ strict AMFI (`AMFI=on`), tight SIP (`lp-sip0=0x800`), and native split RO System
 All build steps run directly on x86_64 Linux without a macOS build host. Quick overview (see
 [`docs/x86_64.md`](docs/x86_64.md) for the complete pipeline, Intel Mac SMC/APFS notes, and options):
 
-1. Build toolchain, XNU, rootfs, 11 native kexts, linked `kc-x86_64.bin`, macOS userland components (`XnuCpuMetal.bundle`, `XnuAudio.driver`, `xnu-clip-agent`, `xnu-desktop`), and (optionally) a native multi-volume APFS image:
+1. Build toolchain, XNU, rootfs, 11 native kexts, linked `kc-x86_64.bin`, macOS userland components (`XnuCpuMetal.bundle`, `XnuAudio.driver`, `xnu-clip-agent`), and a native multi-volume APFS image:
    `scripts/x86-xnu-fetch.py` → `scripts/x86-xnu-build-toolchain.py` → `scripts/x86-xnu-build.py` → `scripts/x86-mk-rootfs.py` → `scripts/x86-build-kexts.py` → `scripts/x86-kclink.py` → `scripts/x86-build-metal-bundle.sh` → `scripts/x86-setup-desktop.py` → `scripts/x86-mk-apfs.py` (or `scripts/x86-prep-apfs.sh` for an existing Intel Mac APFS install).
 2. Add a standalone GRUB entry once (`scripts/x86-boot.sh install-grub`), reboot into it, verify with `scripts/x86-boot.sh check`, then launch:
    - Windowed viewer: `sudo scripts/x86-boot.sh` + `python3 tools/hosted/xnu-viewer.py`

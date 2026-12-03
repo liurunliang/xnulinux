@@ -29,12 +29,12 @@ class DesktopOverlayTest(unittest.TestCase):
             }
             for name, value in records.items():
                 (share / name).write_bytes(plistlib.dumps(value))
-            (work / "xnu-desktop").touch()
             overlay = work / "desktop.tar"
             bundle = work / "XnuCpuMetal.bundle"
             desktop.build_desktop_overlay(overlay, share, bundle, "guest", "local-password", 502, True)
 
             with tarfile.open(overlay) as archive:
+                names = set(archive.getnames())
                 def read(path):
                     with archive.extractfile(path) as stream:
                         return plistlib.load(stream)
@@ -59,8 +59,16 @@ class DesktopOverlayTest(unittest.TestCase):
                 self.assertEqual(staff["generateduid"], ["ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000014"])
                 login = read("Library/Preferences/com.apple.loginwindow.plist")
                 self.assertEqual((login["autoLoginUser"], login["RetriesUntilHint"]), ("guest", 4))
-                job = read("Library/LaunchDaemons/xnulinux.desktop.plist")
-                self.assertEqual(job["ProgramArguments"][-2:], ["--user", "guest"])
+                for obsolete in (
+                    "Library/LaunchDaemons/xnulinux.desktop.plist",
+                    "Library/LaunchDaemons/xnulinux.pboard.plist",
+                    "Library/LaunchDaemons/xnulinux.thumbnails.plist",
+                    "Library/LaunchDaemons/xnulinux.quicklook.plist",
+                    "Library/LaunchDaemons/xnulinux.windowmanager.plist",
+                    "Library/Application Support/xnulinux/xnu-desktop",
+                    "Library/Application Support/xnulinux/libxnu_prelogin_win.dylib",
+                ):
+                    self.assertNotIn(obsolete, names)
                 disabled = read("private/var/db/com.apple.xpc.launchd/disabled.plist")
                 self.assertTrue(disabled["com.example.disabled"])
                 self.assertFalse(disabled["com.apple.Spotlight"])

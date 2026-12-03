@@ -11,8 +11,7 @@
 #   - Hosted LaunchDaemons (xnulinux.shell, xnulinux.awake, xnulinux.preboot)
 #     and LaunchAgents (xnulinux.nosaver, xnulinux.clipboard)
 #   - ANSI keyboard type, sysctl.conf, and launchd disabled.plist
-#   - Optional: local admin auto-login user (--create-user), keybag reset (--clear-keybags),
-#     and non-Apple PC pre-login desktop shell (--prelogin-shell)
+#   - Optional: local admin auto-login user (--create-user) and keybag reset (--clear-keybags)
 #
 # Usage:
 #   # Run directly inside macOS 26.7.3 (or against a mounted Data volume):
@@ -30,7 +29,6 @@ SYS_ROOT=""
 IMAGE=""
 CREATE_USER=0
 CLEAR_KEYBAGS=0
-PRELOGIN_SHELL=0
 
 usage() {
   cat <<'EOF'
@@ -46,7 +44,6 @@ Options:
                      (default: build/macos26-intel)
   --create-user      Create local auto-login admin user (xnu/xnulinux) and skip Setup Assistant
   --clear-keybags    Remove private/var/keybags/* so applekeystored creates a fresh keybag for hosted boot
-  --prelogin-shell   Also install xnu-desktop + libxnu_prelogin_win.dylib (only for non-Apple x86_64 PCs)
   -h, --help         Show this help
 EOF
 }
@@ -59,7 +56,6 @@ while [ $# -gt 0 ]; do
     --artifacts)      ARTIFACTS="$2"; shift 2 ;;
     --create-user)    CREATE_USER=1; shift ;;
     --clear-keybags)  CLEAR_KEYBAGS=1; shift ;;
-    --prelogin-shell) PRELOGIN_SHELL=1; shift ;;
     -h|--help)        usage; exit 0 ;;
     *)                echo "x86-prep-apfs: unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -248,21 +244,15 @@ PLIST
   echo "  [OK] xnu-share-mount.sh + xnulinux.share.plist (/Volumes/Linux)"
 fi
 
-# 7. Enable Retina HiDPI display overrides
+# 7. Enable Retina HiDPI display overrides & remove any legacy pre-login dummy desktop shims
 bash "$ROOT/tools/hosted/enable-hidpi.sh" --root "$TARGET"
-
-# 7. Optional non-Apple PC pre-login desktop shell
-if [ "$PRELOGIN_SHELL" = 1 ]; then
-  if [ -f "$ARTIFACTS/xnu-desktop" ] && [ -f "$ARTIFACTS/libxnu_prelogin_win.dylib" ]; then
-    cp -f "$ARTIFACTS/xnu-desktop" "$TPREFIX/Library/Application Support/xnulinux/xnu-desktop"
-    cp -f "$ARTIFACTS/libxnu_prelogin_win.dylib" "$TPREFIX/Library/Application Support/xnulinux/libxnu_prelogin_win.dylib"
-    chmod 0755 "$TPREFIX/Library/Application Support/xnulinux/xnu-desktop" \
-               "$TPREFIX/Library/Application Support/xnulinux/libxnu_prelogin_win.dylib"
-    echo "  [OK] xnu-desktop + libxnu_prelogin_win.dylib"
-  else
-    echo "  [WARN] --prelogin-shell requested but xnu-desktop/libxnu_prelogin_win.dylib missing in $ARTIFACTS" >&2
-  fi
-fi
+rm -f "$TPREFIX/Library/LaunchDaemons/xnulinux.desktop.plist" \
+      "$TPREFIX/Library/LaunchDaemons/xnulinux.pboard.plist" \
+      "$TPREFIX/Library/LaunchDaemons/xnulinux.thumbnails.plist" \
+      "$TPREFIX/Library/LaunchDaemons/xnulinux.quicklook.plist" \
+      "$TPREFIX/Library/LaunchDaemons/xnulinux.windowmanager.plist" \
+      "$TPREFIX/Library/Application Support/xnulinux/xnu-desktop" \
+      "$TPREFIX/Library/Application Support/xnulinux/libxnu_prelogin_win.dylib"
 
 # 8. Hosted LaunchDaemons, LaunchAgents, keyboardtype, sysctl.conf, and disabled.plist
 TPREFIX="$TPREFIX" HAS_AUDIO="$HAS_AUDIO" python3 - <<'PY'
@@ -370,10 +360,6 @@ if [ -f "$ROOT/scripts/x86-trustcache.py" ]; then
     [ -d "$ARTIFACTS/XnuCpuMetal.bundle" ] && TC_TARGETS+=("$ARTIFACTS/XnuCpuMetal.bundle")
     [ -d "$ARTIFACTS/XnuAudio.driver" ] && TC_TARGETS+=("$ARTIFACTS/XnuAudio.driver")
     [ -f "$ARTIFACTS/xnu-clip-agent" ] && TC_TARGETS+=("$ARTIFACTS/xnu-clip-agent")
-    if [ "$PRELOGIN_SHELL" = 1 ]; then
-      [ -f "$ARTIFACTS/xnu-desktop" ] && TC_TARGETS+=("$ARTIFACTS/xnu-desktop")
-      [ -f "$ARTIFACTS/libxnu_prelogin_win.dylib" ] && TC_TARGETS+=("$ARTIFACTS/libxnu_prelogin_win.dylib")
-    fi
     if [ "${#TC_TARGETS[@]}" -gt 0 ]; then
       python3 "$ROOT/scripts/x86-trustcache.py" merge --base "$TC_BASE" --out "$TC_OUT" "${TC_TARGETS[@]}" || \
         echo "  [WARN] x86-trustcache.py merge skipped (ensure binaries are built with scripts/x86-build-metal-bundle.sh)" >&2

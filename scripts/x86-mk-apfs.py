@@ -237,6 +237,14 @@ cat > "{dst_var}/Library/LaunchDaemons/xnulinux.preboot.plist" <<'PLIST'
 PLIST
 chmod 0644 "{dst_var}/Library/LaunchDaemons/xnulinux.preboot.plist"
 chown 0:0 "{dst_var}/Library/LaunchDaemons/xnulinux.preboot.plist"
+# Strip any legacy pre-login dummy desktop shims copied from older HFS+ roots
+rm -f "{dst_var}/Library/LaunchDaemons/xnulinux.desktop.plist" \
+      "{dst_var}/Library/LaunchDaemons/xnulinux.pboard.plist" \
+      "{dst_var}/Library/LaunchDaemons/xnulinux.thumbnails.plist" \
+      "{dst_var}/Library/LaunchDaemons/xnulinux.quicklook.plist" \
+      "{dst_var}/Library/LaunchDaemons/xnulinux.windowmanager.plist" \
+      "{dst_var}/Library/Application Support/xnulinux/xnu-desktop" \
+      "{dst_var}/Library/Application Support/xnulinux/libxnu_prelogin_win.dylib"
 """
 
 

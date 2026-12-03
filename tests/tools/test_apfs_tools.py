@@ -65,6 +65,19 @@ class TestApfsTools(unittest.TestCase):
             target = Path(td) / "target"
             artifacts = Path(td) / "artifacts"
             target.mkdir()
+            # Seed legacy pre-login dummy desktop files and verify x86-prep-apfs.sh removes them
+            (target / "Library/LaunchDaemons").mkdir(parents=True)
+            (target / "Library/Application Support/xnulinux").mkdir(parents=True)
+            for stale in (
+                "Library/LaunchDaemons/xnulinux.desktop.plist",
+                "Library/LaunchDaemons/xnulinux.pboard.plist",
+                "Library/LaunchDaemons/xnulinux.thumbnails.plist",
+                "Library/LaunchDaemons/xnulinux.quicklook.plist",
+                "Library/LaunchDaemons/xnulinux.windowmanager.plist",
+                "Library/Application Support/xnulinux/xnu-desktop",
+                "Library/Application Support/xnulinux/libxnu_prelogin_win.dylib",
+            ):
+                (target / stale).write_bytes(b"stale")
             (artifacts / "XnuCpuMetal.bundle/Contents/MacOS").mkdir(parents=True)
             (artifacts / "XnuCpuMetal.bundle/Contents/MacOS/XnuCpuMetal").write_bytes(b"metal")
             (artifacts / "XnuAudio.driver/Contents/MacOS").mkdir(parents=True)
@@ -92,6 +105,16 @@ class TestApfsTools(unittest.TestCase):
             self.assertTrue((target / "Library/LaunchDaemons/xnulinux.shell.plist").is_file())
             self.assertTrue((target / "Library/LaunchDaemons/xnulinux.preboot.plist").is_file())
             self.assertTrue((target / "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-61d5/DisplayProductID-2600").is_file())
+            for stale in (
+                "Library/LaunchDaemons/xnulinux.desktop.plist",
+                "Library/LaunchDaemons/xnulinux.pboard.plist",
+                "Library/LaunchDaemons/xnulinux.thumbnails.plist",
+                "Library/LaunchDaemons/xnulinux.quicklook.plist",
+                "Library/LaunchDaemons/xnulinux.windowmanager.plist",
+                "Library/Application Support/xnulinux/xnu-desktop",
+                "Library/Application Support/xnulinux/libxnu_prelogin_win.dylib",
+            ):
+                self.assertFalse((target / stale).exists(), f"{stale} should have been removed")
 
             ws = plistlib.loads((target / "Library/Preferences/com.apple.windowserver.plist").read_bytes())
             self.assertTrue(ws["DisplayResolutionEnabled"])

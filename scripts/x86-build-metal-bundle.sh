@@ -48,24 +48,11 @@ echo "=== Built x86_64 Metal bundle: $OUT ==="
 ls -lh "$OUT/Contents/MacOS/XnuCpuMetal" "$OUT/Contents/Frameworks/libxnu_m2v.dylib"
 file "$OUT/Contents/MacOS/XnuCpuMetal" "$OUT/Contents/Frameworks/libxnu_m2v.dylib"
 
-# 3. Build native x86_64 macOS desktop shell & pre-login window helper alongside the bundle
 OUT_DIR="$(dirname "$OUT")"
 SIGNED_TARGETS=("$OUT")
-if [ -f "$ROOT/tools/hosted/xnu-desktop.m" ] && [ -f "$ROOT/tools/hosted/xnu-prelogin-win.m" ]; then
-  clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -fobjc-arc -Wall -Wextra -Werror \
-    -isysroot "$SDK" -framework Cocoa -framework ImageIO -framework Metal -framework IOKit -lutil \
-    -Wl,-adhoc_codesign \
-    "$ROOT/tools/hosted/xnu-desktop.m" -o "$OUT_DIR/xnu-desktop"
-  clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -fobjc-arc -dynamiclib -Wall -Wextra -Werror \
-    -isysroot "$SDK" -framework Cocoa \
-    -Wl,-adhoc_codesign \
-    "$ROOT/tools/hosted/xnu-prelogin-win.m" -o "$OUT_DIR/libxnu_prelogin_win.dylib"
-  echo "=== Built x86_64 macOS desktop shell: $OUT_DIR/xnu-desktop ==="
-  ls -lh "$OUT_DIR/xnu-desktop" "$OUT_DIR/libxnu_prelogin_win.dylib"
-  SIGNED_TARGETS+=("$OUT_DIR/xnu-desktop" "$OUT_DIR/libxnu_prelogin_win.dylib")
-fi
+rm -f "$OUT_DIR/xnu-desktop" "$OUT_DIR/libxnu_prelogin_win.dylib"
 
-# 4. Build x86_64 CoreAudio HAL AudioServerPlugIn (XnuAudio.driver)
+# 3. Build x86_64 CoreAudio HAL AudioServerPlugIn (XnuAudio.driver)
 if [ -f "$ROOT/tools/hosted/xnu-audio-plugin.c" ] && [ -f "$ROOT/tools/hosted/XnuAudio-Info.plist" ]; then
   AUDIO_DRV="$OUT_DIR/XnuAudio.driver"
   rm -rf "$AUDIO_DRV"
