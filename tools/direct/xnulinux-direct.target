@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=xnulinux Direct Boot (macOS userspace over Linux hardware substrate)
+Documentation=file:///usr/local/libexec/xnulinux/x86_64-direct-boot-plan.md
+Requires=basic.target
+After=basic.target local-fs.target systemd-udevd.service
+Wants=systemd-user-sessions.service getty@tty2.service plymouth-quit.service
+Conflicts=graphical.target display-manager.service getty@tty1.service
+AllowIsolate=yes

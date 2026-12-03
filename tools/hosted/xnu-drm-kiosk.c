@@ -112,6 +112,9 @@ struct evdev_node {
 #define MAX_EVDEVS 32
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_hotkey = 0;
+
+#define XNU_KIOSK_EXIT_HOTKEY 42
 
 static void on_signal(int sig)
 {
@@ -819,6 +822,7 @@ static void handle_evdev_read(struct input_state *is, int idx)
 			if (e->value == 1 && (is->lctrl || is->rctrl) && (is->lalt || is->ralt) &&
 			    (e->code == KEY_BACKSPACE || e->code == KEY_F12)) {
 				fprintf(stderr, "xnu-drm-kiosk: escape hotkey pressed, restoring Linux console\n");
+				g_hotkey = 1;
 				g_stop = 1;
 				return;
 			}
@@ -952,13 +956,18 @@ static void usage(const char *prog)
 		"  --no-natural-scroll      Invert 2-finger touchpad scrolling direction\n"
 		"  --no-input               Disable /dev/input/event* capture\n"
 		"  --no-grab                Read /dev/input/event* without EVIOCGRAB\n"
-		"  --wait SEC               Wait up to SEC seconds for /dev/xnu-fb (default: 30)\n",
+		"  --early-black            Take DRM master and scan out black immediately while waiting for /dev/xnu-fb\n"
+		"  --tty PATH               Console TTY path for KD_GRAPHICS (default: stdin if tty, else /dev/tty0)\n"
+		"  --wait SEC               Wait up to SEC seconds for /dev/xnu-fb (default: 30)\n"
+		"\nExit codes: 0 = normal/guest halted/signal, 1 = error/timeout, 42 = escape hotkey\n",
 		prog);
 }
 
 int main(int argc, char **argv)
 {
 	bool do_probe = false;
+	bool early_black = false;
+	const char *tty_path = NULL;
 	const char *want_card = NULL;
 	const char *want_conn = NULL;
 	const char *want_mode = NULL;
@@ -975,6 +984,10 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--probe") == 0) {
 			do_probe = true;
+		} else if (strcmp(argv[i], "--early-black") == 0) {
+			early_black = true;
+		} else if (strcmp(argv[i], "--tty") == 0 && i + 1 < argc) {
+			tty_path = argv[++i];
 		} else if (strcmp(argv[i], "--card") == 0 && i + 1 < argc) {
 			want_card = argv[++i];
 		} else if (strcmp(argv[i], "--connector") == 0 && i + 1 < argc) {
@@ -1037,18 +1050,74 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	signal(SIGINT, on_signal);
-	signal(SIGTERM, on_signal);
-	signal(SIGHUP, on_signal);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_signal;
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGHUP, &sa, NULL);
 
-	/* Open framebuffer source: prefer zero-copy /dev/xnu-fb */
+	int exit_code = 0;
 	bool use_dev = false;
 	int fb_fd = -1;
 	uint8_t *fb_map = NULL;
 	size_t fb_map_size = 0;
 	struct xnu_fb_info fb_info = {0};
+	int tty_fd = -1;
+	bool tty_gfx = false;
+	bool drm_master = false;
+	struct drm_buf bufs[2] = {{0}, {0}};
+	uint32_t dw = drm.mode.hdisplay, dh = drm.mode.vdisplay;
+	struct input_state is = {
+		.out_fd = -1,
+		.ptr_x = (double)dw / 2.0,
+		.ptr_y = (double)dh / 2.0,
+		.scr_w = dw,
+		.scr_h = dh,
+		.grab = grab_input,
+		.rel_mouse = rel_mouse,
+		.natural_scroll = natural_scroll,
+	};
 
+	/* Helper state: acquire DRM master, switch TTY to graphics, allocate double buffers. */
+	bool display_ready = false;
+	if (early_black) {
+		if (drmSetMaster(drm.fd) < 0 && errno != EACCES) {
+			fprintf(stderr, "xnu-drm-kiosk: warning: drmSetMaster(%s) failed: %s\n",
+				drm.card_path, strerror(errno));
+		}
+		drm_master = true;
+		if (tty_path && tty_path[0])
+			tty_fd = open(tty_path, O_RDWR | O_CLOEXEC);
+		else if (isatty(STDIN_FILENO))
+			tty_fd = STDIN_FILENO;
+		else
+			tty_fd = open("/dev/tty0", O_RDWR | O_CLOEXEC);
+		if (tty_fd >= 0 && ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) == 0)
+			tty_gfx = true;
+		drm.saved_crtc = drmModeGetCrtc(drm.fd, drm.crtc_id);
+		if (!create_dumb_buf(drm.fd, dw, dh, &bufs[0]) ||
+		    !create_dumb_buf(drm.fd, dw, dh, &bufs[1])) {
+			fprintf(stderr, "xnu-drm-kiosk: failed to allocate DRM dumb buffers (%ux%u)\n", dw, dh);
+			exit_code = 1;
+			goto cleanup;
+		}
+		memset(bufs[0].map, 0, bufs[0].size);
+		if (drmModeSetCrtc(drm.fd, drm.crtc_id, bufs[0].fb_id, 0, 0,
+				   &drm.conn_id, 1, &drm.mode) < 0) {
+			fprintf(stderr, "xnu-drm-kiosk: drmModeSetCrtc(%s %s %ux%u@%uHz) failed: %s\n",
+				drm.card_path, drm.conn_name, dw, dh, hz, strerror(errno));
+			exit_code = 1;
+			goto cleanup;
+		}
+		display_ready = true;
+		if (enable_input)
+			scan_evdevs(&is);
+	}
+
+	/* Open framebuffer source: prefer zero-copy /dev/xnu-fb */
 	uint64_t deadline = now_ms() + (uint64_t)(wait_sec > 0 ? wait_sec : 0) * 1000ULL;
+	uint64_t last_wait_rescan = now_ms();
 	while (!g_stop) {
 		fb_fd = open(fb_dev_path, O_RDONLY | O_CLOEXEC);
 		if (fb_fd >= 0) {
@@ -1089,47 +1158,87 @@ int main(int argc, char **argv)
 		}
 		if (now_ms() >= deadline)
 			break;
-		usleep(100000);
+		if (is.ndevs > 0) {
+			struct pollfd epfds[MAX_EVDEVS];
+			for (int i = 0; i < is.ndevs; i++)
+				epfds[i] = (struct pollfd){ .fd = is.devs[i].fd, .events = POLLIN };
+			int pr = poll(epfds, (nfds_t)is.ndevs, 100);
+			if (pr > 0) {
+				for (int i = is.ndevs - 1; i >= 0; i--) {
+					if (epfds[i].revents & (POLLIN | POLLHUP | POLLERR))
+						handle_evdev_read(&is, i);
+				}
+			}
+			if (now_ms() - last_wait_rescan >= 2000ULL) {
+				scan_evdevs(&is);
+				last_wait_rescan = now_ms();
+			}
+		} else {
+			usleep(100000);
+			if (early_black && enable_input && now_ms() - last_wait_rescan >= 1000ULL) {
+				scan_evdevs(&is);
+				last_wait_rescan = now_ms();
+			}
+		}
 	}
 
 	if (!fb_map) {
-		fprintf(stderr, "xnu-drm-kiosk: timed out waiting for %s\n", fb_dev_path);
-		close(drm.fd);
-		return 1;
+		if (!g_stop) {
+			fprintf(stderr, "xnu-drm-kiosk: timed out waiting for %s\n", fb_dev_path);
+			exit_code = 1;
+		}
+		goto cleanup;
 	}
 
-	/* Acquire DRM master and switch console TTY to graphics mode if attached */
-	if (drmSetMaster(drm.fd) < 0 && errno != EACCES) {
-		fprintf(stderr, "xnu-drm-kiosk: warning: drmSetMaster(%s) failed: %s\n",
-			drm.card_path, strerror(errno));
+	if (!display_ready) {
+		/* Acquire DRM master and switch console TTY to graphics mode if attached */
+		if (drmSetMaster(drm.fd) < 0 && errno != EACCES) {
+			fprintf(stderr, "xnu-drm-kiosk: warning: drmSetMaster(%s) failed: %s\n",
+				drm.card_path, strerror(errno));
+		}
+		drm_master = true;
+		if (tty_path && tty_path[0])
+			tty_fd = open(tty_path, O_RDWR | O_CLOEXEC);
+		else if (isatty(STDIN_FILENO))
+			tty_fd = STDIN_FILENO;
+		else
+			tty_fd = open("/dev/tty0", O_RDWR | O_CLOEXEC);
+		if (tty_fd >= 0 && ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) == 0)
+			tty_gfx = true;
+
+		drm.saved_crtc = drmModeGetCrtc(drm.fd, drm.crtc_id);
+
+		if (!create_dumb_buf(drm.fd, dw, dh, &bufs[0]) ||
+		    !create_dumb_buf(drm.fd, dw, dh, &bufs[1])) {
+			fprintf(stderr, "xnu-drm-kiosk: failed to allocate DRM dumb buffers (%ux%u)\n", dw, dh);
+			exit_code = 1;
+			goto cleanup;
+		}
 	}
-	int tty_fd = -1;
-	bool tty_gfx = false;
-	if (isatty(STDIN_FILENO)) {
-		tty_fd = STDIN_FILENO;
+
+	int back = 1;
+	if (display_ready) {
+		blit_to_drm(fb_map, fb_info.width, fb_info.height, fb_info.stride,
+			    bufs[1].map, dw, dh, bufs[1].pitch);
+		if (drmModeSetCrtc(drm.fd, drm.crtc_id, bufs[1].fb_id, 0, 0,
+				   &drm.conn_id, 1, &drm.mode) < 0) {
+			fprintf(stderr, "xnu-drm-kiosk: drmModeSetCrtc(%s %s %ux%u@%uHz) failed: %s\n",
+				drm.card_path, drm.conn_name, dw, dh, hz, strerror(errno));
+			exit_code = 1;
+			goto cleanup;
+		}
+		back = 0;
 	} else {
-		tty_fd = open("/dev/tty0", O_RDWR | O_CLOEXEC);
-	}
-	if (tty_fd >= 0 && ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) == 0)
-		tty_gfx = true;
-
-	drm.saved_crtc = drmModeGetCrtc(drm.fd, drm.crtc_id);
-
-	struct drm_buf bufs[2] = {{0}, {0}};
-	uint32_t dw = drm.mode.hdisplay, dh = drm.mode.vdisplay;
-	if (!create_dumb_buf(drm.fd, dw, dh, &bufs[0]) ||
-	    !create_dumb_buf(drm.fd, dw, dh, &bufs[1])) {
-		fprintf(stderr, "xnu-drm-kiosk: failed to allocate DRM dumb buffers (%ux%u)\n", dw, dh);
-		goto cleanup;
-	}
-
-	blit_to_drm(fb_map, fb_info.width, fb_info.height, fb_info.stride,
-		    bufs[0].map, dw, dh, bufs[0].pitch);
-	if (drmModeSetCrtc(drm.fd, drm.crtc_id, bufs[0].fb_id, 0, 0,
-			   &drm.conn_id, 1, &drm.mode) < 0) {
-		fprintf(stderr, "xnu-drm-kiosk: drmModeSetCrtc(%s %s %ux%u@%uHz) failed: %s\n",
-			drm.card_path, drm.conn_name, dw, dh, hz, strerror(errno));
-		goto cleanup;
+		blit_to_drm(fb_map, fb_info.width, fb_info.height, fb_info.stride,
+			    bufs[0].map, dw, dh, bufs[0].pitch);
+		if (drmModeSetCrtc(drm.fd, drm.crtc_id, bufs[0].fb_id, 0, 0,
+				   &drm.conn_id, 1, &drm.mode) < 0) {
+			fprintf(stderr, "xnu-drm-kiosk: drmModeSetCrtc(%s %s %ux%u@%uHz) failed: %s\n",
+				drm.card_path, drm.conn_name, dw, dh, hz, strerror(errno));
+			exit_code = 1;
+			goto cleanup;
+		}
+		back = 1;
 	}
 
 	fprintf(stderr,
@@ -1138,16 +1247,6 @@ int main(int argc, char **argv)
 		use_dev ? fb_dev_path : fb_file_path, fb_info.width, fb_info.height,
 		drm.card_path, drm.conn_name, dw, dh, hz, use_dev ? "yes" : "no");
 
-	struct input_state is = {
-		.out_fd = -1,
-		.ptr_x = (double)dw / 2.0,
-		.ptr_y = (double)dh / 2.0,
-		.scr_w = dw,
-		.scr_h = dh,
-		.grab = grab_input,
-		.rel_mouse = rel_mouse,
-		.natural_scroll = natural_scroll,
-	};
 	if (enable_input) {
 		if (!input_path)
 			input_path = (access("/dev/xnu-input", W_OK) == 0)
@@ -1166,7 +1265,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	int back = 1;
 	bool can_flip = true;
 	struct flip_ctx fctx = { .pending = false };
 	drmEventContext evctx = {
@@ -1287,11 +1385,10 @@ int main(int argc, char **argv)
 		}
 	}
 
+cleanup:
 	close_evdevs(&is);
 	if (is.out_fd >= 0)
 		close(is.out_fd);
-
-cleanup:
 	if (drm.saved_crtc) {
 		drmModeSetCrtc(drm.fd, drm.saved_crtc->crtc_id, drm.saved_crtc->buffer_id,
 			       drm.saved_crtc->x, drm.saved_crtc->y, &drm.conn_id, 1,
@@ -1304,11 +1401,14 @@ cleanup:
 		ioctl(tty_fd, KDSETMODE, KD_TEXT);
 	if (tty_fd >= 0 && tty_fd != STDIN_FILENO)
 		close(tty_fd);
-	drmDropMaster(drm.fd);
+	if (drm_master)
+		drmDropMaster(drm.fd);
 	if (fb_map)
 		munmap(fb_map, fb_map_size);
 	if (fb_fd >= 0)
 		close(fb_fd);
 	close(drm.fd);
-	return 0;
+	if (g_hotkey)
+		return XNU_KIOSK_EXIT_HOTKEY;
+	return exit_code;
 }

@@ -78,7 +78,7 @@
 #   MOK_KEY     (/var/lib/dkms/mok.key)  MOK private key for Secure Boot module signing
 #   MOK_CERT    (/var/lib/dkms/mok.pub)  MOK public certificate enrolled in UEFI Secure Boot
 #   AMFI        (on|off)        on = enforce AppleMobileFileIntegrity + Static TrustCache (default); off = add amfi_get_out_of_my_way=1
-#   SIP         (auto|strict|relaxed|<val>)  auto = 0x800 (2048, FS-protected) on split RO System+Data APFS, 0x802 (2050) on writable root
+#   SIP         (auto|strict|relaxed|<val>)  auto = 0x802 (2050) when Metal GPU (/Library/GPUBundles) or writable root is used, 0x800 (2048) on split APFS with GPU=off
 #   BOOT_ARGS   (default serial/multi-user Intel boot args)
 #   XNU_ARGS    (extra xnu.ko module parameters)
 set -euo pipefail
@@ -193,7 +193,11 @@ fi
 resolve_sip_value() {
   case "$SIP" in
     auto)
-      if [ "$APFS_LAYOUT" = "split" ]; then
+      # Apple's Metal.framework only trusts /Library/GPUBundles/XnuCpuMetal.bundle
+      # when CSR_ALLOW_UNRESTRICTED_FS (0x2) is set (lp-sip0=2050 = 0x802).
+      if [ "$GPU" != "off" ]; then
+        echo 2050
+      elif [ "$APFS_LAYOUT" = "split" ]; then
         echo 2048
       else
         echo 2050

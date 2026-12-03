@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=xnulinux Direct Boot Supervisor (x86_64 macOS)
+After=local-fs.target systemd-udevd.service systemd-modules-load.service dbus.service systemd-user-sessions.service plymouth-quit-wait.service
+Conflicts=getty@tty1.service display-manager.service
+Before=getty@tty1.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/xnulinux/xnu-direct-boot.sh
+ExecStop=/usr/local/libexec/xnulinux/xnu-direct-boot.sh stop
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=infinity
+TimeoutStopSec=120
+KillMode=process
+
+[Install]
+WantedBy=xnulinux-direct.target

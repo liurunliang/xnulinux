@@ -178,7 +178,7 @@ macOS 26.7.3 x86_64（XNU + XnuBus + 精简薄壳 kexts + 原生 Aqua Userspace�
 | **5 级页表 (`LA57`)** | 新 Intel/AMD CPU 默认开启 | 4 级页表 | 直启内核命令行默认注入 `no5lvl`；启动前仍校验 `/proc/cpuinfo` |
 | **AppleSMC** | 无 `APP0001` | Pre-T2: PMIO `0x300..0x31f`；T2: `_CRS` MMIO（固件拒答时自动回退） | 有 `APP0001` 时先卸载 `applesmc`/`t2smc` 并探测 T2 MMIO / `0x304`；无 `APP0001` 时配 Split APFS 自动启用 `xnu_hw_smc=3`（`fake`） |
 | **SMBIOS / 机型身份** | 检测 `/sys/class/power_supply/BAT*`：有电池默认 `MacBookPro16,1`（原生开启电池/触控板/合盖设置），无电池默认 `iMac20,1` | 直接读取 `/sys/class/dmi/id/{product_name,product_serial,product_uuid}` | 允许 `/etc/xnulinux-direct.conf` 显式覆盖 |
-| **GPU & 显示器** | 支持 AMD (RADV)、Intel (ANV)、NVIDIA；双显卡笔记本按已连接 DRM connector 优先选输出对应 GPU（支持配置指定独显/集显） | 老 Intel Mac 显卡由 Linux Mesa Vulkan 驱动 | 探测主连屏分辨率、物理尺寸（mm）、刷新率与 HiDPI 比例，自动下发 `XnuFramebuffer` 与 `GPU_MODEL`/`GPU_VRAM_MB` |
+| **GPU & 显示器** | 支持 AMD (RADV)、Intel (ANV)、NVIDIA；双显卡笔记本 Vulkan 渲染与 DRM 扫屏解耦，默认优先选择独显（AMD/NVIDIA/Intel Arc）供 Metal 使用，并自动上报真实显存（支持配置显式指定 `DRM_CARD` / `VK_ICD`） | 老 Intel Mac 显卡由 Linux Mesa Vulkan 驱动 | 探测主连屏分辨率、物理尺寸（mm）、刷新率与 HiDPI 比例，自动下发 `XnuFramebuffer` 与 `GPU_MODEL`/`GPU_VRAM_MB` |
 | **触控板 / 背光 / 电池** | I2C/USB HID 触控板、`/sys/class/backlight/*`、ACPI `BAT0`/`ACAD` | `bcm5974`/`applespi`、`gmux_backlight`/`apple_backlight`、`macsmc` | Linux 驱动统一标准化后经 `xnud` 暴露 |
 | **无线与网络** | Intel/Realtek/Mediatek Wi-Fi + 以太网 | Broadcom Wi-Fi + 以太网 | Linux `iwd` / `systemd-networkd` 管理物理联网，NAT 或 L2 桥接透给 `xnu0` |
 
@@ -190,47 +190,44 @@ macOS 26.7.3 x86_64（XNU + XnuBus + 精简薄壳 kexts + 原生 Aqua Userspace�
 
 ---
 
-### Phase 0：当前工作区收尾与基线固化
+### Phase 0：当前工作区收尾与基线固化（✅ 已完成）
 
 - **目标**：把当前 `x86_64-bringup` 分支未提交改动（含刚合入的 FKI v5 `fki_chan.c`、`XnuChan`、`0016-linux64-x86_64-host-events.patch` 等）整理验证并提交，确保后续直启与重构有干净的回退基线。
 - **动作清单**：
   1. 运行模块编译检查（`fki.ko`、`xnu.ko`）与 `nm -u xnu-ko/xnu.ko` 确认仅依赖 `fki_*` 符号。
   2. 运行 `fki-ko/test/chan/run.sh`、`xnu-ko/test/run.sh`、`bash tests/scripts/run.sh` 与 SPDX 检查。
-  3. 提交基线后，切出独立开发分支（如 `x86_64-direct-boot`）开展 Phase 1。
+  3. 提交基线后，切出独立开发分支（`x86_64-direct-boot`）开展 Phase 1。
 - **验收标准**：上述全部检查全绿；现有 `scripts/x86-boot.sh`（窗口与 `DISPLAY_MODE=drm`）行为无回归。
 
 ---
 
-### Phase 1：最小直启闭环（Appliance Boot MVP）
+### Phase 1：最小直启闭环（Appliance Boot MVP，✅ 已完成并真机验证）
 
 - **目标**：**不改动现有 FKI 内核 ABI**，先在现有 Debian 13 x86_64 环境上打通“开机直接进入全屏 macOS 桌面 + 关机/重启/急救闭环”，真机验证直启全流程。
-- **核心交付**：
-  1. **DKMS / 预编译模块安装（消除开机现场 `make`）**：
-     - 新增 `packaging/dkms/`（或安装脚本 `scripts/x86-install-direct.sh`），将 `fki.ko` 与 `xnu.ko` 预编译（Secure Boot 自动 MOK 签名）安装至 `/lib/modules/$(uname -r)/extra/xnulinux/` 并执行 `depmod`。
-     - 预置已链接的 `kc-x86_64.bin` 与 `macos26-os.tc` 到 `/lib/firmware/xnu/`，开机加载延迟从数秒压至 < 0.5 秒。
-  2. **专用无桌面 `systemd` 启动目标**：
-     - 新增 `xnulinux-direct.target`（继承 `basic.target` + `local-fs.target` + `network.target`，显式排除 `graphical.target`、`display-manager.service`、`getty@tty1.service`）。
-     - 新增 `xnulinux-direct.service`：占据 `tty1`，静音控制台输出（`loglevel=2`），执行轻量直启监管器 `xnu-direct-init`（C 编写或初期极简脚本，随后演进为 `xnud`）。
-  3. **独立 GRUB2 启动项（保留默认 Debian 启动项作为退路）**：
-     - 新增 `/etc/grub.d/43_xnulinux_direct`：启动参数自动附带 `systemd.unit=xnulinux-direct.target no5lvl quiet loglevel=2 vt.global_cursor_default=0`；支持动态内存分配（可选大内存 `memmap=`）。
-     - 支持 `boot-once` 一键试启，失败重启自动回到原 Linux。
-  4. **直启启动逻辑与电源/急救闭环**：
-     - 自动按 `NCPU` 留出 `HOSTCPUS` 并迁移 IRQ；自动按物理 RAM 算 `RAM_MB`；检测 `BAT*` 自动选 MacBook/iMac SMBIOS；自动探测 AppleSMC 与 DRM 主屏分辨率/刷新率/HiDPI。
-     - 音频默认强制 `AUDIO_BACKEND=alsa`（摆脱桌面 PipeWire 会话依赖），网络不依赖桌面 NetworkManager Applet。
-     - **关机/重启联动**：监听 `xnu.ko` 退出状态——
-       - `LINUX64_CALL_HALT(0)`（正常关机）→ sync 落盘 → `systemctl poweroff`；
-       - `LINUX64_CALL_HALT(1)`（重启）→ sync 落盘 → `systemctl reboot`；
-       - XNU panic / 模块加载失败 / 30 秒内无法点亮显示 / 用户按下 `Ctrl+Alt+F12` → 释放 DRM/evdev，在 `tty1` 显示清晰错误摘要 + 最近内核日志，并提供按键菜单（`[R] 重启 macOS`、`[S] 进入 Linux 急救 Shell`、`[P] 关机`、`[D] 重启进入默认 Linux`）。
+- **已落地交付**：
+  1. **预编译与可选 DKMS 安装（零开机编译）**：`scripts/x86-direct-install.sh`（支持 `install` / `boot-once` / `status` / `remove`），将 `fki.ko` 与 `xnu.ko` 安装到 `/lib/modules/$(uname -r)/extra/xnulinux/`（Secure Boot 自动 MOK 签名），将 `xnu-drm-kiosk`、`xnu-audiod`、`xnu-extdisk`、`xm2v-server`（含同目录 `libxnu_m2v.so`）、`xm2v-relay`、`vm-net-up.sh` 与 `xnu-direct-boot.sh` 部署到 `/usr/local/libexec/xnulinux/`，并将 `kc-x86_64.bin` / `macos26-os.tc` 预置到 `/lib/firmware/xnu/`。
+  2. **无桌面 `systemd` 目标与服务**：
+     - `tools/direct/xnulinux-direct.target`：基于 `basic.target`，拉起 `systemd-user-sessions.service`（清除 `/run/nologin` 保障 SSH 运维）、`getty@tty2.service`（备用控制台）、`plymouth-quit.service`（退出开机动画释放 DRM/TTY1）及宿主机已启用的网络/SSH 服务，显式冲突 `graphical.target`、`display-manager.service`、`getty@tty1.service`。
+     - `tools/direct/xnulinux-direct.service`：使用 `StandardInput=null` + `StandardOutput=journal`（避免 `systemd` 257 的 `TTYReset=yes` 在 `KD_GRAPHICS` VT 上阻塞 `n_tty_read`/`flock`），由监管器按需通过 `KDSETMODE(KD_TEXT)` + `chvt 1` 接管 `/dev/tty1`。
+     - 安装 `/etc/NetworkManager/conf.d/99-xnulinux-unmanaged.conf` 禁止 NetworkManager 抢占 `xnu0`。
+  3. **独立 GRUB2 启动项与自动静态连续内存切分**：
+     - `/etc/grub.d/43_xnulinux_direct` 保留原 Linux 默认启动项，注入 `systemd.unit=xnulinux-direct.target no5lvl quiet loglevel=2 vt.global_cursor_default=0`；默认 `CARVE_MB=auto` 区分独显（给无桌面 Linux 留 `1.5–2.5 GiB`）与核显（留 `2–4 GiB` 共享显存）最大化切分给 XNU，且在已带 `memmap=` 的直启环境中重装时自动回收当前切分段重新计算（也可 `--carve-mb 0` 切回动态分配）。
+     - 支持 `boot-once` 一键试启，下次重启自动回退原默认 Linux。
+  4. **直启监管器与全链路闭环（`tools/direct/xnu-direct-boot.sh` & `tools/hosted/xnu-drm-kiosk.c`）**：
+     - 自动分配 CPU（3–7 核留 1 核、≥8 核留 2 核给 Linux 硬件驱动与 IRQ）、RAM、SMBIOS（电池判别 `MacBookPro16,1` / `iMac20,1` 或真 Intel Mac DMI）、AppleSMC、APFS UUID、DRM 分辨率/刷新率/HiDPI、ALSA 音频与延迟联网兜底 NAT（`! -o xnu0` MASQUERADE）。
+     - 双显卡自动优先选择独显 Vulkan ICD（AMD/NVIDIA/Intel Arc，不受接屏核显限制）并自动上报 AMD/NVIDIA/Intel 显存（`gpu_vram_mb`）。
+     - 启用 Metal GPU 时 `SIP=auto` 自动使用 `lp-sip0=2050`（`0x802`，使 Apple `Metal.framework` 信任 `/Library/GPUBundles/XnuCpuMetal.bundle`，同时保持严格 AMFI + Static TrustCache + Split APFS 只读系统卷）。
+     - `xnu-drm-kiosk` 支持 `--early-black`、`--tty`、无 `SA_RESTART` 信号处理及退出码 `42`（`Ctrl+Alt+F12` / `Ctrl+Alt+Backspace` 逃生热键）；`xnu-direct-boot.sh` 使用 `exec` 直拉子进程无残余 wrapper，事件驱动监听退出：macOS 关机 → 物理 `poweroff`、macOS 重启 → 物理 `reboot`、热键/超时/Panic → `/dev/tty1` 急救菜单。
+  5. **自动化单测与真机验证**：
+     - `tests/scripts/x86-direct-boot.test.sh`（48 项确定性 stand-in 测试）全绿；
+     - 在 4 核 8 GiB Intel UHD 620 x86_64 实机上实测验证：无桌面 `xnulinux-direct.target` 启动、5632 MiB 静态连续内存、3+1 核隔离、1920×1080@60Hz DRM/KMS 零拷贝事件驱动直出、Intel ANV Vulkan Metal 加速（`XnuMetalCaps` + `DisplayPipe`）、原生 `gui/501` Aqua 登录桌面（`WindowServer` / `loginwindow` / `Dock` / `Finder` / `ControlCenter` / `SystemUIServer`）、`xnulinux Audio`（2ch 输入/输出）、`en0` DHCP + 外部 NAT 转发、macOS `shutdown -r now` 触发物理重启，以及 1.4 秒干净 `systemctl restart` 无残留进程。
 - **涉及新增/修改文件**：
-  - `scripts/x86-install-direct.sh`（安装/卸载 `xnulinux-direct.target`、DKMS/预编译模块与 GRUB 项）
-  - `tools/direct/xnu-direct-init.c`（或先由精简入口脚本过渡，Phase 2 并入 `xnud`）
+  - `scripts/x86-direct-install.sh`（安装/卸载/状态/`boot-once`，预编译/DKMS、NetworkManager 排除 `xnu0` 与独立 GRUB 项）
+  - `tools/direct/xnu-direct-boot.sh`（直启监管器、硬件自动分配、电源与 `tty1` 急救菜单；Phase 2A 并入 `xnud`）
   - `tools/direct/xnulinux-direct.target`, `tools/direct/xnulinux-direct.service`
-  - `tools/hosted/xnu-drm-kiosk.c`（补齐无闪屏黑幕/启动过渡帧，退出码区分用户热键与异常）
-- **验收标准**：
-  - GRUB 选择 `xnulinux Direct Boot` 后，不经 Linux 登录界面/桌面，35 秒内直接点亮全屏 HiDPI macOS 桌面（硬件 Metal + ALSA 声音 + 键鼠触控板正常）；
-  - macOS 菜单栏点击“关机”能令物理机安全断电，APFS 下次启动无脏标记；
-  - 点击“重新启动”能完成物理机重启；
-  - 按 `Ctrl+Alt+F12` 或人工触发失败时，能稳定进入 `tty1` 急救界面。
+  - `tools/hosted/xnu-drm-kiosk.c`（`--early-black`、`--tty`、无 `SA_RESTART` 信号处理、热键退出码 `42`）
+  - `scripts/x86-boot.sh`（同步修复 Split APFS 下 Metal GPU 的 `SIP=auto` 默认值 `lp-sip0=2050`）
+  - `tests/scripts/x86-direct-boot.test.sh`（48 项单测）
 
 ---
 

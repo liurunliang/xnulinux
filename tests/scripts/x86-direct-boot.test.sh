@@ -1,0 +1,462 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Deterministic stand-in tests for Phase 1 x86_64 direct boot:
+#   - tools/direct/xnu-direct-boot.sh (plan auto-detection + lifecycle + rescue)
+#   - scripts/x86-direct-install.sh   (install, GRUB escaping, boot-once, remove)
+. "$(dirname "$0")/lib.sh"
+export T VM
+
+# ---- Shared fixtures ----
+mk_base_env() {
+  local d="$1"
+  rm -rf "$d"
+  mkdir -p "$d"/{proc/irq,proc/sys/kernel,proc/sys/vm,sys/class/dmi/id,sys/class/power_supply,sys/class/drm/card0/device,sys/class/drm/renderD128/device,sys/module,sys/devices/system/cpu/cpu0/cpuidle/state1,dev,run,log,fw/xnu,mods,libexec,icd,var}
+  printf 'address sizes\t: 39 bits physical, 48 bits virtual\n' > "$d/proc/cpuinfo"
+  printf 'BOOT_IMAGE=/boot/vmlinuz-6.12 ro quiet no5lvl systemd.unit=xnulinux-direct.target\n' > "$d/proc/cmdline"
+  printf 'MemTotal:        7966720 kB\n' > "$d/proc/meminfo"
+  cat > "$d/proc/iomem" <<'IOMEM'
+00100000-79aaffff : System RAM
+100000000-27dffffff : System RAM
+IOMEM
+  printf '0\n' > "$d/proc/sys/kernel/nmi_watchdog"
+  printf 'Intel(R) Client Systems\n' > "$d/sys/class/dmi/id/sys_vendor"
+  printf 'NUC8i3BEHS\n' > "$d/sys/class/dmi/id/product_name"
+  printf '11111111-2222-3333-4444-555555555555\n' > "$d/sys/class/dmi/id/product_uuid"
+  printf '0x8086\n' > "$d/sys/class/drm/card0/device/vendor"
+  printf '0x8086\n' > "$d/sys/class/drm/renderD128/device/vendor"
+  : > "$d/icd/intel_icd.json"
+  : > "$d/fw/xnu/kc-x86_64.bin"
+  : > "$d/fw/xnu/macos26-os.tc"
+  : > "$d/mods/fki.ko"
+  : > "$d/mods/xnu.ko"
+  : > "$d/var/macos26-root.apfs"
+  cat > "$d/var/macos26-root.apfs.conf" <<'APFS'
+ROOT_UUID=11111111-1111-1111-1111-111111111111
+BOOT_UUID=22222222-2222-2222-2222-222222222222
+PREBOOT_UUID=33333333-3333-3333-3333-333333333333
+DATA_UUID=22222222-2222-2222-2222-222222222222
+VOLUME_GROUP_UUID=22222222-2222-2222-2222-222222222222
+APFS_LAYOUT=split
+APFS
+  cat > "$d/libexec/xnu-drm-kiosk" <<'EOF'
+#!/bin/bash
+echo "kiosk $*" >> "$T/calls"
+if [ "${1:-}" = "--probe" ]; then
+  cat <<PROBE
+DRM_CARD=/dev/dri/card0
+DRM_CONNECTOR=DP-1
+DRM_WIDTH=1920
+DRM_HEIGHT=1080
+DRM_HZ=60
+DRM_MM_WIDTH=527
+DRM_MM_HEIGHT=296
+DRM_HIDPI=0
+PROBE
+  exit 0
+fi
+mode=$(cat "$T/kiosk_mode" 2>/dev/null || echo wait)
+if [ "$mode" = "hotkey-once" ]; then
+  echo "wait" > "$T/kiosk_mode"
+  exit 42
+fi
+if [ "$mode" = "timeout" ]; then
+  exit 1
+fi
+trap 'exit 0' TERM INT
+while [ ! -f "$T/guest_done" ]; do sleep 0.02; done
+exit 0
+EOF
+  cat > "$d/libexec/xm2v-server" <<'EOF'
+#!/bin/bash
+echo "xm2v-server $*" >> "$T/calls"
+echo "xm2v-server: listening"
+trap 'exit 0' TERM INT
+while true; do sleep 0.1; done
+EOF
+  cat > "$d/libexec/xm2v-relay" <<'EOF'
+#!/bin/bash
+echo "xm2v-relay $*" >> "$T/calls"
+echo "xm2v-relay: serving"
+trap 'exit 0' TERM INT
+while true; do sleep 0.1; done
+EOF
+  cat > "$d/libexec/xnu-audiod" <<'EOF'
+#!/bin/bash
+echo "xnu-audiod $*" >> "$T/calls"
+trap 'exit 0' TERM INT
+while true; do sleep 0.1; done
+EOF
+  cat > "$d/libexec/vm-net-up.sh" <<'EOF'
+#!/bin/bash
+echo "vm-net-up $*" >> "$T/calls"
+EOF
+  chmod +x "$d"/libexec/{xnu-drm-kiosk,xm2v-server,xm2v-relay,xnu-audiod,vm-net-up.sh}
+}
+
+stub uname <<'EOF'
+case "${1:-}" in
+  -m) echo x86_64 ;;
+  -r) echo 6.12.111-test ;;
+  *)  echo Linux ;;
+esac
+EOF
+stub nproc <<'EOF'
+cat "$T/nproc" 2>/dev/null || echo 4
+EOF
+stub taskset <<'EOF'
+shift 2
+exec "$@"
+EOF
+stub dmesg <<'EOF'
+cat "$T/klog" 2>/dev/null || true
+EOF
+stub journalctl <<'EOF'
+cat "$T/klog" 2>/dev/null || true
+EOF
+stub systemctl <<'EOF'
+case "${1:-}" in
+  is-enabled)
+    grep -qxF "${2:-}" "$T/enabled_svcs" 2>/dev/null
+    ;;
+  show)
+    printf '/lib/systemd/system/%s\n' "${@: -1}"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+stub grub-reboot <<'EOF'
+exit 0
+EOF
+stub grub-editenv <<'EOF'
+echo "next_entry=xnulinux-direct-6.12.111-test"
+EOF
+stub modprobe <<'EOF'
+exit 0
+EOF
+stub depmod <<'EOF'
+exit 0
+EOF
+stub rmmod <<'EOF'
+rm -rf "$T/env/sys/module/xnu"
+exit 0
+EOF
+stub insmod <<'EOF'
+mod="$1"
+case "$mod" in
+  *fki.ko*)
+    mkdir -p "$T/env/sys/module/fki"
+    exit 0
+    ;;
+  *xnu.ko*)
+    mkdir -p "$T/env/sys/module/xnu/parameters"
+    : > "$T/env/sys/module/xnu/parameters/stop_run"
+    mode=$(cat "$T/xnu_mode" 2>/dev/null || echo halt)
+    if [ "$mode" = "wait-hotkey" ]; then
+      # Stay alive until second kiosk launch (reattach), then halt cleanly
+      while [ "$(grep -c '^kiosk ' "$T/calls" 2>/dev/null || echo 0)" -lt 3 ]; do sleep 0.02; done
+      printf 'fki: xnu: hosted system halted\n' > "$T/klog"
+      touch "$T/guest_done"
+      exit 0
+    fi
+    if [ "$mode" = "stay-until-stop" ]; then
+      while [ "$(cat "$T/env/sys/module/xnu/parameters/stop_run" 2>/dev/null)" != "1" ]; do sleep 0.02; done
+      printf 'fki: run stopped by the host\n' > "$T/klog"
+      exit 0
+    fi
+    case "$mode" in
+      halt)    printf 'fki: xnu: hosted system halted\n' > "$T/klog" ;;
+      restart) printf 'fki: xnu: hosted system asked for restart\n' > "$T/klog" ;;
+      panic)   printf 'fki: XNU panic: synthetic fault\n' > "$T/klog" ;;
+    esac
+    touch "$T/guest_done"
+    exit 0
+    ;;
+esac
+EOF
+
+run_direct() {
+  local envdir="$1"; shift
+  DIRECT_CONF="$envdir/direct.conf" \
+  LIBEXEC_DIR="$envdir/libexec" \
+  PROC_ROOT="$envdir/proc" \
+  SYSFS_ROOT="$envdir/sys" \
+  DEV_ROOT="$envdir/dev" \
+  RUN_DIR="$envdir/run" \
+  LOG_DIR="$envdir/log" \
+  FIRMWARE_DIR="$envdir/fw" \
+  MOD_DIR="$envdir/mods" \
+  VK_ICD_DIR="$envdir/icd" \
+  DIRECT_TTY="$envdir/no-tty" \
+  ROOTFS="$envdir/var/macos26-root.apfs" \
+  KEYSTORE="$envdir/var/keystore.bin" \
+  NVRAM="$envdir/var/nvram.bin" \
+  XM2V_SOCK="$envdir/run/m2v.sock" \
+  M2V_CACHE_DIR="$envdir/var/m2v-cache" \
+  bash "$REPO/tools/direct/xnu-direct-boot.sh" "$@"
+}
+
+# ---- 1. Hardware auto-detection (plan) ----
+mk_base_env "$T/env"
+echo 4 > "$T/nproc"
+plan=$(run_direct "$T/env" plan)
+check "4-core desktop reserves 1 host CPU (3+1)" grep -qx 'CPUS=3' <<< "$plan"
+check "4-core desktop sets HOSTCPUS=3" grep -qx 'HOSTCPUS=3' <<< "$plan"
+check "7.6 GiB desktop caps dynamic RAM conservatively inside 6112 MiB span (2560 MiB)" grep -qx 'RAM_MB=2560' <<< "$plan"
+check "non-Apple desktop picks iMac20,1" grep -qx 'MAC_MODEL=iMac20,1' <<< "$plan"
+check "non-Apple APFS auto-enables emulated SMC for native loginwindow" grep -qx 'SMC_EFFECTIVE=fake' <<< "$plan"
+check "split APFS with Metal GPU sets SIP 2050 (allows /Library/GPUBundles) and strict AMFI" bash -c 'grep -q "lp-sip0=2050" <<< "$1" && ! grep -q "amfi_get_out_of_my_way" <<< "$1"' _ "$plan"
+plan_nogpu=$(GPU=off run_direct "$T/env" plan)
+check "split APFS with GPU=off uses strict SIP 2048" grep -q "lp-sip0=2048" <<< "$plan_nogpu"
+check "Intel DRM card selects intel_icd.json" grep -q 'intel_icd\.json$' <<< "$plan"
+check "Intel iGPU on 8 GiB host reports 1536 MiB shared VRAM" grep -qx 'GPU_VRAM_MB=1536' <<< "$plan"
+check "direct boot defaults audio backend to ALSA" grep -qx 'AUDIO_BACKEND=alsa' <<< "$plan"
+
+# Hybrid GPU (Intel iGPU driving display + NVIDIA dGPU) prefers discrete GPU
+mkdir -p "$T/env/sys/devices/pci0000:00/0000:00:02.0" "$T/env/sys/devices/pci0000:00/0000:01:00.0"
+rm -rf "$T/env/sys/class/drm/renderD128/device" "$T/env/sys/class/drm/renderD129"
+mkdir -p "$T/env/sys/class/drm/renderD129"
+ln -s "$T/env/sys/devices/pci0000:00/0000:00:02.0" "$T/env/sys/class/drm/renderD128/device"
+ln -s "$T/env/sys/devices/pci0000:00/0000:01:00.0" "$T/env/sys/class/drm/renderD129/device"
+printf '0x8086\n' > "$T/env/sys/devices/pci0000:00/0000:00:02.0/vendor"
+printf '0x10de\n' > "$T/env/sys/devices/pci0000:00/0000:01:00.0/vendor"
+: > "$T/env/icd/nvidia_icd.json"
+stub nvidia-smi <<'EOF'
+echo "00000000:01:00.0, 8192"
+EOF
+plan_hyb=$(run_direct "$T/env" plan)
+check "hybrid Intel display + NVIDIA dGPU selects nvidia_icd.json" grep -q 'nvidia_icd\.json$' <<< "$plan_hyb"
+check "NVIDIA dGPU reports VRAM via nvidia-smi (8192 MiB)" grep -qx 'GPU_VRAM_MB=8192' <<< "$plan_hyb"
+
+# Hybrid Ryzen APU (AMD 512M boot_vga=1) + NVIDIA dGPU still prefers NVIDIA dGPU
+printf '0x1002\n' > "$T/env/sys/devices/pci0000:00/0000:00:02.0/vendor"
+printf '536870912\n' > "$T/env/sys/devices/pci0000:00/0000:00:02.0/mem_info_vram_total"
+printf '1\n' > "$T/env/sys/devices/pci0000:00/0000:00:02.0/boot_vga"
+: > "$T/env/icd/radeon_icd.json"
+plan_apu_nv=$(run_direct "$T/env" plan)
+check "hybrid AMD APU + NVIDIA dGPU selects nvidia_icd.json" grep -q 'nvidia_icd\.json$' <<< "$plan_apu_nv"
+rm -f "$T/bin/nvidia-smi" "$T/env/icd/nvidia_icd.json" "$T/env/icd/radeon_icd.json"
+rm -rf "$T/env/sys/class/drm/renderD129" "$T/env/sys/class/drm/renderD128/device"
+mkdir -p "$T/env/sys/class/drm/renderD128/device"
+printf '0x8086\n' > "$T/env/sys/class/drm/renderD128/device/vendor"
+
+# Laptop (battery + 8 cores + static memmap)
+echo 8 > "$T/nproc"
+mkdir -p "$T/env/sys/class/power_supply/BAT0"
+printf 'Battery\n' > "$T/env/sys/class/power_supply/BAT0/type"
+printf "BOOT_IMAGE=/vmlinuz quiet no5lvl 'memmap=12288M\$0x140000000' systemd.unit=xnulinux-direct.target\n" > "$T/env/proc/cmdline"
+plan_lap=$(run_direct "$T/env" plan)
+check "8-core laptop reserves 2 host CPUs (6+2)" grep -qx 'CPUS=6' <<< "$plan_lap"
+check "8-core laptop sets HOSTCPUS=6-7" grep -qx 'HOSTCPUS=6-7' <<< "$plan_lap"
+check "battery presence selects MacBookPro16,1" grep -qx 'MAC_MODEL=MacBookPro16,1' <<< "$plan_lap"
+check "static memmap carve-out detected and sized" bash -c 'grep -qx "CARVE_MB=12288" <<< "$1" && grep -qx "CARVE_BASE=0x140000000" <<< "$1" && grep -qx "RAM_MB=12288" <<< "$1"' _ "$plan_lap"
+
+# Genuine Intel Mac DMI + APP0001
+rm -rf "$T/env/sys/class/power_supply/BAT0"
+printf 'Apple Inc.\n' > "$T/env/sys/class/dmi/id/sys_vendor"
+printf 'Macmini7,1\n' > "$T/env/sys/class/dmi/id/product_name"
+printf 'C07TESTMAC01\n' > "$T/env/sys/class/dmi/id/product_serial"
+mkdir -p "$T/env/sys/bus/acpi/devices/APP0001:00"
+printf '\000' > "$T/env/dev/port"
+# Pad port file so offset 0x304 reads 0x00 (pre-T2 hw SMC)
+python3 -c "open('$T/env/dev/port', 'wb').write(b'\\x00' * 0x310)"
+plan_mac=$(run_direct "$T/env" plan)
+check "genuine Intel Mac keeps real DMI model" grep -qx 'MAC_MODEL=Macmini7,1' <<< "$plan_mac"
+check "genuine Intel Mac keeps real DMI serial" grep -qx 'MAC_SERIAL=C07TESTMAC01' <<< "$plan_mac"
+check "genuine pre-T2 Intel Mac selects hw SMC" grep -qx 'SMC_EFFECTIVE=hw' <<< "$plan_mac"
+
+# ---- 2. Lifecycle: clean halt -> poweroff ----
+mk_base_env "$T/env"
+echo 4 > "$T/nproc"
+: > "$T/calls"; rm -f "$T/guest_done" "$T/klog"
+echo halt > "$T/xnu_mode"; echo wait > "$T/kiosk_mode"
+rc=0; run_direct "$T/env" run || rc=$?
+check "clean macOS halt exits 0" test "$rc" -eq 0
+check "clean macOS halt triggers systemctl poweroff" called '^systemctl poweroff$'
+check "initial kiosk launch uses --early-black" called '^kiosk .*--early-black'
+check "audio daemon launched with --backend alsa" called '^xnu-audiod --backend alsa'
+
+# ---- 3. Lifecycle: clean restart -> reboot ----
+mk_base_env "$T/env"
+: > "$T/calls"; rm -f "$T/guest_done" "$T/klog"
+echo restart > "$T/xnu_mode"; echo wait > "$T/kiosk_mode"
+rc=0; run_direct "$T/env" run || rc=$?
+check "clean macOS restart exits 0" test "$rc" -eq 0
+check "clean macOS restart triggers systemctl reboot" called '^systemctl reboot$'
+
+# ---- 4. Lifecycle: XNU panic -> rescue menu -> [D] reboot default ----
+mk_base_env "$T/env"
+: > "$T/calls"; rm -f "$T/guest_done" "$T/klog"
+echo panic > "$T/xnu_mode"; echo wait > "$T/kiosk_mode"
+rc=0; printf 'd' | run_direct "$T/env" run 2>"$T/panic.err" || rc=$?
+check "XNU panic opens rescue menu without immediate poweroff" not called '^systemctl poweroff$'
+check "rescue menu displays XNU kernel panic reason" grep -q 'XNU kernel panic' "$T/panic.err"
+test_rescue_d() { called '^grub-reboot 0$' && called '^systemctl reboot$'; }
+check "rescue menu [D] arms default GRUB entry and reboots" test_rescue_d
+
+# ---- 5. Lifecycle: escape hotkey (42) -> [A] re-attach -> later halt ----
+mk_base_env "$T/env"
+: > "$T/calls"; rm -f "$T/guest_done" "$T/klog"
+echo wait-hotkey > "$T/xnu_mode"; echo hotkey-once > "$T/kiosk_mode"
+rc=0; printf 'a' | run_direct "$T/env" run 2>"$T/hotkey.err" || rc=$?
+check "hotkey menu shows guest RUNNING (background)" grep -q 'RUNNING (background)' "$T/hotkey.err"
+check_reattach() {
+  local n reattach
+  n=$(grep -c '^kiosk --input' "$T/calls")
+  reattach=$(grep '^kiosk --input' "$T/calls" | tail -n 1)
+  [ "$n" -eq 2 ] && [[ "$reattach" != *"--early-black"* ]]
+}
+check_halt_after_hotkey() {
+  [ "$1" -eq 0 ] && called '^systemctl poweroff$'
+}
+check "selecting [A] re-attaches kiosk without --early-black" check_reattach
+check "guest later halts cleanly and powers off" check_halt_after_hotkey "$rc"
+
+# ---- 6. Lifecycle: display timeout (exit 1) -> stops guest & opens rescue ----
+mk_base_env "$T/env"
+: > "$T/calls"; rm -f "$T/guest_done" "$T/klog"
+echo stay-until-stop > "$T/xnu_mode"; echo timeout > "$T/kiosk_mode"
+rc=0; printf 'p' | run_direct "$T/env" run 2>"$T/timeout.err" || rc=$?
+check "kiosk timeout stops running guest via stop_run" grep -q 'timed out waiting for /dev/xnu-fb' "$T/timeout.err"
+check "kiosk timeout rescue [P] calls poweroff" called '^systemctl poweroff$'
+
+# ---- 7. Missing prebuilt .ko fails cleanly without calling make ----
+mk_base_env "$T/env"
+rm -f "$T/env/mods/xnu.ko"
+: > "$T/calls"
+stub make <<'EOF'
+exit 1
+EOF
+stub modinfo <<'EOF'
+exit 1
+EOF
+rc=0; printf 'p' | run_direct "$T/env" run 2>"$T/noko.err" || rc=$?
+check "missing prebuilt xnu.ko reports error to rescue menu" grep -q 'missing prebuilt xnu.ko' "$T/noko.err"
+check "missing prebuilt xnu.ko never invokes make at boot" not called '^make '
+
+# ---- 8. Installer (install, GRUB memmap escaping, boot-once, remove) ----
+sandbox_repo tools/direct docs/x86_64-direct-boot-plan.md
+mkdir -p "$T/repo/fki-ko" "$T/repo/xnu-ko" "$T/repo/build/macos26-intel" "$T/repo/build/tools" \
+         "$T/repo/gpu/xnu-m2v-remote" "$T/repo/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/target/release" \
+         "$T/inst"/{libexec,etc,systemd,nm/conf.d,grub.d,boot/grub,fw,mods,var,proc,sys/class/drm/renderD128/device}
+printf '0x8086\n' > "$T/inst/sys/class/drm/renderD128/device/vendor"
+: > "$T/repo/fki-ko/fki.ko"
+: > "$T/repo/xnu-ko/xnu.ko"
+: > "$T/repo/build/macos26-intel/kc-x86_64.bin"
+: > "$T/repo/build/macos26-intel/macos26-os.tc"
+: > "$T/repo/build/macos26-intel/macos26-root.apfs"
+printf '#!/bin/bash\nexit 0\n' > "$T/repo/build/tools/xnu-drm-kiosk"
+printf '#!/bin/bash\nexit 0\n' > "$T/repo/build/tools/xnu-audiod"
+printf '#!/bin/bash\nexit 0\n' > "$T/repo/build/tools/xnu-extdisk"
+printf '#!/bin/bash\nexit 0\n' > "$T/repo/gpu/xnu-m2v-remote/xm2v-relay"
+printf '#!/bin/bash\nexit 0\n' > "$T/repo/gpu/xnu-m2v-remote/xm2v-server"
+: > "$T/repo/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/target/release/libxnu_m2v.so"
+chmod +x "$T/repo/build/tools/"* "$T/repo/gpu/xnu-m2v-remote/xm2v-"*
+printf 'MemTotal:        7966720 kB\n' > "$T/inst/proc/meminfo"
+cat > "$T/inst/proc/iomem" <<'IOMEM'
+00100000-79aaffff : System RAM
+100000000-27dffffff : System RAM
+IOMEM
+printf 'dbus.service\nNetworkManager.service\nssh.service\n' > "$T/enabled_svcs"
+
+stub findmnt <<'EOF'
+echo "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+EOF
+stub update-grub <<'EOF'
+# Execute generated 43_xnulinux_direct with a minimal grub-mkconfig_lib stand-in
+if [ -x "$T/inst/grub.d/43_xnulinux_direct" ]; then
+  sed "s|/usr/share/grub/grub-mkconfig_lib|$T/fake_grub_lib|" "$T/inst/grub.d/43_xnulinux_direct" > "$T/run_43.sh"
+  sh "$T/run_43.sh" > "$T/inst/boot/grub/grub.cfg"
+else
+  : > "$T/inst/boot/grub/grub.cfg"
+fi
+EOF
+cat > "$T/fake_grub_lib" <<'EOF'
+grub_probe="$T/bin/grub-probe"
+make_system_path_relative_to_its_root() { echo "$1"; }
+prepare_grub_to_access_device() { echo "search --set=root aaaa"; }
+EOF
+stub grub-probe <<'EOF'
+echo "/dev/sda2"
+EOF
+
+run_install() {
+  NO_SUDO=1 \
+  SKIP_MODULE_BUILD=1 \
+  SKIP_TOOL_BUILD=1 \
+  INSTALL_DKMS=0 \
+  KVER="6.12.111-test" \
+  LIBEXEC_DIR="$T/inst/libexec" \
+  DIRECT_CONF="$T/inst/etc/xnulinux-direct.conf" \
+  SYSTEMD_DIR="$T/inst/systemd" \
+  NM_CONF_DIR="$T/inst/nm/conf.d" \
+  GRUB_DIR="$T/inst/grub.d" \
+  GRUB_CFG="$T/inst/boot/grub/grub.cfg" \
+  GRUB_ENV="$T/inst/boot/grub/grubenv" \
+  FIRMWARE_DIR="$T/inst/fw" \
+  MOD_INSTALL_DIR="$T/inst/mods" \
+  VAR_DIR="$T/inst/var" \
+  PROC_ROOT="$T/inst/proc" \
+  SYSFS_ROOT="$T/inst/sys" \
+  bash "$T/repo/scripts/x86-direct-install.sh" "$@"
+}
+
+: > "$T/calls"
+run_install install >/dev/null
+check "installer copies prebuilt fki.ko and xnu.ko" bash -c 'test -f "$T/inst/mods/fki.ko" && test -f "$T/inst/mods/xnu.ko"'
+check "installer copies xm2v-server and co-located libxnu_m2v.so" bash -c 'test -x "$T/inst/libexec/xm2v-server" && test -f "$T/inst/libexec/libxnu_m2v.so"'
+check "installer wires enabled network/ssh services only" bash -c '
+  test -L "$T/inst/systemd/xnulinux-direct.target.wants/NetworkManager.service" &&
+  test -L "$T/inst/systemd/xnulinux-direct.target.wants/ssh.service" &&
+  test ! -e "$T/inst/systemd/xnulinux-direct.target.wants/systemd-networkd.service"
+'
+check "direct target enables user-sessions (clears nologin) and tty2 fallback" bash -c '
+  grep -qF "systemd-user-sessions.service" "$T/inst/systemd/xnulinux-direct.target" &&
+  grep -qF "getty@tty2.service" "$T/inst/systemd/xnulinux-direct.target"
+'
+check "installer configures NetworkManager to leave xnu0 unmanaged" grep -qF "unmanaged-devices=interface-name:xnu0" "$T/inst/nm/conf.d/99-xnulinux-unmanaged.conf"
+check "generated GRUB entry boots xnulinux-direct.target with no5lvl" bash -c '
+  grep -qF "systemd.unit=xnulinux-direct.target" "$T/inst/boot/grub/grub.cfg" &&
+  grep -qF "no5lvl" "$T/inst/boot/grub/grub.cfg"
+'
+check "CARVE_MB=auto on 8 GiB iGPU embeds literal \$ 5632M static carve-out" grep -qF "'memmap=5632M\$0x104000000'" "$T/inst/boot/grub/grub.cfg"
+
+# Re-running install while booted inside an active memmap= carve-out reclaims it
+printf 'BOOT_IMAGE=/vmlinuz quiet no5lvl memmap=5120M$0x120000000\n' > "$T/inst/proc/cmdline"
+printf 'MemTotal:        2846376 kB\n' > "$T/inst/proc/meminfo"
+cat > "$T/inst/proc/iomem" <<'IOMEM'
+00100000-79aaffff : System RAM
+100000000-11fffffff : System RAM
+120000000-25fffffff : Reserved
+260000000-27dffffff : System RAM
+IOMEM
+run_install install >/dev/null
+check "CARVE_MB=auto while booted with active memmap= reclaims and picks 5632M" grep -qF "'memmap=5632M\$0x104000000'" "$T/inst/boot/grub/grub.cfg"
+rm -f "$T/inst/proc/cmdline"
+
+# 32 GiB + discrete GPU reserves <= 2.5 GiB for desktopless Linux (~29 GiB for XNU)
+printf 'MemTotal:       32768000 kB\n' > "$T/inst/proc/meminfo"
+cat > "$T/inst/proc/iomem" <<'IOMEM'
+00100000-7fffffff : System RAM
+100000000-87fffffff : System RAM
+IOMEM
+printf '0x10de\n' > "$T/inst/sys/class/drm/renderD128/device/vendor"
+run_install install >/dev/null
+check "CARVE_MB=auto on 32 GiB dGPU embeds 29440M (~29 GiB) static carve-out" grep -qF "'memmap=29440M\$0x140000000'" "$T/inst/boot/grub/grub.cfg"
+
+: > "$T/calls"
+run_install boot-once >/dev/null
+check "boot-once arms xnulinux-direct-6.12.111-test via grub-reboot" called '^grub-reboot xnulinux-direct-6\.12\.111-test$'
+
+run_install remove >/dev/null
+check "remove deletes GRUB entry, systemd units, NM rule, libexec, and modules" bash -c '
+  test ! -e "$T/inst/grub.d/43_xnulinux_direct" &&
+  test ! -e "$T/inst/systemd/xnulinux-direct.target" &&
+  test ! -e "$T/inst/nm/conf.d/99-xnulinux-unmanaged.conf" &&
+  test ! -e "$T/inst/libexec" &&
+  test ! -e "$T/inst/mods"
+'
+check "remove preserves user /etc/xnulinux-direct.conf" test -f "$T/inst/etc/xnulinux-direct.conf"
+
+finish
