@@ -903,4 +903,28 @@ bool xm2v_shared_event_notify(const Xm2vSharedEvent *ev, uint64_t value, Xm2vSha
     return true;
 }
 
+/* ---- DisplayPipe DMA-BUF direct scanout ---- */
+
+bool xm2v_dmabuf_present(Xm2vDevice *dev, Xm2vTexture *tex, uint32_t surface_id,
+                         uint32_t width, uint32_t height, uint64_t pixel_format) {
+    if (!dev || !tex || !surface_id || !width || !height) return false;
+    xr_lock();
+    if (xr_dead) { xr_unlock(); return false; }
+    uint8_t *m = xr_begin(OP_xm2v_dmabuf_present, xr_req()); uint64_t req = xr_cur_req;
+    m = xr_u64(m, XID(dev)); m = xr_u64(m, XID(tex)); m = xr_u64(m, surface_id);
+    m = xr_u64(m, width); m = xr_u64(m, height); m = xr_u64(m, pixel_format);
+    xr_end(m);
+    return xr_wait_u64(req) != 0;
+}
+
+void xm2v_dmabuf_release_surface(Xm2vDevice *dev, uint32_t surface_id) {
+    if (!dev || !surface_id) return;
+    xr_lock();
+    if (xr_dead) { xr_unlock(); return; }
+    uint8_t *m = xr_begin(OP_xm2v_dmabuf_release_surface, 0);
+    m = xr_u64(m, XID(dev)); m = xr_u64(m, surface_id);
+    xr_end(m);
+    xr_unlock();
+}
+
 #include "gen_client.inc"

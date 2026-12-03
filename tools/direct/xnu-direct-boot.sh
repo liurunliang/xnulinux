@@ -1048,6 +1048,11 @@ start_xnud() {
       --gpu-target "$gpu_target"
       --gpu-log "$RUN_DIR/xm2v-server.log"
     )
+    if [ "${DMABUF:-1}" = "0" ]; then
+      args+=(--dmabuf-sock none)
+    else
+      args+=(--dmabuf-sock "$RUN_DIR/xnud-dmabuf.sock")
+    fi
   elif [ "$EFF_GPU" = "remote" ]; then
     [ -n "$GPU_REMOTE" ] || { log "GPU=remote requires GPU_REMOTE"; return 1; }
     args+=(--gpu-mode remote --gpu-target "$GPU_REMOTE")

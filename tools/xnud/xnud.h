@@ -15,14 +15,16 @@
 #define XNUD_EXIT_HOTKEY 42
 
 enum xnud_ep_tag {
-	XNUD_EP_SIGNAL = 1,
-	XNUD_EP_UDEV   = 2,
-	XNUD_EP_DRM    = 3,
-	XNUD_EP_FB     = 4,
-	XNUD_EP_CTL    = 5,
-	XNUD_EP_TIMER  = 6,
-	XNUD_EP_EVDEV  = 7,
-	XNUD_EP_BUS    = 8,
+	XNUD_EP_SIGNAL        = 1,
+	XNUD_EP_UDEV          = 2,
+	XNUD_EP_DRM           = 3,
+	XNUD_EP_FB            = 4,
+	XNUD_EP_CTL           = 5,
+	XNUD_EP_TIMER         = 6,
+	XNUD_EP_EVDEV         = 7,
+	XNUD_EP_BUS           = 8,
+	XNUD_EP_DMABUF_LISTEN = 9,
+	XNUD_EP_DMABUF_CONN   = 10,
 };
 
 enum xnud_audio_backend {
@@ -89,6 +91,7 @@ struct xnud_config {
 	const char *rootfs_path;
 
 	const char *ctl_sock_path;
+	const char *dmabuf_sock_path;
 	const char *ready_file_path;
 };
 
@@ -138,6 +141,7 @@ struct xnud_input *xnud_input_create(int epfd, uint32_t scr_w, uint32_t scr_h,
 void xnud_input_destroy(struct xnud_input *in);
 void xnud_input_open_sink(struct xnud_input *in, const char *input_path);
 void xnud_input_set_screen_size(struct xnud_input *in, uint32_t w, uint32_t h);
+void xnud_input_set_multi_display(struct xnud_input *in, bool multi);
 void xnud_input_scan(struct xnud_input *in);
 void xnud_input_suspend(struct xnud_input *in);
 void xnud_input_resume(struct xnud_input *in);
@@ -159,19 +163,31 @@ uint32_t xnud_drm_width(const struct xnud_drm *drm);
 uint32_t xnud_drm_height(const struct xnud_drm *drm);
 bool xnud_drm_fb_ready(const struct xnud_drm *drm);
 bool xnud_drm_pipe_driven(const struct xnud_drm *drm);
+bool xnud_drm_needs_secondary_poll(const struct xnud_drm *drm);
 bool xnud_drm_is_suspended(const struct xnud_drm *drm);
 uint64_t xnud_drm_frame_interval_ms(const struct xnud_drm *drm);
 /* Returns: 0 = ok/waiting, 1 = fb just became ready, -1 = timed out */
 int xnud_drm_try_open_fb(struct xnud_drm *drm, uint64_t now);
 void xnud_drm_on_drm_fd(struct xnud_drm *drm);
-/* Returns true if /dev/xnu-fb closed (guest halted). */
-bool xnud_drm_on_fb_fd(struct xnud_drm *drm, uint32_t events);
+/* Returns true if primary /dev/xnu-fb closed (guest halted). */
+bool xnud_drm_on_fb_fd(struct xnud_drm *drm, int fd, uint32_t events);
+void xnud_drm_on_dmabuf_listen(struct xnud_drm *drm);
+void xnud_drm_on_dmabuf_conn(struct xnud_drm *drm, int fd, uint32_t events);
+void xnud_drm_on_bus_event(struct xnud_drm *drm);
+void xnud_drm_push_displays(struct xnud_drm *drm);
 /* Returns true if guest FB deactivated while presenting. */
 bool xnud_drm_on_tick(struct xnud_drm *drm, uint64_t now);
 void xnud_drm_on_uevent(struct xnud_drm *drm, const struct xnud_uevent *ev);
 void xnud_drm_suspend(struct xnud_drm *drm);
 bool xnud_drm_resume(struct xnud_drm *drm);
+int xnud_drm_screenshot_ppm(struct xnud_drm *drm, uint32_t unit, const char *path,
+			    char *errbuf, size_t errcap);
 void xnud_drm_format_status(const struct xnud_drm *drm, char *buf, size_t cap);
+
+/* Pure helpers (tested directly by test_xnud.c). */
+int xnud_drm_connector_priority(uint32_t conn_type);
+bool xnud_drm_dmabuf_can_reap(uint32_t fb_id, const uint32_t *active_fbs,
+			      const uint32_t *pending_fbs, size_t n_outputs);
 
 /* ---- xnud_audio.c ---- */
 struct xnud_audio;

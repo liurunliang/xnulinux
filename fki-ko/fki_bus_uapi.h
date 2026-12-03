@@ -21,10 +21,12 @@
 #define FKI_BUS_UAPI_MAX_DEVS    32U
 #define FKI_BUS_UAPI_EXTDISKS    8U
 #define FKI_BUS_UAPI_SHM_SLOTS   8U
+#define FKI_BUS_UAPI_DISPLAYS    4U
 
 /* Host-side wakeup bits reported by FKI_BUS_GET_INFO / poll(/dev/fki-bus). */
 #define FKI_BUS_HOST_EV_BACKLIGHT (1U << 0)
 #define FKI_BUS_HOST_EV_EXTDISK   (1U << 1)
+#define FKI_BUS_HOST_EV_DISPLAY   (1U << 2)
 
 /* SHM slot flags. */
 #define FKI_SHM_FLAG_ACTIVE       (1U << 0)
@@ -32,8 +34,18 @@
 
 /* Slot IDs (match enum fki_shm_slot in fki.h). */
 #define FKI_BUS_SHM_FB            0U
+#define FKI_BUS_SHM_FB0           0U
 #define FKI_BUS_SHM_AUDIO         1U
 #define FKI_BUS_SHM_CLIP          2U
+#define FKI_BUS_SHM_FB1           3U
+#define FKI_BUS_SHM_FB2           4U
+#define FKI_BUS_SHM_FB3           5U
+#define FKI_BUS_SHM_FB_UNIT(u)    ((u) == 0U ? FKI_BUS_SHM_FB0 : (FKI_BUS_SHM_FB1 + ((u) - 1U)))
+
+/* Display flags (match FKI_DISPLAY_FLAG_* in fki.h). */
+#define FKI_BUS_DISPLAY_FLAG_BUILTIN (1U << 0)
+#define FKI_BUS_DISPLAY_FLAG_HIDPI   (1U << 1)
+#define FKI_BUS_DISPLAY_FLAG_DMABUF  (1U << 2)
 
 struct fki_bus_uapi_info {
 	__u32 version;
@@ -131,17 +143,49 @@ struct fki_bus_uapi_input {
 	__u32 written;    /* out: records accepted */
 };
 
-#define FKI_BUS_GET_INFO           _IOR('B', 1, struct fki_bus_uapi_info)
-#define FKI_BUS_DEV_LIST           _IOWR('B', 2, struct fki_bus_uapi_dev_list)
-#define FKI_BUS_DEV_SET            _IOW('B', 3, struct fki_bus_uapi_dev)
-#define FKI_BUS_POWER_SET          _IOW('B', 4, struct fki_bus_uapi_power)
-#define FKI_BUS_BACKLIGHT_SET      _IOW('B', 5, struct fki_bus_uapi_backlight)
-#define FKI_BUS_BACKLIGHT_TAKE_REQ _IOR('B', 6, struct fki_bus_uapi_backlight_req)
-#define FKI_BUS_EXTDISK_ATTACH     _IOWR('B', 7, struct fki_bus_uapi_extdisk_attach)
-#define FKI_BUS_EXTDISK_DETACH     _IOW('B', 8, __u32)
-#define FKI_BUS_EXTDISK_STATUS     _IOWR('B', 9, struct fki_bus_uapi_extdisk_status)
-#define FKI_BUS_SHM_INFO           _IOWR('B', 10, struct fki_bus_uapi_shm_info)
-#define FKI_BUS_BIND_SHM           _IOW('B', 11, __u32)
-#define FKI_BUS_INPUT_WRITE        _IOWR('B', 12, struct fki_bus_uapi_input)
+struct fki_bus_uapi_display {
+	__u32 unit;       /* 0..3 */
+	__u32 connected;  /* 0/1 */
+	__u32 width;
+	__u32 height;
+	__u32 refresh_hz;
+	__u32 mm_width;
+	__u32 mm_height;
+	__u32 flags;      /* FKI_BUS_DISPLAY_FLAG_* */
+	__u32 generation; /* out (ignored on set) */
+	__u32 reserved;
+};
+
+struct fki_bus_uapi_dmabuf_state {
+	__u32 surface_id; /* 0 with present=0 clears entire table */
+	__u32 present;    /* 1 = ready in DRM, 0 = unregistered */
+	__u32 width;
+	__u32 height;
+};
+
+struct fki_bus_uapi_display_present {
+	__u32 pending_mask;                  /* bitmask of units 0..3 with new present */
+	__u32 reserved;
+	__u32 surf_id[FKI_BUS_UAPI_DISPLAYS];
+	__u32 width[FKI_BUS_UAPI_DISPLAYS];
+	__u32 height[FKI_BUS_UAPI_DISPLAYS];
+	__u64 seq[FKI_BUS_UAPI_DISPLAYS];
+};
+
+#define FKI_BUS_GET_INFO             _IOR('B', 1, struct fki_bus_uapi_info)
+#define FKI_BUS_DEV_LIST             _IOWR('B', 2, struct fki_bus_uapi_dev_list)
+#define FKI_BUS_DEV_SET              _IOW('B', 3, struct fki_bus_uapi_dev)
+#define FKI_BUS_POWER_SET            _IOW('B', 4, struct fki_bus_uapi_power)
+#define FKI_BUS_BACKLIGHT_SET        _IOW('B', 5, struct fki_bus_uapi_backlight)
+#define FKI_BUS_BACKLIGHT_TAKE_REQ   _IOR('B', 6, struct fki_bus_uapi_backlight_req)
+#define FKI_BUS_EXTDISK_ATTACH       _IOWR('B', 7, struct fki_bus_uapi_extdisk_attach)
+#define FKI_BUS_EXTDISK_DETACH       _IOW('B', 8, __u32)
+#define FKI_BUS_EXTDISK_STATUS       _IOWR('B', 9, struct fki_bus_uapi_extdisk_status)
+#define FKI_BUS_SHM_INFO             _IOWR('B', 10, struct fki_bus_uapi_shm_info)
+#define FKI_BUS_BIND_SHM             _IOW('B', 11, __u32)
+#define FKI_BUS_INPUT_WRITE          _IOWR('B', 12, struct fki_bus_uapi_input)
+#define FKI_BUS_DISPLAY_SET          _IOW('B', 13, struct fki_bus_uapi_display)
+#define FKI_BUS_DMABUF_STATE         _IOW('B', 14, struct fki_bus_uapi_dmabuf_state)
+#define FKI_BUS_DISPLAY_TAKE_PRESENT _IOR('B', 15, struct fki_bus_uapi_display_present)
 
 #endif /* _FKI_BUS_UAPI_H */

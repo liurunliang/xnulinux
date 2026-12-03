@@ -136,6 +136,12 @@ void fki_shm_unregister(unsigned int slot)
 }
 EXPORT_SYMBOL(fki_shm_unregister);
 
+static inline int shm_slot_is_fb(unsigned int slot)
+{
+	return slot == FKI_SHM_FB0 ||
+	       (slot >= FKI_SHM_FB1 && slot < FKI_SHM_FB1 + (FKI_MAX_DISPLAYS - 1U));
+}
+
 void fki_shm_notify(unsigned int slot, fki_u64 arg0, fki_u64 arg1)
 {
 	struct fki_shm_slot_st *s;
@@ -148,7 +154,7 @@ void fki_shm_notify(unsigned int slot, fki_u64 arg0, fki_u64 arg1)
 	spin_lock_irqsave(&s->lock, flags);
 	if (s->flags & FKI_SHM_FLAG_ACTIVE) {
 		s->flags |= FKI_SHM_FLAG_NOTIFIED;
-		if (slot == FKI_SHM_FB && arg0 != 0) {
+		if (shm_slot_is_fb(slot) && arg0 != 0) {
 			u32 w = (u32)(arg0 >> 32);
 			u32 h = (u32)(arg0 & 0xffffffffU);
 			u32 stride = (u32)(arg1 & 0xffffffffU);
@@ -158,7 +164,7 @@ void fki_shm_notify(unsigned int slot, fki_u64 arg0, fki_u64 arg1)
 				if (stride)
 					s->meta1 = ((fki_u64)stride << 32) | (s->meta1 & 0xffffffffULL);
 			}
-		} else if (slot != FKI_SHM_FB && (arg0 || arg1)) {
+		} else if (!shm_slot_is_fb(slot) && (arg0 || arg1)) {
 			s->meta0 = arg0;
 			s->meta1 = arg1;
 		}

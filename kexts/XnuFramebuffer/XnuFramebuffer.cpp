@@ -8,6 +8,7 @@
 // CoreGraphics / SkyLight / userspace IOKit clients can map and render directly
 // into the host-visible framebuffer with zero copies.
 
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -20,6 +21,9 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/graphics/IODisplay.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSerialize.h>
 #include <linux64/linux64_abi.h>
 #include <pexpert/pexpert.h>
@@ -39,9 +43,17 @@ uint32_t ioSurfacePixelFormat(const IOSurface *) __asm("__ZNK9IOSurface14getPixe
 IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
 
 extern "C" {
+typedef void (*linux64_event_handler_t)(unsigned int events, void *arg);
+int linux64_event_register(unsigned int bit, linux64_event_handler_t handler, void *arg);
+void linux64_event_unregister(unsigned int bit);
 void linux64_shm_notify(uint32_t slot, uint64_t arg0, uint64_t arg1);
+int linux64_shm_register(uint32_t slot, uint64_t gpa, uint64_t size, uint64_t meta0, uint64_t meta1);
+void linux64_shm_unregister(uint32_t slot);
 int linux64_bus_backlight_get(struct linux64_bus_backlight *out);
 int linux64_bus_backlight_set(uint32_t val, uint32_t max_scale);
+int linux64_bus_display_get(uint32_t unit, struct linux64_bus_display *out);
+int linux64_bus_display_present(uint32_t unit, uint32_t width, uint32_t height,
+                                uint32_t surf_id, uint32_t stride);
 }
 
 namespace {
@@ -50,6 +62,8 @@ constexpr IODisplayModeID kXnuModeID = 1;
 constexpr uint32_t kDefaultRefreshHz = 60;
 constexpr uint32_t kDefaultClearBGRA = 0xff1a1d24U;
 constexpr uint32_t kMaxModes = 12;
+constexpr uint32_t kMaxDisplays = LINUX64_MAX_DISPLAYS;
+constexpr uint32_t kMaxDisplaySurfaces = 16;
 
 struct HostBacklightInfo {
   uint32_t present;
@@ -86,9 +100,11 @@ struct XnuDisplayMode {
   UInt32 flags;
 };
 
-void notifyHostFramebuffer(uint32_t w, uint32_t h, uint32_t stride)
+void notifyHostFramebuffer(uint32_t unit, uint32_t w, uint32_t h, uint32_t stride)
 {
-  linux64_shm_notify(LINUX64_SHM_FB,
+  if (unit >= kMaxDisplays)
+    return;
+  linux64_shm_notify(LINUX64_SHM_FB_UNIT(unit),
                      (static_cast<uint64_t>(w) << 32) | static_cast<uint64_t>(h),
                      static_cast<uint64_t>(stride));
 }
@@ -157,7 +173,7 @@ void buildDisplayIdExt(uint8_t ext[128], uint32_t w, uint32_t h, uint32_t hz)
   ext[127] = static_cast<uint8_t>(0 - sum);
 }
 
-void buildEdid13(uint8_t edid[128], uint32_t w, uint32_t h, uint32_t hz,
+void buildEdid13(uint8_t edid[128], uint32_t unit, uint32_t w, uint32_t h, uint32_t hz,
                  uint32_t hMm, uint32_t vMm, bool hidpi, bool hasExt)
 {
   memset(edid, 0, 128);
@@ -165,12 +181,12 @@ void buildEdid13(uint8_t edid[128], uint32_t w, uint32_t h, uint32_t hz,
   static const uint8_t hdr[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
   memcpy(edid, hdr, 8);
 
-  // Manufacturer "XNU" (24, 14, 21) -> DisplayVendorID-61d5, product 0x2600
+  // Manufacturer "XNU" (24, 14, 21) -> DisplayVendorID-61d5, unique product 0x2600 + unit
   edid[8] = 0x61;
   edid[9] = 0xd5;
-  edid[10] = 0x00;
+  edid[10] = static_cast<uint8_t>(unit & 0xffU);
   edid[11] = 0x26;
-  edid[12] = 0x01;
+  edid[12] = static_cast<uint8_t>(unit + 1U);
   edid[16] = 1;
   edid[17] = 36;
   // EDID version 1.3
@@ -246,16 +262,26 @@ void buildEdid13(uint8_t edid[128], uint32_t w, uint32_t h, uint32_t hz,
   };
   memcpy(edid + 72, rangeDesc, 18);
 
-  // Monitor Name descriptor (bytes 90..107)
-  static const uint8_t nameNormal[18] = {
+  // Monitor Name descriptor (bytes 90..107), distinct per display unit.
+  uint8_t nameDesc[18] = {
     0x00, 0x00, 0x00, 0xfc, 0x00,
     'x', 'n', 'u', 'l', 'i', 'n', 'u', 'x', ' ', 'F', 'B', '\n', ' '
   };
-  static const uint8_t nameRetina[18] = {
-    0x00, 0x00, 0x00, 0xfc, 0x00,
-    'X', 'n', 'u', 'R', 'e', 't', 'i', 'n', 'a', ' ', 'F', 'B', '\n'
-  };
-  memcpy(edid + 90, hidpi ? nameRetina : nameNormal, 18);
+  if (unit > 0) {
+    static const uint8_t extTmpl[18] = {
+      0x00, 0x00, 0x00, 0xfc, 0x00,
+      'X', 'n', 'u', 'D', 'i', 's', 'p', 'l', 'a', 'y', ' ', '2', '\n'
+    };
+    memcpy(nameDesc, extTmpl, 18);
+    nameDesc[16] = static_cast<uint8_t>('1' + (unit % 9));
+  } else if (hidpi) {
+    static const uint8_t nameRetina[18] = {
+      0x00, 0x00, 0x00, 0xfc, 0x00,
+      'X', 'n', 'u', 'R', 'e', 't', 'i', 'n', 'a', ' ', 'F', 'B', '\n'
+    };
+    memcpy(nameDesc, nameRetina, 18);
+  }
+  memcpy(edid + 90, nameDesc, 18);
 
   // Dummy descriptor (bytes 108..125)
   edid[111] = 0x10;
@@ -305,6 +331,8 @@ public:
 };
 
 OSDefineMetaClassAndStructors(XnuDisplayNub, IOService)
+
+static XnuDisplayNub *gXnuDisplayNub = nullptr;
 
 bool XnuDisplayNub::start(IOService *provider)
 {
@@ -363,6 +391,8 @@ bool XnuDisplayNub::start(IOService *provider)
     setProperty("VRAM,totalsize", &vramBytes, sizeof(vramBytes));
     setProperty("VRAM,totalMB", static_cast<uint64_t>(gpuVramMb), 32);
   }
+  setProperty("XnuDisplayDirect", kOSBooleanFalse);
+  gXnuDisplayNub = this;
   registerService();
 
   // Publish XnuAGDC (AppleGraphicsDeviceControl) as the child of XnuDisplayNub
@@ -389,17 +419,80 @@ bool XnuDisplayNub::start(IOService *provider)
   return true;
 }
 
+// Dedicated per-pipe provider nub under XnuAGDC so up to kMaxDisplays (4)
+// XnuIntelFramebuffer instances can each open their provider exclusively.
+class XnuDisplayPipeNub : public IOService {
+  OSDeclareDefaultStructors(XnuDisplayPipeNub)
+};
+
+OSDefineMetaClassAndStructors(XnuDisplayPipeNub, IOService)
+
 class XnuIntelFramebuffer;
 // Named XnuIntelFramebuffer so CoreDisplay's GetSystemGPUVendors substring check
 // for "Intel" enables both IsIOPEnabled=1 and IsMetalUsed=1 on x86_64.
-static XnuIntelFramebuffer *gXnuFramebuffer = nullptr;
+static XnuIntelFramebuffer *gXnuFramebuffers[kMaxDisplays] = {};
 static IOLock *gFbLock = nullptr;
+static uint32_t gDisplaySurfIDs[kMaxDisplaySurfaces] = {};
+static uint32_t gDisplaySurfNext = 0;
+static uint32_t gDisplaySurfCount = 0;
+static uint32_t gDisplayDirectMask = 0;
+
+static void syncDisplayNubDirectProp()
+{
+  if (!gXnuDisplayNub)
+    return;
+  gXnuDisplayNub->setProperty("XnuDisplayDirect",
+                              gDisplayDirectMask ? kOSBooleanTrue : kOSBooleanFalse);
+}
+
+static void recordDisplaySurface(uint32_t surfID)
+{
+  if (!surfID || !gFbLock)
+    return;
+  bool added = false;
+  uint32_t snap[kMaxDisplaySurfaces] = {};
+  uint32_t count = 0;
+  IOLockLock(gFbLock);
+  bool found = false;
+  for (uint32_t i = 0; i < gDisplaySurfCount; i++) {
+    if (gDisplaySurfIDs[i] == surfID) {
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    if (gDisplaySurfCount < kMaxDisplaySurfaces) {
+      gDisplaySurfIDs[gDisplaySurfCount++] = surfID;
+    } else {
+      gDisplaySurfIDs[gDisplaySurfNext % kMaxDisplaySurfaces] = surfID;
+      gDisplaySurfNext++;
+    }
+    count = gDisplaySurfCount;
+    memcpy(snap, gDisplaySurfIDs, count * sizeof(uint32_t));
+    added = true;
+  }
+  IOLockUnlock(gFbLock);
+  if (added && gXnuDisplayNub) {
+    if (OSData *d = OSData::withBytes(snap, count * sizeof(uint32_t))) {
+      gXnuDisplayNub->setProperty("XnuDisplaySurfaces", d);
+      d->release();
+    }
+  }
+}
 
 class XnuIntelFramebuffer : public IOFramebuffer {
   OSDeclareDefaultStructors(XnuIntelFramebuffer)
 
   using super = IOFramebuffer;
 
+  uint32_t fUnit = 0;
+  bool fConnected = false;
+  bool fBuiltin = true;
+  bool fDirectScanout = false;
+  uint32_t fHostDispGen = 0;
+
+  IOBufferMemoryDescriptor *fDynBuf = nullptr;
+  bool fDynShmRegistered = false;
   IODeviceMemory *fVram = nullptr;
   IOMemoryMap *fVramMap = nullptr;
   uint8_t *fVramPtr = nullptr;
@@ -423,6 +516,7 @@ class XnuIntelFramebuffer : public IOFramebuffer {
   uint8_t fEdid[128] = {};
   uint8_t fEdidExt[128] = {};
   uint64_t fPipeFrames = 0;
+  uint64_t fDirectFrames = 0;
 
   static constexpr uint32_t kMaxSurfaceMaps = 4;
   struct SurfaceMap {
@@ -443,15 +537,22 @@ class XnuIntelFramebuffer : public IOFramebuffer {
   static void vblTimerFired(OSObject *owner, IOTimerEventSource *sender);
   void handleVblTick(IOTimerEventSource *sender);
   void buildModeTable();
+  void rebuildEdidAndModes();
+  bool ensureSecondaryVram(IOByteCount needBytes, bool registerShm);
+  void releaseSecondaryVram();
   const XnuDisplayMode *findMode(IODisplayModeID displayMode) const;
   const uint8_t *mapSurfaceLocked(IOSurface *surf, IOMemoryDescriptor *md);
 
 public:
+  uint32_t unit() const { return fUnit; }
+  bool isConnected() const { return fConnected; }
   UInt32 width() const { return fWidth; }
   UInt32 height() const { return fHeight; }
   UInt32 refreshHz() const { return fRefreshHz; }
   UInt32 vblPeriodUs() const { return fVblPeriodUs; }
+  bool presentIOSurface(IOSurface *surf, uint32_t surfID, bool forceLog = false);
   bool blitIOSurface(IOSurface *surf, bool forceLog = false);
+  void applyHostDisplay(const struct linux64_bus_display &d);
   void releaseSurfaceMaps();
 
   bool start(IOService *provider) override;
@@ -595,12 +696,23 @@ bool XnuIntelFramebuffer::start(IOService *provider)
   if (!provider)
     return false;
 
+  fUnit = 0;
+  if (OSNumber *un = OSDynamicCast(OSNumber, provider->getProperty("XnuDisplayUnit"))) {
+    uint32_t u = un->unsigned32BitValue();
+    if (u >= kMaxDisplays)
+      return false;
+    fUnit = u;
+  }
+
   // CoreDisplay / WindowServer requires IOFBDependentID & IOFBDependentIndex
   // (matching AppleVirtualGraphics / AppleBochVGAFB) to bind an IOFramebuffer,
   // and IOAccelTypes / IOAccelIndex / IOAccelRevision for IOAccelFindAccelerator()
   // to associate our XnuCpuMetalAccelerator with this display for Metal compositing.
-  setProperty("IOFBDependentID", static_cast<uint64_t>(provider->getRegistryEntryID()), 64);
-  setProperty("IOFBDependentIndex", static_cast<uint64_t>(0), 32);
+  IOService *depParent = provider->getProvider();
+  setProperty("IOFBDependentID",
+              static_cast<uint64_t>((depParent ? depParent : provider)->getRegistryEntryID()), 64);
+  setProperty("IOFBDependentIndex", static_cast<uint64_t>(fUnit), 32);
+  setProperty("XnuDisplayUnit", static_cast<uint64_t>(fUnit), 32);
   setProperty("IOAccelTypes", "IOService:/IOResources/XnuDisplayNub/XnuAGDC/XnuCpuMetalAccelerator");
   setProperty("IOAccelIndex", static_cast<uint64_t>(0), 32);
   setProperty("IOAccelRevision", static_cast<uint64_t>(2), 32);
@@ -616,9 +728,17 @@ bool XnuIntelFramebuffer::start(IOService *provider)
     gFbLock = IOLockAlloc();
   if (gFbLock) {
     IOLockLock(gFbLock);
-    gXnuFramebuffer = this;
+    gXnuFramebuffers[fUnit] = this;
+    if (fDirectScanout)
+      gDisplayDirectMask |= (1U << fUnit);
     IOLockUnlock(gFbLock);
   }
+  struct linux64_bus_display hostDisp;
+  memset(&hostDisp, 0, sizeof(hostDisp));
+  if (linux64_bus_display_get(fUnit, &hostDisp) == 0 && hostDisp.generation != 0)
+    applyHostDisplay(hostDisp);
+  else
+    syncDisplayNubDirectProp();
   registerService();
   return true;
 }
@@ -667,6 +787,32 @@ void XnuIntelFramebuffer::releaseSurfaceMaps()
     reinterpret_cast<OSObject *>(entry.surface)->release();
     entry = {};
   }
+}
+
+bool XnuIntelFramebuffer::presentIOSurface(IOSurface *surf, uint32_t surfID, bool forceLog)
+{
+  if (!surf || !fConnected || !fWidth || !fHeight)
+    return false;
+  if (fDirectScanout && surfID != 0) {
+    uint32_t sw = static_cast<uint32_t>(ioSurfaceWidth(surf));
+    uint32_t sh = static_cast<uint32_t>(ioSurfaceHeight(surf));
+    uint32_t sbpr = static_cast<uint32_t>(ioSurfaceBytesPerRow(surf));
+    if (sw && sh && linux64_bus_display_present(fUnit, sw, sh, surfID, sbpr) > 0) {
+      if (fDirectFrames == 0 || forceLog) {
+        IOLog("XnuFramebuffer[%u]: DisplayPipe DMA-BUF zero-copy active (surf=0x%x %ux%u)\n",
+              static_cast<unsigned>(fUnit), static_cast<unsigned>(surfID),
+              static_cast<unsigned>(sw), static_cast<unsigned>(sh));
+      }
+      fDirectFrames++;
+      fPipeFrames++;
+      if (fDirectFrames == 1 || forceLog || (fDirectFrames & 0x3f) == 0) {
+        setProperty("XnuDirectFrames", fDirectFrames, 64);
+        setProperty("XnuPipeFrames", fPipeFrames, 64);
+      }
+      return true;
+    }
+  }
+  return blitIOSurface(surf, forceLog);
 }
 
 bool XnuIntelFramebuffer::blitIOSurface(IOSurface *surf, bool forceLog)
@@ -763,11 +909,12 @@ bool XnuIntelFramebuffer::blitIOSurface(IOSurface *surf, bool forceLog)
     md->complete(kIODirectionOut);
   }
 
-  // Wake Linux /dev/xnu-fb DRM/KMS readers immediately after frame commit.
-  notifyHostFramebuffer(fWidth, fHeight, fRowBytes);
+  // Wake Linux /dev/fki-bus (and /dev/xnu-fb alias) DRM/KMS readers immediately after frame commit.
+  notifyHostFramebuffer(fUnit, fWidth, fHeight, fRowBytes);
 
   if (fPipeFrames == 0 || forceLog) {
-    IOLog("XnuFramebuffer: DisplayPipe frame #%llu blitted (%llux%llu -> %ux%u bpr=%llu fmt=0x%x)\n",
+    IOLog("XnuFramebuffer[%u]: DisplayPipe frame #%llu blitted (%llux%llu -> %ux%u bpr=%llu fmt=0x%x)\n",
+          static_cast<unsigned>(fUnit),
           static_cast<unsigned long long>(fPipeFrames + 1),
           static_cast<unsigned long long>(sw), static_cast<unsigned long long>(sh),
           static_cast<unsigned>(fWidth), static_cast<unsigned>(fHeight),
@@ -782,10 +929,248 @@ bool XnuIntelFramebuffer::blitIOSurface(IOSurface *surf, bool forceLog)
   return true;
 }
 
+void XnuIntelFramebuffer::rebuildEdidAndModes()
+{
+  uint64_t pclkHz = static_cast<uint64_t>(fNativeWidth + 160) * (fNativeHeight + 30) * fRefreshHz;
+  fHasEdidExt = (fNativeWidth > 4095 || fNativeHeight > 4095 || ((pclkHz + 5000ULL) / 10000ULL) > 0xffffULL);
+  buildEdid13(fEdid, fUnit, fNativeWidth, fNativeHeight, fRefreshHz, fPhysMmW, fPhysMmH, fHiDpi, fHasEdidExt);
+  if (fHasEdidExt)
+    buildDisplayIdExt(fEdidExt, fNativeWidth, fNativeHeight, fRefreshHz);
+  buildModeTable();
+  fCurrentMode = kXnuModeID;
+  setProperty("IOFBMemorySize", static_cast<uint64_t>(fVramSize), 64);
+  setProperty("IOFBWidth", static_cast<uint64_t>(fWidth), 32);
+  setProperty("IOFBHeight", static_cast<uint64_t>(fHeight), 32);
+  setProperty("XnuRefreshHz", static_cast<uint64_t>(fRefreshHz), 32);
+  setProperty("XnuHiDPI", fHiDpi ? kOSBooleanTrue : kOSBooleanFalse);
+}
+
+void XnuIntelFramebuffer::releaseSecondaryVram()
+{
+  if (fUnit == 0)
+    return;
+  if (fDynShmRegistered) {
+    linux64_shm_unregister(LINUX64_SHM_FB_UNIT(fUnit));
+    fDynShmRegistered = false;
+  }
+  fVramPtr = nullptr;
+  if (fVramMap) {
+    fVramMap->release();
+    fVramMap = nullptr;
+  }
+  if (fVram) {
+    fVram->release();
+    fVram = nullptr;
+  }
+  if (fDynBuf) {
+    fDynBuf->complete();
+    fDynBuf->release();
+    fDynBuf = nullptr;
+  }
+  fPhysAddr = 0;
+  fVramSize = 0;
+}
+
+bool XnuIntelFramebuffer::ensureSecondaryVram(IOByteCount needBytes, bool registerShm)
+{
+  if (fUnit == 0)
+    return fVram != nullptr;
+  IOByteCount aligned = (needBytes + 4095ULL) & ~4095ULL;
+  if (aligned < 4096ULL)
+    aligned = 4096ULL;
+  if (fDynBuf && fVramSize >= aligned) {
+    if (registerShm && !fDynShmRegistered && fPhysAddr) {
+      uint64_t m0 = (static_cast<uint64_t>(fWidth) << 32) | fHeight;
+      uint64_t m1 = (static_cast<uint64_t>(fRowBytes) << 32) |
+                    (static_cast<uint64_t>(fHiDpi ? 2U : 1U) << 16) | (fRefreshHz & 0xffffU);
+      if (linux64_shm_register(LINUX64_SHM_FB_UNIT(fUnit), fPhysAddr, fVramSize, m0, m1) == 0)
+        fDynShmRegistered = true;
+    }
+    return true;
+  }
+
+  releaseSecondaryVram();
+  IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+      kernel_task,
+      static_cast<IOOptionBits>(kIODirectionInOut) |
+          static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+      aligned, 0ULL);
+  if (!buf)
+    return false;
+  if (buf->prepare() != kIOReturnSuccess) {
+    buf->release();
+    return false;
+  }
+  IOByteCount segLen = 0;
+  IOPhysicalAddress gpa = buf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+  if (!gpa || segLen < aligned) {
+    buf->complete();
+    buf->release();
+    return false;
+  }
+  IODeviceMemory *mem = IODeviceMemory::withRange(gpa, aligned);
+  if (!mem) {
+    buf->complete();
+    buf->release();
+    return false;
+  }
+  fDynBuf = buf;
+  fVram = mem;
+  fPhysAddr = gpa;
+  fVramSize = aligned;
+  fVramPtr = static_cast<uint8_t *>(buf->getBytesNoCopy());
+  if (fVramPtr)
+    memset(fVramPtr, 0, aligned);
+
+  if (registerShm) {
+    uint64_t m0 = (static_cast<uint64_t>(fWidth) << 32) | fHeight;
+    uint64_t m1 = (static_cast<uint64_t>(fRowBytes) << 32) |
+                  (static_cast<uint64_t>(fHiDpi ? 2U : 1U) << 16) | (fRefreshHz & 0xffffU);
+    if (linux64_shm_register(LINUX64_SHM_FB_UNIT(fUnit), fPhysAddr, fVramSize, m0, m1) == 0)
+      fDynShmRegistered = true;
+  }
+  return true;
+}
+
+void XnuIntelFramebuffer::applyHostDisplay(const struct linux64_bus_display &d)
+{
+  bool wantDirect = (d.flags & LINUX64_DISPLAY_FLAG_DMABUF) != 0;
+  bool wantConn = (d.connected != 0) && d.width >= 640 && d.height >= 480;
+  bool wantBuiltin = (d.flags & LINUX64_DISPLAY_FLAG_BUILTIN) != 0;
+  bool fireConnect = false;
+  IOFBInterruptProc connProc = nullptr;
+  OSObject *connTarget = nullptr;
+  void *connRef = nullptr;
+
+  if (gFbLock)
+    IOLockLock(gFbLock);
+
+  fDirectScanout = wantDirect;
+  if (wantDirect)
+    gDisplayDirectMask |= (1U << fUnit);
+  else
+    gDisplayDirectMask &= ~(1U << fUnit);
+
+  if (d.generation != fHostDispGen) {
+    fHostDispGen = d.generation;
+    if (fUnit > 0) {
+      fBuiltin = wantBuiltin;
+      if (wantConn) {
+        bool geomChanged = (!fConnected || d.width != fNativeWidth || d.height != fNativeHeight ||
+                            (d.refresh_hz >= 24 && d.refresh_hz <= 240 && d.refresh_hz != fRefreshHz));
+        if (geomChanged) {
+          releaseSurfaceMaps();
+          fNativeWidth = d.width;
+          fNativeHeight = d.height;
+          fWidth = d.width;
+          fHeight = d.height;
+          fRowBytes = d.width * 4U;
+          fRefreshHz = (d.refresh_hz >= 24 && d.refresh_hz <= 240) ? d.refresh_hz : kDefaultRefreshHz;
+          fVblPeriodUs = (1000000U + fRefreshHz / 2U) / fRefreshHz;
+          fHiDpi = (d.flags & LINUX64_DISPLAY_FLAG_HIDPI) != 0;
+          fPhysMmW = d.mm_width >= 100 ? d.mm_width : (fNativeWidth * 254U) / (fHiDpi ? 2200U : 960U);
+          fPhysMmH = d.mm_height >= 100 ? d.mm_height : (fNativeHeight * 254U) / (fHiDpi ? 2200U : 960U);
+          if (ensureSecondaryVram(static_cast<IOByteCount>(fRowBytes) * fHeight, true)) {
+            rebuildEdidAndModes();
+            fConnected = true;
+            fireConnect = true;
+            IOLog("XnuFramebuffer[%u]: hotplug connected %ux%u@%uHz (hidpi=%d, dmabuf=%d)\n",
+                  static_cast<unsigned>(fUnit), static_cast<unsigned>(fWidth),
+                  static_cast<unsigned>(fHeight), static_cast<unsigned>(fRefreshHz),
+                  fHiDpi ? 1 : 0, fDirectScanout ? 1 : 0);
+          } else {
+            fConnected = false;
+            IOLog("XnuFramebuffer[%u]: failed to allocate secondary VRAM for %ux%u\n",
+                  static_cast<unsigned>(fUnit), static_cast<unsigned>(fWidth),
+                  static_cast<unsigned>(fHeight));
+          }
+        }
+      } else if (fConnected) {
+        releaseSurfaceMaps();
+        fConnected = false;
+        (void)ensureSecondaryVram(4096ULL, false);
+        fireConnect = true;
+        IOLog("XnuFramebuffer[%u]: hotplug disconnected\n", static_cast<unsigned>(fUnit));
+      }
+    } else if (wantConn) {
+      fBuiltin = wantBuiltin;
+    }
+  }
+
+  if (fireConnect && fConnectIntr.enabled && fConnectIntr.proc) {
+    connProc = fConnectIntr.proc;
+    connTarget = fConnectIntr.target;
+    connRef = fConnectIntr.ref;
+  }
+  if (gFbLock)
+    IOLockUnlock(gFbLock);
+
+  syncDisplayNubDirectProp();
+  if (connProc)
+    connProc(connTarget, connRef);
+}
+
 IOReturn XnuIntelFramebuffer::enableController()
 {
   if (fVram)
     return kIOReturnSuccess;
+
+  struct linux64_bus_display hostDisp;
+  memset(&hostDisp, 0, sizeof(hostDisp));
+  bool haveHostDisp = (linux64_bus_display_get(fUnit, &hostDisp) == 0 && hostDisp.generation != 0);
+
+  if (fUnit > 0) {
+    fPowerState = 1;
+    fDirectScanout = haveHostDisp && ((hostDisp.flags & LINUX64_DISPLAY_FLAG_DMABUF) != 0);
+    fBuiltin = haveHostDisp && ((hostDisp.flags & LINUX64_DISPLAY_FLAG_BUILTIN) != 0);
+    fHostDispGen = haveHostDisp ? hostDisp.generation : 0;
+    if (haveHostDisp && hostDisp.connected && hostDisp.width >= 640 && hostDisp.height >= 480) {
+      fNativeWidth = hostDisp.width;
+      fNativeHeight = hostDisp.height;
+      fWidth = hostDisp.width;
+      fHeight = hostDisp.height;
+      fRowBytes = fWidth * 4U;
+      fRefreshHz = (hostDisp.refresh_hz >= 24 && hostDisp.refresh_hz <= 240)
+                       ? hostDisp.refresh_hz : kDefaultRefreshHz;
+      fVblPeriodUs = (1000000U + fRefreshHz / 2U) / fRefreshHz;
+      fHiDpi = (hostDisp.flags & LINUX64_DISPLAY_FLAG_HIDPI) != 0;
+      fPhysMmW = hostDisp.mm_width >= 100 ? hostDisp.mm_width : (fNativeWidth * 254U) / (fHiDpi ? 2200U : 960U);
+      fPhysMmH = hostDisp.mm_height >= 100 ? hostDisp.mm_height : (fNativeHeight * 254U) / (fHiDpi ? 2200U : 960U);
+      if (!ensureSecondaryVram(static_cast<IOByteCount>(fRowBytes) * fHeight, true))
+        return kIOReturnNoMemory;
+      fConnected = true;
+    } else {
+      fNativeWidth = 1920;
+      fNativeHeight = 1080;
+      fWidth = 1920;
+      fHeight = 1080;
+      fRowBytes = fWidth * 4U;
+      fRefreshHz = kDefaultRefreshHz;
+      fVblPeriodUs = 16667;
+      fHiDpi = false;
+      fPhysMmW = 508;
+      fPhysMmH = 286;
+      if (!ensureSecondaryVram(4096ULL, false))
+        return kIOReturnNoMemory;
+      fConnected = false;
+    }
+    rebuildEdidAndModes();
+    if (!fVblTimer) {
+      if (IOWorkLoop *wl = getWorkLoop()) {
+        fVblTimer = IOTimerEventSource::timerEventSource(this, vblTimerFired);
+        if (fVblTimer)
+          wl->addEventSource(fVblTimer);
+      }
+    }
+    if (fConnected) {
+      notifyHostFramebuffer(fUnit, fWidth, fHeight, fRowBytes);
+      IOLog("XnuFramebuffer[%u]: secondary display ready (%ux%u@%uHz, dmabuf=%d)\n",
+            static_cast<unsigned>(fUnit), static_cast<unsigned>(fWidth),
+            static_cast<unsigned>(fHeight), static_cast<unsigned>(fRefreshHz),
+            fDirectScanout ? 1 : 0);
+    }
+    return kIOReturnSuccess;
+  }
 
   PE_Video v = {};
   IOPlatformExpert *pe = getPlatform();
@@ -801,10 +1186,20 @@ IOReturn XnuIntelFramebuffer::enableController()
   fRowBytes = static_cast<UInt32>(v.v_rowBytes);
   fVramSize = ((static_cast<IOByteCount>(fRowBytes) * fHeight) + 4095ULL) & ~4095ULL;
   fPowerState = 1;
+  fConnected = true;
+  fDirectScanout = haveHostDisp && ((hostDisp.flags & LINUX64_DISPLAY_FLAG_DMABUF) != 0);
+  fBuiltin = haveHostDisp ? ((hostDisp.flags & LINUX64_DISPLAY_FLAG_BUILTIN) != 0) : true;
+  fHostDispGen = haveHostDisp ? hostDisp.generation : 0;
+  if (fDirectScanout) {
+    gDisplayDirectMask |= 1U;
+    syncDisplayNubDirectProp();
+  }
 
   uint32_t hzArg = 0;
   if (PE_parse_boot_argn("xnu_fb_hz", &hzArg, sizeof(hzArg)) && hzArg >= 24 && hzArg <= 240)
     fRefreshHz = hzArg;
+  else if (haveHostDisp && hostDisp.refresh_hz >= 24 && hostDisp.refresh_hz <= 240)
+    fRefreshHz = hostDisp.refresh_hz;
   else
     fRefreshHz = kDefaultRefreshHz;
   fVblPeriodUs = (1000000U + fRefreshHz / 2U) / fRefreshHz;
@@ -817,8 +1212,6 @@ IOReturn XnuIntelFramebuffer::enableController()
   PE_parse_boot_argn("xnu_fb_mm_w", &mmW, sizeof(mmW));
   PE_parse_boot_argn("xnu_fb_mm_h", &mmH, sizeof(mmH));
   if (fHiDpi) {
-    // Keep real physical dimensions if panel is already high-DPI (>= 150 PPI),
-    // otherwise synthesize Retina PPI (~220 DPI) so CoreDisplay exposes 2x HiDPI by default.
     bool realHighPpi = (mmW >= 100 && mmH >= 100 &&
                         (static_cast<uint64_t>(fNativeWidth) * 254ULL) / (static_cast<uint64_t>(mmW) * 10ULL) >= 150ULL);
     if (realHighPpi) {
@@ -842,13 +1235,7 @@ IOReturn XnuIntelFramebuffer::enableController()
   if (!fVram)
     return kIOReturnNoMemory;
 
-  uint64_t pclkHz = static_cast<uint64_t>(fNativeWidth + 160) * (fNativeHeight + 30) * fRefreshHz;
-  fHasEdidExt = (fNativeWidth > 4095 || fNativeHeight > 4095 || ((pclkHz + 5000ULL) / 10000ULL) > 0xffffULL);
-  buildEdid13(fEdid, fNativeWidth, fNativeHeight, fRefreshHz, fPhysMmW, fPhysMmH, fHiDpi, fHasEdidExt);
-  if (fHasEdidExt)
-    buildDisplayIdExt(fEdidExt, fNativeWidth, fNativeHeight, fRefreshHz);
-  buildModeTable();
-  fCurrentMode = kXnuModeID;
+  rebuildEdidAndModes();
 
   // Keep a persistent kernel mapping to VRAM for fast DisplayPipe IOSurface blits,
   // and clear the boot text cursor so the framebuffer starts on a clean slate.
@@ -860,12 +1247,6 @@ IOReturn XnuIntelFramebuffer::enableController()
     for (size_t i = 0; i < n; i++)
       px[i] = kDefaultClearBGRA;
   }
-
-  setProperty("IOFBMemorySize", static_cast<uint64_t>(fVramSize), 64);
-  setProperty("IOFBWidth", static_cast<uint64_t>(fWidth), 32);
-  setProperty("IOFBHeight", static_cast<uint64_t>(fHeight), 32);
-  setProperty("XnuRefreshHz", static_cast<uint64_t>(fRefreshHz), 32);
-  setProperty("XnuHiDPI", fHiDpi ? kOSBooleanTrue : kOSBooleanFalse);
 
   // Attach native backlight parameter handler when host exposes /sys/class/backlight/*
   HostBacklightInfo blCheck;
@@ -888,10 +1269,10 @@ IOReturn XnuIntelFramebuffer::enableController()
     }
   }
 
-  notifyHostFramebuffer(fWidth, fHeight, fRowBytes);
-  IOLog("XnuFramebuffer: %ux%u@%uHz (hidpi=%d, mm=%ux%u, modes=%u, %u bpr, %llu bytes) at GPA 0x%llx\n",
+  notifyHostFramebuffer(0, fWidth, fHeight, fRowBytes);
+  IOLog("XnuFramebuffer[0]: %ux%u@%uHz (hidpi=%d, dmabuf=%d, mm=%ux%u, modes=%u, %u bpr, %llu bytes) at GPA 0x%llx\n",
         static_cast<unsigned>(fWidth), static_cast<unsigned>(fHeight),
-        static_cast<unsigned>(fRefreshHz), fHiDpi ? 1 : 0,
+        static_cast<unsigned>(fRefreshHz), fHiDpi ? 1 : 0, fDirectScanout ? 1 : 0,
         static_cast<unsigned>(fPhysMmW), static_cast<unsigned>(fPhysMmH),
         static_cast<unsigned>(fModeCount),
         static_cast<unsigned>(fRowBytes),
@@ -905,8 +1286,8 @@ void XnuIntelFramebuffer::stop(IOService *provider)
   if (gFbLock) {
     IOLockLock(gFbLock);
     releaseSurfaceMaps();
-    if (gXnuFramebuffer == this)
-      gXnuFramebuffer = nullptr;
+    if (fUnit < kMaxDisplays && gXnuFramebuffers[fUnit] == this)
+      gXnuFramebuffers[fUnit] = nullptr;
     IOLockUnlock(gFbLock);
   } else {
     releaseSurfaceMaps();
@@ -920,27 +1301,33 @@ void XnuIntelFramebuffer::stop(IOService *provider)
   }
   fVblIntr.enabled = false;
   fVblIntr.proc = nullptr;
+  if (fUnit > 0)
+    releaseSecondaryVram();
   super::stop(provider);
 }
 
 void XnuIntelFramebuffer::free()
 {
   releaseSurfaceMaps();
-  fVramPtr = nullptr;
-  if (fVramMap) {
-    fVramMap->release();
-    fVramMap = nullptr;
-  }
-  if (fVram) {
-    fVram->release();
-    fVram = nullptr;
+  if (fUnit > 0) {
+    releaseSecondaryVram();
+  } else {
+    fVramPtr = nullptr;
+    if (fVramMap) {
+      fVramMap->release();
+      fVramMap = nullptr;
+    }
+    if (fVram) {
+      fVram->release();
+      fVram = nullptr;
+    }
   }
   super::free();
 }
 
 bool XnuIntelFramebuffer::isConsoleDevice()
 {
-  return true;
+  return fUnit == 0;
 }
 
 IODeviceMemory *XnuIntelFramebuffer::getApertureRange(IOPixelAperture aperture)
@@ -1056,10 +1443,12 @@ IOReturn XnuIntelFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOInde
   if (changed) {
     setProperty("IOFBWidth", static_cast<uint64_t>(fWidth), 32);
     setProperty("IOFBHeight", static_cast<uint64_t>(fHeight), 32);
-    notifyHostFramebuffer(fWidth, fHeight, fRowBytes);
-    IOLog("XnuFramebuffer: setDisplayMode(%d) -> %ux%u@%uHz\n",
-          static_cast<int>(m->id), static_cast<unsigned>(fWidth),
-          static_cast<unsigned>(fHeight), static_cast<unsigned>(m->refreshHz));
+    if (fConnected)
+      notifyHostFramebuffer(fUnit, fWidth, fHeight, fRowBytes);
+    IOLog("XnuFramebuffer[%u]: setDisplayMode(%d) -> %ux%u@%uHz\n",
+          static_cast<unsigned>(fUnit), static_cast<int>(m->id),
+          static_cast<unsigned>(fWidth), static_cast<unsigned>(fHeight),
+          static_cast<unsigned>(m->refreshHz));
   }
   return kIOReturnSuccess;
 }
@@ -1171,10 +1560,10 @@ IOReturn XnuIntelFramebuffer::getAttributeForConnection(IOIndex connectIndex,
   switch (attribute) {
   case kConnectionEnable:
   case kConnectionCheckEnable:
-    if (value) *value = 1;
+    if (value) *value = fConnected ? 1 : 0;
     return kIOReturnSuccess;
   case kConnectionFlags:
-    if (value) *value = kIOConnectionBuiltIn;
+    if (value) *value = (fConnected && fBuiltin) ? kIOConnectionBuiltIn : 0;
     return kIOReturnSuccess;
   case kConnectionSupportsHLDDCSense:
     return kIOReturnSuccess;
@@ -1204,13 +1593,15 @@ IOReturn XnuIntelFramebuffer::connectFlags(IOIndex connectIndex,
 
 bool XnuIntelFramebuffer::hasDDCConnect(IOIndex connectIndex)
 {
-  return connectIndex == 0;
+  return connectIndex == 0 && fConnected;
 }
 
 IOReturn XnuIntelFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber,
                                      IOSelect blockType, IOOptionBits,
                                      UInt8 *data, IOByteCount *length)
 {
+  if (!fConnected)
+    return kIOReturnNotReady;
   if (connectIndex != 0 || blockType != kIODDCBlockTypeEDID ||
       !data || !length || *length < 128)
     return kIOReturnBadArgument;
@@ -1331,8 +1722,17 @@ public:
 
 class XnuAGDC : public AppleGraphicsDeviceControl {
   OSDeclareDefaultStructors(XnuAGDC)
+
+  XnuDisplayPipeNub *fPipeNubs[kMaxDisplays] = {};
+  bool fRegisteredEvent = false;
+
+  void refreshDisplays();
+  static void onDisplayEvent(unsigned int events, void *arg);
+
 public:
   bool start(IOService *provider) override;
+  void stop(IOService *provider) override;
+  void free() override;
   IOReturn vendor_doDeviceAttribute(uint32_t attribute,
                                     unsigned long *inData, size_t inSize,
                                     unsigned long *outData, size_t *outSize,
@@ -1341,13 +1741,99 @@ public:
 
 OSDefineMetaClassAndStructors(XnuAGDC, AppleGraphicsDeviceControl)
 
+void XnuAGDC::refreshDisplays()
+{
+  for (uint32_t u = 0; u < kMaxDisplays; u++) {
+    struct linux64_bus_display d;
+    memset(&d, 0, sizeof(d));
+    if (linux64_bus_display_get(u, &d) != 0)
+      continue;
+    XnuIntelFramebuffer *fb = nullptr;
+    if (gFbLock) {
+      IOLockLock(gFbLock);
+      fb = gXnuFramebuffers[u];
+      if (fb)
+        fb->retain();
+      IOLockUnlock(gFbLock);
+    }
+    if (fb) {
+      fb->applyHostDisplay(d);
+      fb->release();
+    }
+  }
+}
+
+void XnuAGDC::onDisplayEvent(unsigned int /*events*/, void *arg)
+{
+  if (XnuAGDC *self = static_cast<XnuAGDC *>(arg))
+    self->refreshDisplays();
+}
+
 bool XnuAGDC::start(IOService *provider)
 {
   if (!AppleGraphicsDeviceControl::start(provider))
     return false;
   registerService();
-  IOLog("XnuFramebuffer: XnuAGDC (AppleGraphicsDeviceControl) ready\n");
+
+  for (uint32_t u = 0; u < kMaxDisplays; u++) {
+    XnuDisplayPipeNub *nub = OSTypeAlloc(XnuDisplayPipeNub);
+    if (!nub)
+      continue;
+    if (nub->init()) {
+      char name[16];
+      snprintf(name, sizeof(name), "display%u", static_cast<unsigned>(u));
+      nub->setName(name);
+      nub->setLocation(name + 7);
+      nub->setProperty("XnuDisplayUnit", static_cast<uint64_t>(u), 32);
+      if (nub->attach(this)) {
+        if (nub->start(this)) {
+          nub->registerService();
+          fPipeNubs[u] = nub;
+          continue;
+        }
+        nub->detach(this);
+      }
+    }
+    nub->release();
+  }
+
+  if (linux64_event_register(LINUX64_EVENT_BIT_DISPLAY, &XnuAGDC::onDisplayEvent, this) == 0)
+    fRegisteredEvent = true;
+
+  IOLog("XnuFramebuffer: XnuAGDC (AppleGraphicsDeviceControl) ready (%u display pipes)\n",
+        static_cast<unsigned>(kMaxDisplays));
   return true;
+}
+
+void XnuAGDC::stop(IOService *provider)
+{
+  if (fRegisteredEvent) {
+    linux64_event_unregister(LINUX64_EVENT_BIT_DISPLAY);
+    fRegisteredEvent = false;
+  }
+  for (uint32_t u = 0; u < kMaxDisplays; u++) {
+    if (fPipeNubs[u]) {
+      fPipeNubs[u]->terminate();
+      fPipeNubs[u]->release();
+      fPipeNubs[u] = nullptr;
+    }
+  }
+  AppleGraphicsDeviceControl::stop(provider);
+}
+
+void XnuAGDC::free()
+{
+  if (fRegisteredEvent) {
+    linux64_event_unregister(LINUX64_EVENT_BIT_DISPLAY);
+    fRegisteredEvent = false;
+  }
+  for (uint32_t u = 0; u < kMaxDisplays; u++) {
+    if (fPipeNubs[u]) {
+      fPipeNubs[u]->release();
+      fPipeNubs[u] = nullptr;
+    }
+  }
+  AppleGraphicsDeviceControl::free();
 }
 
 IOReturn XnuAGDC::vendor_doDeviceAttribute(
@@ -1386,15 +1872,20 @@ IOReturn XnuAGDC::vendor_doDeviceAttribute(
     // AppleGraphicsDeviceControl::doDeviceAttribute translates the IORegistryEntry*
     // pointers at +0x34 and +0x3c[0..7] into registryEntryIDs via getRegistryEntryID()
     // before copying the struct out to userspace.
-    IORegistryEntry *fbEntry = nullptr;
+    IORegistryEntry *fbEntries[kMaxDisplays] = {};
+    uint32_t fbCount = 0;
     if (gFbLock) {
       IOLockLock(gFbLock);
-      fbEntry = gXnuFramebuffer;
+      for (uint32_t i = 0; i < kMaxDisplays; i++) {
+        if (gXnuFramebuffers[i])
+          fbEntries[fbCount++] = gXnuFramebuffers[i];
+      }
       IOLockUnlock(gFbLock);
     }
-    if (fbEntry) {
-      *reinterpret_cast<uint32_t *>(out + 0x30) = 1;           // framebuffer count
-      *reinterpret_cast<IORegistryEntry **>(out + 0x3c) = fbEntry;
+    *reinterpret_cast<uint32_t *>(out + 0x30) = fbCount;
+    for (uint32_t i = 0; i < fbCount; i++) {
+      memcpy(out + 0x3c + i * sizeof(IORegistryEntry *),
+             &fbEntries[i], sizeof(IORegistryEntry *));
     }
     *outSize = 0xdc;
     return kIOReturnSuccess;
@@ -1402,19 +1893,25 @@ IOReturn XnuAGDC::vendor_doDeviceAttribute(
   case 0x921: {  // kAGDCLogicalDeviceCapabilities (in 0xb0, out up to 0x3fc)
     if (!out || outSz < 0xb0)
       return kIOReturnBadArgument;
+    uint32_t reqIdx = 0;
+    if (inData && inSize >= 4)
+      reqIdx = *reinterpret_cast<const uint32_t *>(inData);
     uint32_t w = 1280, h = 800, hz = kDefaultRefreshHz;
     if (gFbLock) {
       IOLockLock(gFbLock);
-      if (gXnuFramebuffer) {
-        w = gXnuFramebuffer->width();
-        h = gXnuFramebuffer->height();
-        hz = gXnuFramebuffer->refreshHz();
+      XnuIntelFramebuffer *fb = (reqIdx < kMaxDisplays && gXnuFramebuffers[reqIdx])
+                                    ? gXnuFramebuffers[reqIdx]
+                                    : gXnuFramebuffers[0];
+      if (fb) {
+        w = fb->width();
+        h = fb->height();
+        hz = fb->refreshHz();
       }
       IOLockUnlock(gFbLock);
     }
     memset(out, 0, outSz);
     if (inData && inSize >= 4)
-      *reinterpret_cast<uint32_t *>(out + 0x00) = *reinterpret_cast<const uint32_t *>(inData);
+      *reinterpret_cast<uint32_t *>(out + 0x00) = reqIdx;
     *reinterpret_cast<uint32_t *>(out + 0x08) = 0;  // no external link caps query needed
     *reinterpret_cast<uint64_t *>(out + 0x2c) =
         static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * static_cast<uint64_t>(hz);
@@ -1431,6 +1928,8 @@ IOReturn XnuAGDC::vendor_doDeviceAttribute(
     const uint8_t *in = reinterpret_cast<const uint8_t *>(inData);
     uint32_t pipeIdx = *reinterpret_cast<const uint32_t *>(in + 0x00);
     uint32_t queryType = *reinterpret_cast<const uint32_t *>(in + 0x04);
+    if (pipeIdx >= kMaxDisplays)
+      return kIOReturnBadArgument;
     if (queryType != 0x01 && queryType != 0x02 && queryType != 0x04 && queryType != 0x10)
       return kIOReturnUnsupported;
     memset(out, 0, 0x196c);
@@ -1557,8 +2056,8 @@ IOReturn IOAccelDisplayPipeUserClient2::clientClose()
   }
   if (gFbLock) {
     IOLockLock(gFbLock);
-    if (gXnuFramebuffer)
-      gXnuFramebuffer->releaseSurfaceMaps();
+    if (fPipeIndex < kMaxDisplays && gXnuFramebuffers[fPipeIndex])
+      gXnuFramebuffers[fPipeIndex]->releaseSurfaceMaps();
     IOLockUnlock(gFbLock);
   }
   terminate();
@@ -1636,8 +2135,8 @@ void IOAccelDisplayPipeUserClient2::handleVblTimer()
   uint32_t periodUs = 16667;
   if (gFbLock) {
     IOLockLock(gFbLock);
-    if (gXnuFramebuffer)
-      periodUs = gXnuFramebuffer->vblPeriodUs();
+    if (fPipeIndex < kMaxDisplays && gXnuFramebuffers[fPipeIndex])
+      periodUs = gXnuFramebuffers[fPipeIndex]->vblPeriodUs();
     IOLockUnlock(gFbLock);
   }
   uint64_t nowNs = 0;
@@ -1665,10 +2164,20 @@ IOReturn IOAccelDisplayPipeUserClient2::externalMethod(
   case 0: {  // setPipeIndex(pipeIdx) -> (deviceID)
     if (args->scalarInputCount < 1 || args->scalarOutputCount < 1)
       return kIOReturnBadArgument;
-    if (args->scalarInput[0] != 0)
+    uint64_t reqPipe = args->scalarInput[0];
+    if (reqPipe >= kMaxDisplays)
       return kIOReturnBadArgument;
-    fPipeIndex = 0;
-    args->scalarOutput[0] = 1;
+    uint32_t pipeIdx = static_cast<uint32_t>(reqPipe);
+    bool exists = false;
+    if (gFbLock) {
+      IOLockLock(gFbLock);
+      exists = (gXnuFramebuffers[pipeIdx] != nullptr);
+      IOLockUnlock(gFbLock);
+    }
+    if (!exists)
+      return kIOReturnBadArgument;
+    fPipeIndex = pipeIdx;
+    args->scalarOutput[0] = pipeIdx + 1U;
     return kIOReturnSuccess;
   }
   case 1:  // getDisplayModeScaler
@@ -1746,8 +2255,8 @@ IOReturn IOAccelDisplayPipeUserClient2::externalMethod(
         uint32_t periodUs = 16667;
         if (gFbLock) {
           IOLockLock(gFbLock);
-          if (gXnuFramebuffer)
-            periodUs = gXnuFramebuffer->vblPeriodUs();
+          if (fPipeIndex < kMaxDisplays && gXnuFramebuffers[fPipeIndex])
+            periodUs = gXnuFramebuffers[fPipeIndex]->vblPeriodUs();
           IOLockUnlock(gFbLock);
         }
         fVblTimer->setTimeoutUS(periodUs);
@@ -1787,12 +2296,13 @@ IOReturn IOAccelDisplayPipeUserClient2::externalMethod(
       uint32_t planeType = *reinterpret_cast<const uint32_t *>(in + 0x18);
       uint32_t surfID = *reinterpret_cast<const uint32_t *>(in + 0x20);
       if (planeType == 1 && surfID != 0) {
+        recordDisplaySurface(surfID);
         if (IOSurfaceRoot *root = getSurfaceRoot()) {
           if (IOSurface *surf = ioSurfaceRootLookup(root, surfID, fTask)) {
             if (gFbLock) {
               IOLockLock(gFbLock);
-              if (gXnuFramebuffer)
-                gXnuFramebuffer->blitIOSurface(surf, fClientFrames == 0);
+              if (fPipeIndex < kMaxDisplays && gXnuFramebuffers[fPipeIndex])
+                gXnuFramebuffers[fPipeIndex]->presentIOSurface(surf, surfID, fClientFrames == 0);
               IOLockUnlock(gFbLock);
             }
             fClientFrames++;

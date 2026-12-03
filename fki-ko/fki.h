@@ -309,25 +309,32 @@ unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long 
 #define FKI_EVENT_POWER    (1U << 18)
 #define FKI_EVENT_EXTDISK  (1U << 19)
 #define FKI_EVENT_NET      (1U << 20)
+#define FKI_EVENT_DISPLAY  (1U << 21)
 #define FKI_EVENT_BUS_MASK (FKI_EVENT_BUS | FKI_EVENT_INPUT | FKI_EVENT_POWER | \
-			    FKI_EVENT_EXTDISK | FKI_EVENT_NET)
+			    FKI_EVENT_EXTDISK | FKI_EVENT_NET | FKI_EVENT_DISPLAY)
 unsigned int fki_events(void);
 /*
  * Unified shared-memory slots (fki_shm): register physically contiguous ranges inside the foreign kernel's carve-out
  * for zero-copy host mmap + poll wakeup (exposed via /dev/fki-bus FKI_BUS_BIND_SHM and slot aliases).
  *
  * Slot metadata convention:
- *   FKI_SHM_FB    (0): meta0 = ((u64)width << 32) | height,
- *                      meta1 = ((u64)stride << 32) | ((u64)scale_hint << 16) | (refresh_hz & 0xffffU)
+ *   FKI_SHM_FB / FB0..3 (0, 3, 4, 5): meta0 = ((u64)width << 32) | height,
+ *                                     meta1 = ((u64)stride << 32) | ((u64)scale_hint << 16) | (refresh_hz & 0xffffU)
  *   FKI_SHM_AUDIO (1): meta0 = 0, meta1 = 0
  *   FKI_SHM_CLIP  (2): meta0 = 0, meta1 = 0
  */
 enum fki_shm_slot {
 	FKI_SHM_FB    = 0,
+	FKI_SHM_FB0   = 0,
 	FKI_SHM_AUDIO = 1,
 	FKI_SHM_CLIP  = 2,
+	FKI_SHM_FB1   = 3,
+	FKI_SHM_FB2   = 4,
+	FKI_SHM_FB3   = 5,
 	FKI_SHM_SLOTS = 8,
 };
+#define FKI_MAX_DISPLAYS    4U
+#define FKI_SHM_FB_UNIT(u)  ((u) == 0U ? (unsigned int)FKI_SHM_FB0 : (unsigned int)(FKI_SHM_FB1 + ((u) - 1U)))
 int fki_shm_register(unsigned int slot, fki_u64 pa, unsigned long size, fki_u64 meta0, fki_u64 meta1);
 void fki_shm_unregister(unsigned int slot);
 void fki_shm_notify(unsigned int slot, fki_u64 arg0, fki_u64 arg1);
@@ -397,6 +404,23 @@ struct fki_bus_extdisk {
 	fki_u32 reserved;
 };
 
+#define FKI_DISPLAY_FLAG_BUILTIN (1U << 0)
+#define FKI_DISPLAY_FLAG_HIDPI   (1U << 1)
+#define FKI_DISPLAY_FLAG_DMABUF  (1U << 2)
+
+struct fki_bus_display {
+	fki_u32 unit;
+	fki_u32 connected;
+	fki_u32 width;
+	fki_u32 height;
+	fki_u32 refresh_hz;
+	fki_u32 mm_width;
+	fki_u32 mm_height;
+	fki_u32 flags;
+	fki_u32 generation;
+	fki_u32 reserved;
+};
+
 enum fki_bus_op_code {
 	FKI_BUS_OP_RESET           = 0,  /* guest boot/shutdown reset (clears input ring & transient requests) */
 	FKI_BUS_OP_TABLE_READ      = 1,  /* buf = fki_bus_dev[], len = bytes; arg0 out = table gen; ret = count */
@@ -410,6 +434,10 @@ enum fki_bus_op_code {
 	FKI_BUS_OP_EXTDISK_EJECT   = 9,  /* unit = slot; ret = 0 or -errno */
 	FKI_BUS_OP_EXTDISK_DISCARD = 10, /* unit = slot, arg0 = off, arg1 = len; ret = 0 or -errno */
 	FKI_BUS_OP_SHM_NOTIFY      = 11, /* unit = shm_slot, arg0, arg1; ret = 0 or -errno */
+	FKI_BUS_OP_DISPLAY_GET     = 12, /* unit = 0..3, buf = fki_bus_display, len = sizeof; ret = 0 or -errno */
+	FKI_BUS_OP_DISPLAY_PRESENT = 13, /* unit = 0..3, arg0 = (w<<32)|h, arg1 = ((u64)surf_id<<32)|stride; ret = 1(dmabuf)/0(shm)/-errno */
+	FKI_BUS_OP_SHM_REGISTER    = 14, /* handled by xnu.ko: unit = FB1..3, arg0 = gpa, arg1 = size, buf = u64 meta[2] */
+	FKI_BUS_OP_SHM_UNREGISTER  = 15, /* handled by xnu.ko: unit = FB1..3 */
 };
 
 struct fki_bus_req {

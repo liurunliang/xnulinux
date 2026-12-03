@@ -421,6 +421,88 @@ static void t_extdisk_multislot(void)
 	unlink(p1);
 }
 
+static void t_multidisplay_and_dmabuf(void)
+{
+	struct file bf = {};
+
+	CK(bus_fops.open(&dummy_ino, &bf) == 0, "open /dev/fki-bus");
+	take_events();
+
+	/* Host pushes Display 0 (1080p built-in + DMA-BUF active) & Display 1 (4K external). */
+	struct fki_bus_uapi_display d0 = {
+		.unit = 0, .connected = 1, .width = 1920, .height = 1080, .refresh_hz = 60,
+		.mm_width = 344, .mm_height = 194,
+		.flags = FKI_BUS_DISPLAY_FLAG_BUILTIN | FKI_BUS_DISPLAY_FLAG_DMABUF,
+	};
+	struct fki_bus_uapi_display d1 = {
+		.unit = 1, .connected = 1, .width = 3840, .height = 2160, .refresh_hz = 60,
+		.mm_width = 600, .mm_height = 340,
+		.flags = FKI_BUS_DISPLAY_FLAG_HIDPI | FKI_BUS_DISPLAY_FLAG_DMABUF,
+	};
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DISPLAY_SET, (unsigned long)&d0) == 0, "display 0 set");
+	CK((take_events() & (FKI_EVENT_DISPLAY | FKI_EVENT_BUS)) == (FKI_EVENT_DISPLAY | FKI_EVENT_BUS), "display 0 event");
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DISPLAY_SET, (unsigned long)&d1) == 0, "display 1 set");
+	CK((take_events() & (FKI_EVENT_DISPLAY | FKI_EVENT_BUS)) == (FKI_EVENT_DISPLAY | FKI_EVENT_BUS), "display 1 event");
+
+	/* Guest reads both display descriptors via FKI_BUS_OP_DISPLAY_GET. */
+	struct fki_bus_display gd = {};
+	struct fki_bus_req g0 = { .op = FKI_BUS_OP_DISPLAY_GET, .unit = 0, .buf = &gd, .len = sizeof(gd) };
+	CK(fki_bus_op(&g0) == 0 && gd.connected == 1 && gd.width == 1920 && gd.height == 1080 &&
+	   (gd.flags & FKI_DISPLAY_FLAG_DMABUF), "guest display 0 read");
+	struct fki_bus_req g1 = { .op = FKI_BUS_OP_DISPLAY_GET, .unit = 1, .buf = &gd, .len = sizeof(gd) };
+	CK(fki_bus_op(&g1) == 0 && gd.connected == 1 && gd.width == 3840 && gd.height == 2160 &&
+	   (gd.flags & FKI_DISPLAY_FLAG_HIDPI), "guest display 1 read");
+
+	/* Before DMA-BUF registration, FKI_BUS_OP_DISPLAY_PRESENT returns 0 (SHM fallback). */
+	struct fki_bus_req p0 = {
+		.op = FKI_BUS_OP_DISPLAY_PRESENT, .unit = 0,
+		.arg0 = (1920ULL << 32) | 1080ULL,
+		.arg1 = (0x1234ULL << 32) | (1920U * 4U),
+	};
+	CK(fki_bus_op(&p0) == 0, "unregistered surf must return 0 (SHM fallback)");
+
+	/* Host registers DMA-BUF surface 0x1234 -> present returns 1 and wakes host poll! */
+	struct fki_bus_uapi_dmabuf_state db = { .surface_id = 0x1234, .present = 1, .width = 1920, .height = 1080 };
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DMABUF_STATE, (unsigned long)&db) == 0, "dmabuf state set");
+	(void)bus_fops.poll(&bf, NULL); /* drain prior seq */
+
+	host_irqs_off = 1;
+	CK(fki_bus_op(&p0) == 1, "registered dmabuf surf must return 1 (direct scanout)");
+	host_irqs_off = 0;
+
+	CK((bus_fops.poll(&bf, NULL) & EPOLLIN) != 0, "dmabuf present must wake /dev/fki-bus poll");
+	struct fki_bus_uapi_display_present dp = {};
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DISPLAY_TAKE_PRESENT, (unsigned long)&dp) == 0, "take present");
+	CK(dp.pending_mask == 1U && dp.surf_id[0] == 0x1234U && dp.width[0] == 1920U && dp.seq[0] == 1ULL,
+	   "take present mismatch: mask=0x%x surf=0x%x", dp.pending_mask, dp.surf_id[0]);
+
+	/* Second take must be empty. */
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DISPLAY_TAKE_PRESENT, (unsigned long)&dp) == 0 && dp.pending_mask == 0,
+	   "second take present must be cleared");
+
+	/* Secondary display SHM slot FB1 works identically to FB0. */
+	CK(fki_shm_register(FKI_SHM_FB1, 0x30000000ULL, 16384, (3840ULL << 32) | 2160ULL, 60ULL) == 0, "FB1 register");
+	fki_shm_notify(FKI_SHM_FB1, (3840ULL << 32) | 2160ULL, 3840U * 4U);
+	struct fki_bus_uapi_shm_info sh = { .slot = FKI_BUS_SHM_FB1 };
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_SHM_INFO, (unsigned long)&sh) == 0 &&
+	   (sh.flags & (FKI_SHM_FLAG_ACTIVE | FKI_SHM_FLAG_NOTIFIED)) == (FKI_SHM_FLAG_ACTIVE | FKI_SHM_FLAG_NOTIFIED),
+	   "FB1 shm info");
+	fki_shm_unregister(FKI_SHM_FB1);
+
+	/* Hot-unplug display 1. */
+	d1.connected = 0;
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DISPLAY_SET, (unsigned long)&d1) == 0, "display 1 disconnect");
+	CK(fki_bus_op(&g1) == 0 && gd.connected == 0, "guest sees display 1 disconnected");
+
+	/* Clear dmabuf table -> present falls back to 0 again. */
+	db.surface_id = 0;
+	db.present = 0;
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DMABUF_STATE, (unsigned long)&db) == 0, "dmabuf clear");
+	CK(fki_bus_op(&p0) == 0, "cleared dmabuf must return 0");
+
+	bus_fops.release(&dummy_ino, &bf);
+}
+
 int main(void)
 {
 	static const struct { const char *name; void (*fn)(void); } cases[] = {
@@ -429,6 +511,7 @@ int main(void)
 		{ "input event-driven", t_input_event_driven },
 		{ "power & backlight push", t_power_and_backlight_push },
 		{ "extdisk multi-slot 0..7", t_extdisk_multislot },
+		{ "multi-display & dmabuf direct present", t_multidisplay_and_dmabuf },
 	};
 	int passed = 0;
 

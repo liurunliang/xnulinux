@@ -148,7 +148,8 @@ _Static_assert(sizeof(struct fki_bus_req) == sizeof(struct linux64_bus_req) &&
 	       sizeof(struct fki_bus_power) == sizeof(struct linux64_bus_power) &&
 	       sizeof(struct fki_bus_backlight) == sizeof(struct linux64_bus_backlight) &&
 	       sizeof(struct fki_bus_extdisk) == sizeof(struct linux64_bus_extdisk) &&
-	       (int)FKI_BUS_OP_SHM_NOTIFY == (int)LINUX64_BUS_OP_SHM_NOTIFY,
+	       sizeof(struct fki_bus_display) == sizeof(struct linux64_bus_display) &&
+	       (int)FKI_BUS_OP_SHM_UNREGISTER == (int)LINUX64_BUS_OP_SHM_UNREGISTER,
 	       "fki bus ABI must match linux64_abi.h");
 
 #define ACCT_N 64
@@ -940,6 +941,39 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	if (call == LINUX64_CALL_BUS && a1) {
 		struct linux64_bus_req *q = (struct linux64_bus_req *)a1;
 		struct fki_bus_req fq;
+
+		if (q->op == LINUX64_BUS_OP_SHM_REGISTER) {
+			/* Dynamic guest-allocated secondary display SHM slots (FB1..FB3). */
+			unsigned int sl = q->unit;
+			u64_t gpa = q->arg0;
+			u64_t sz = q->arg1;
+			u64_t m0 = 0, m1 = 0;
+
+			if (sl < FKI_SHM_FB1 || sl >= FKI_SHM_FB1 + (FKI_MAX_DISPLAYS - 1U) ||
+			    !img.region.pa || !sz || (gpa & 4095ULL) || (sz & 4095ULL) ||
+			    gpa >= img.region.size || sz > img.region.size - gpa) {
+				q->result = -22;
+				return 0;
+			}
+			if (q->buf && q->len >= 16) {
+				const u64_t *meta = (const u64_t *)q->buf;
+				m0 = meta[0];
+				m1 = meta[1];
+			}
+			q->result = fki_shm_register(sl, img.region.pa + gpa, (unsigned long)sz, m0, m1);
+			return 0;
+		}
+		if (q->op == LINUX64_BUS_OP_SHM_UNREGISTER) {
+			unsigned int sl = q->unit;
+
+			if (sl < FKI_SHM_FB1 || sl >= FKI_SHM_FB1 + (FKI_MAX_DISPLAYS - 1U)) {
+				q->result = -22;
+				return 0;
+			}
+			fki_shm_unregister(sl);
+			q->result = 0;
+			return 0;
+		}
 
 		fq.op = q->op;
 		fq.unit = q->unit;
@@ -1778,6 +1812,9 @@ static int run_m2_boot(void)
 		fb_thread = 0;
 	}
 	fki_shm_unregister(FKI_SHM_FB);
+	fki_shm_unregister(FKI_SHM_FB1);
+	fki_shm_unregister(FKI_SHM_FB2);
+	fki_shm_unregister(FKI_SHM_FB3);
 	fki_shm_unregister(FKI_SHM_AUDIO);
 	fki_shm_unregister(FKI_SHM_CLIP);
 	xnu_bus_reset();
@@ -1845,6 +1882,9 @@ static void xnu_cleanup(void)
 		fb_thread = 0;
 	}
 	fki_shm_unregister(FKI_SHM_FB);
+	fki_shm_unregister(FKI_SHM_FB1);
+	fki_shm_unregister(FKI_SHM_FB2);
+	fki_shm_unregister(FKI_SHM_FB3);
 	fki_shm_unregister(FKI_SHM_AUDIO);
 	fki_shm_unregister(FKI_SHM_CLIP);
 	xnu_bus_reset();

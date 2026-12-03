@@ -351,6 +351,8 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
 
 /* ======================== Texture (with IOSurface bidirectional sync) ======================== */
 
+static Xm2vDevice *xcmDeviceHandle();
+
 @interface XcmTexture : XcmObject {
 @public
     Xm2vTexture *_handle;
@@ -367,6 +369,7 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     uint32_t _iosurfaceSeed;
     BOOL _iosurfaceSyncedIn;
     BOOL _iosurfaceIsYCbCrBacking;
+    BOOL _dmabufPresented;
     BOOL _displayFenced;
     uint64_t _displayFenceChecked;
     XcmBuffer *_buffer;
@@ -407,6 +410,12 @@ static uint32_t xcmSwizzleWord(MTLTextureSwizzleChannels c) {
     return self;
 }
 - (void)dealloc {
+    if (_dmabufPresented && _iosurface) {
+        if (Xm2vDevice *dev = xcmDeviceHandle()) {
+            xm2v_dmabuf_release_surface(dev, IOSurfaceGetID(_iosurface));
+        }
+        _dmabufPresented = NO;
+    }
     if (_handle) { xm2v_texture_release(_handle); _handle = nullptr; }
     if (_iosurface) { CFRelease(_iosurface); _iosurface = nullptr; }
 }
@@ -610,9 +619,85 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
         }
     }
 }
+static std::mutex gDirectDisplayLock;
+static bool gDirectDisplayEnabled = false;
+static uint64_t gDirectDisplayLastPollNs = 0;
+static uint32_t gDirectDisplaySurfs[32] = {};
+static uint32_t gDirectDisplaySurfCount = 0;
+
+static bool xcmDirectDisplayHasSurfaceLocked(uint32_t sid) {
+    for (uint32_t i = 0; i < gDirectDisplaySurfCount; i++) {
+        if (gDirectDisplaySurfs[i] == sid) return true;
+    }
+    return false;
+}
+
+static void xcmRefreshDirectDisplayLocked(uint64_t nowNs) {
+    gDirectDisplayLastPollNs = nowNs;
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuDisplayNub"));
+    if (!svc) {
+        gDirectDisplayEnabled = false;
+        gDirectDisplaySurfCount = 0;
+        return;
+    }
+    CFTypeRef dirProp = IORegistryEntryCreateCFProperty(svc, CFSTR("XnuDisplayDirect"), kCFAllocatorDefault, 0);
+    bool enabled = (dirProp && CFGetTypeID(dirProp) == CFBooleanGetTypeID() &&
+                    CFBooleanGetValue((CFBooleanRef)dirProp));
+    if (dirProp) CFRelease(dirProp);
+    gDirectDisplayEnabled = enabled;
+    gDirectDisplaySurfCount = 0;
+    if (enabled) {
+        CFTypeRef surfsProp = IORegistryEntryCreateCFProperty(svc, CFSTR("XnuDisplaySurfaces"), kCFAllocatorDefault, 0);
+        if (surfsProp && CFGetTypeID(surfsProp) == CFDataGetTypeID()) {
+            CFIndex len = CFDataGetLength((CFDataRef)surfsProp);
+            uint32_t n = (uint32_t)(len / (CFIndex)sizeof(uint32_t));
+            if (n > 32) n = 32;
+            if (n > 0) {
+                memcpy(gDirectDisplaySurfs, CFDataGetBytePtr((CFDataRef)surfsProp), n * sizeof(uint32_t));
+                gDirectDisplaySurfCount = n;
+            }
+        }
+        if (surfsProp) CFRelease(surfsProp);
+    }
+    IOObjectRelease(svc);
+}
+
+static bool xcmIsDirectDisplaySurface(uint32_t sid) {
+    if (!sid) return false;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    std::lock_guard<std::mutex> lk(gDirectDisplayLock);
+    bool hit = gDirectDisplayEnabled && xcmDirectDisplayHasSurfaceLocked(sid);
+    uint64_t interval = hit ? 2000000000ull : 250000000ull;
+    if (gDirectDisplayLastPollNs == 0 || (now - gDirectDisplayLastPollNs) >= interval) {
+        xcmRefreshDirectDisplayLocked(now);
+        hit = gDirectDisplayEnabled && xcmDirectDisplayHasSurfaceLocked(sid);
+    }
+    return hit;
+}
+
 - (void)syncToIOSurface {
     @synchronized(self) {
         if (!_iosurface || !_handle) return;
+        uint32_t sid = IOSurfaceGetID(_iosurface);
+        if (_iosurfacePlane == 0 && !_iosurfaceIsYCbCrBacking &&
+            (_pixelFormat == MTLPixelFormatBGRA8Unorm ||
+             _pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
+             _pixelFormat == MTLPixelFormatRGBA8Unorm ||
+             _pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) &&
+            xcmIsDirectDisplaySurface(sid)) {
+            if (Xm2vDevice *dev = xcmDeviceHandle()) {
+                bool ok = xm2v_dmabuf_present(dev, _handle, sid,
+                                              (uint32_t)_width, (uint32_t)_height,
+                                              (uint32_t)_pixelFormat);
+                if (ok) {
+                    _dmabufPresented = YES;
+                    _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
+                    _iosurfaceSyncedIn = YES;
+                    return;
+                }
+            }
+            _dmabufPresented = NO;
+        }
         if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
             void *base = nullptr;
             size_t bpr = 0;

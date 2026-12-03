@@ -290,14 +290,24 @@ macOS 26.7.3 x86_64（XNU + XnuBus + 精简薄壳 kexts + 原生 Aqua Userspace�
   - macOS 侧开发轻量原生菜单栏 App（`XnuHostBar.app`，交叉编译并签名注册进 v2 Static TrustCache）：提供 Wi-Fi 列表与密码输入、网络状态、音频输出设备切换、已挂外置盘状态、宿主机 CPU/GPU 温度与风扇/负载、重启进 Linux 恢复环境入口。
 - **验收标准**：在完全不切回 Linux 终端的情况下，能在 macOS 菜单栏完成全新 Wi-Fi 连接、切换热点与切换输出声卡。
 
-#### 3.2 Vulkan DMA-BUF → DRM/KMS 零拷贝直出 + 多显示器
+#### 3.2 Vulkan DMA-BUF → DRM/KMS 零拷贝直出 + 多显示器（✅ 已完成并真机验证）
 
-- **痛点**：当前每帧渲染完成后需从 Vulkan GPU readback 回 guest 内存，再由 DRM 端 CPU 拷贝至 dumb buffer（4K HiDPI 带宽和延迟瓶颈明显）。
-- **方案**：
-  - `xm2v-server` 为 DisplayPipe 呈现目标分配可导出 `VK_EXT_external_memory_dma_buf` 显存，将 DMA-BUF fd 经 Unix socket `SCM_RIGHTS` 传给 `xnud_drm.c`。
-  - `xnud_drm.c` 通过 `drmPrimeFDToHandle` + `drmModeAddFB2WithModifiers` 直接做原子翻页（Atomic KMS），跳过 CPU readback 与整屏拷贝（仅在截屏/Screen Sharing 读取显存时按需回读）。
-  - `XnuFramebuffer` 扩展支持多 `IOFramebuffer` 实例，配合 `FKI_DEV_DISPLAY` 多槽位实现笔记本内屏 + 外接 HDMI/DP/Type-C 双屏扩展。
-- **验收标准**：4K@60Hz 拖动窗口稳定满帧，宿主 CPU 合成拷贝占用显著下降；插拔外接显示器可在 macOS“显示器设置”中正常识别排列。
+- **痛点**：原链路每帧渲染完成后需从 Vulkan GPU readback 回 guest 内存，再经 `XnuFramebuffer` 拷贝到 VRAM SHM 并由 DRM 端 CPU 拷贝至 dumb buffer（高分辨率/高刷新率下 CPU 与内存带宽瓶颈明显），且仅支持单路显示输出。
+- **已落地交付**：
+  1. **Vulkan 独立 DMA-BUF 显存导出与 GPU-only Blit（`gpu/xnu-cpu-metal/src/xnu-m2v-bridge/`）**：
+     - 在 Rust 桥接层 `libxnu_m2v.so` 中通过 `ash` 0.38 与 `dev.raw()` + `VkMemoryDedicatedAllocateInfo` + `VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT` + `dev.new_buffer_with_vk_buffer()` 为每个 DisplayPipe swapchain 表面分配独立 GEM BO（`offset=0`，256B 行对齐，线性 modifier，避免 Intel i915 对共享内存池非零 offset 的 `-EINVAL` 及 `dma_resv` 隐式同步争抢），零上游 `metal2vulkan` 补丁；通过 `xm2v_host_dmabuf_blit_texture` 在 GPU 侧完成纯设备端 `copy_from_texture_to_buffer`。
+  2. **本地 DMA-BUF 协议与 RPC v7（`gpu/xnu-m2v-remote/`）**：
+     - 新增 `dmabuf_proto.h`（`AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` 注册/注销握手协议）；`proto.h` 升至 `XR_VERSION = 7`（166 个导出函数，新增 `xm2v_dmabuf_present` 与 `xm2v_dmabuf_release_surface`）；`server.c` 维护每连接 16 槽位 DMA-BUF 缓存并按需直连 `$XNUD_DMABUF_SOCK` 完成同步注册握手与 GPU-only blit，退出时自动回收。
+  3. **FKI-Bus 多显与 DMA-BUF 内核态通道（`fki-ko/`、`xnu-ko/`、`xnu-patches*`）**：
+     - `fki.h` / `linux64_abi.h` / `fki_bus_uapi.h` 新增独立事件位 `FKI_EVENT_DISPLAY`（bit 21）、多显共享内存槽 `FKI_SHM_FB0..3`（槽位 0/3/4/5）、`FKI_MAX_DISPLAYS = 4`、`fki_bus_display` 拓扑表及总线操作 `DISPLAY_GET` / `DISPLAY_PRESENT` / `SHM_REGISTER` / `SHM_UNREGISTER`（与 `FKI_BUS_DISPLAY_SET` / `FKI_BUS_DMABUF_STATE` / `FKI_BUS_DISPLAY_TAKE_PRESENT` ioctl）；`nm -u xnu-ko/xnu.ko` 严格维持 **65 个 `fki_*` 符号**零新增。
+  4. **macOS 多显示器与零拷贝 Metal 呈现（`kexts/XnuFramebuffer/`、`gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm`）**：
+     - `XnuAGDC` 下挂 4 个独立 `XnuDisplayPipeNub`（`display0..display3`），支持最多 4 个 `XnuIntelFramebuffer` 并行工作；监听 `LINUX64_EVENT_BIT_DISPLAY` 实现热插拔动态分配/释放副屏 VRAM（单屏时 3 个空闲副屏仅占 12 KiB 占位，且 `hasDDCConnect=false` 零幽灵屏）并触发 `kIOFBConnectInterruptType`；`IOAccelDisplayPipeUserClient2` 支持多管道 `0..3` 并将 DisplayPipe 呈现 surface ID 发布于 `XnuDisplayNub::XnuDisplaySurfaces`。
+     - `XnuCpuMetalPlugin.mm` 对已注册 DisplayPipe swapchain 表面优先调用 `xm2v_dmabuf_present`，成功后跳过 `xm2v_texture_get_bytes` CPU 回读；`XnuFramebuffer::presentIOSurface` 经 `linux64_bus_display_present` 直接触发宿主翻页，跳过 `blitIOSurface`；首帧、远程渲染、窗口 viewer 或不支持的缩放格式自动无缝回落至 SHM。
+  5. **Atomic KMS + DMA-BUF 直出 + 多显热插拔守护进程（`tools/xnud/`、`tools/direct/xnu-direct-boot.sh`）**：
+     - `xnud_drm.c` 升级为 `DRM_CLIENT_CAP_UNIVERSAL_PLANES` + `DRM_CLIENT_CAP_ATOMIC`（硬件平面缩放 + `DRM_MODE_ATOMIC_TEST_ONLY` 校验，旧显卡自动回落 Legacy KMS）、`SOCK_SEQPACKET` + `SCM_RIGHTS` DMA-BUF 服务端（`drmPrimeFDToHandle` + `drmModeAddFB2WithModifiers` + 32 槽缓存与在屏延迟释放防黑屏）、最多 4 路 CRTC 并行扫描与 `SUBSYSTEM=drm` 热插拔推送（内置屏 `eDP`/`LVDS`/`DSI` 优先占 `unit=0`，多屏时 `xnud_input` 自动切至相对鼠标跨屏移动），并新增 `xnud ctl screenshot PATH [UNIT]` 直接经 `DMA_BUF_IOCTL_SYNC` 截取实时零拷贝画面。
+- **自动化测试与实机验证**：
+  - `fki-ko/test/bus/run.sh`（ASan + UBSan 6/6，含多显与 DMA-BUF 全流程测试）、`tools/xnud/test_xnud`（ASan + UBSan 43/43，含 `SOCK_SEQPACKET` + `SCM_RIGHTS` 与多显优先级/延迟回收测试）、`fki-ko/test/chan/run.sh`（12/12）、`xnu-ko/test/run.sh`（70/70）与 `tests/scripts/run.sh` 全绿。
+  - 在 Intel UHD 620（CFL GT2，Debian 13 Linux `6.12.111` + macOS 26.7.3）实机验证：`atomic=1 prime=1 dmabuf=1` 首启即激活，双缓冲 swapchain（`surf=0x1 -> fb=122`、`surf=0x2 -> fb=128`）全程走 Atomic KMS DMA-BUF 零拷贝直出（`XnuIntelFramebuffer[0]` `XnuDirectFrames=448/452`，稳态期间 `dmabuf_flips` 持续递增而 `shm_blits` 纹丝不动，`xnud ctl screenshot` 直采 GEM BO 画面清晰无伪影）；单屏下仅出现 1 个 `AppleDisplay` 零幽灵屏；运行期注入 `FKI_BUS_DISPLAY_SET(unit=1, 1280x720@60Hz)` 实时热插拔出第 2 个 `AppleDisplay` 并成功渲染呈现 DisplayPipe 帧，断连后瞬间干净卸载恢复单屏。
 
 #### 3.3 双向睡眠与合盖挂起（S3 / s2idle）
 

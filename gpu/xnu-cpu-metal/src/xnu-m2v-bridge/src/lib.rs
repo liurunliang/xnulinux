@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! C ABI bridge over `metal2vulkan` and `metal2vulkan-runtime` for xnulinux CPU Metal.
 
+use ash::vk;
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
@@ -26,7 +27,7 @@ use metal2vulkan_runtime::{
     ResourceOptions, ResourceRef, SamplerState, ScissorRect, ShaderCacheOptions, SharedEvent,
     SharedEventHandle, SharedEventListener, Size, StoreAction, StoreActionOptions,
     SurfaceYCbCrMatrix, Texture, TextureDescriptor, TextureLevelQuery, Viewport,
-    VisibilityResultMode,
+    VisibilityResultMode, VkBufferMemory,
 };
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr};
@@ -3133,3 +3134,303 @@ pub extern "C" fn xm2v_fence_new(dev: *mut Device) -> *mut Fence {
 pub extern "C" fn xm2v_fence_release(f: *mut Fence) {
     release(f);
 }
+
+/* ---- Host DMA-BUF Export & GPU-only Scanout Blit (Phase 3.2) ---- */
+
+#[repr(C)]
+pub struct Xm2vDmaBufInfo {
+    pub fd: i32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub dedicated: u32,
+    pub offset: u64,
+    pub length: u64,
+    pub alloc_size: u64,
+    pub modifier: u64,
+}
+
+pub struct HostDmaBuf {
+    // Field drop order matters: drop `buffer` and `queue` BEFORE `Drop::drop`
+    // destroys `vk_buffer` and frees `vk_memory` on `device`.
+    buffer: Option<Buffer>,
+    queue: CommandQueue,
+    device: Device,
+    vk_buffer: vk::Buffer,
+    vk_memory: vk::DeviceMemory,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+impl Drop for HostDmaBuf {
+    fn drop(&mut self) {
+        // Release the metal2vulkan wrapper before freeing the underlying VkBuffer/VkDeviceMemory.
+        self.buffer = None;
+        unsafe {
+            let raw = self.device.raw();
+            if self.vk_buffer != vk::Buffer::null() {
+                raw.device.destroy_buffer(self.vk_buffer, None);
+            }
+            if self.vk_memory != vk::DeviceMemory::null() {
+                raw.device.free_memory(self.vk_memory, None);
+            }
+        }
+    }
+}
+
+/// Allocate a dedicated (offset=0, 1 GEM BO per surface) Vulkan DMA-BUF-exportable
+/// linear scanout buffer on `dev` and export an owned DMA-BUF fd into `out_info`
+/// (caller owns and closes `out_info->fd`).
+#[cfg(unix)]
+#[no_mangle]
+pub extern "C" fn xm2v_host_dmabuf_new(
+    dev: *mut Device,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    out_info: *mut Xm2vDmaBufInfo,
+) -> *mut HostDmaBuf {
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let out = get_mut(out_info)?;
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err(format!("invalid dmabuf dimensions {width}x{height}"));
+        }
+        let min_bpr = width.checked_mul(4).ok_or_else(|| "bpr overflow".to_string())?;
+        let stride = (bytes_per_row.max(min_bpr) + 255) & !255;
+        let raw_len = u64::from(stride)
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| "dmabuf size overflow".to_string())?;
+        let length = (raw_len + 4095) & !4095;
+
+        let raw = unsafe { dev.raw() };
+        let vk_usage: vk::BufferUsageFlags = dev.vk_buffer_usage().into();
+        let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut buf_info = vk::BufferCreateInfo::default()
+            .size(length)
+            .usage(vk_usage)
+            .push_next(&mut ext_buf);
+        if raw.queue_families.len() > 1 {
+            buf_info = buf_info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(raw.queue_families);
+        } else {
+            buf_info = buf_info.sharing_mode(vk::SharingMode::EXCLUSIVE);
+        }
+
+        let vk_buffer = unsafe { raw.device.create_buffer(&buf_info, None) }
+            .map_err(|e| format!("vkCreateBuffer(dmabuf): {e:?}"))?;
+        let reqs = unsafe { raw.device.get_buffer_memory_requirements(vk_buffer) };
+        let mem_props = unsafe {
+            raw.instance
+                .get_physical_device_memory_properties(raw.physical_device)
+        };
+
+        // Pick a DEVICE_LOCAL memory type first (dGPU VRAM + iGPU unified), else any valid type.
+        let pick_type = |want: vk::MemoryPropertyFlags| -> Option<u32> {
+            (0..mem_props.memory_type_count).find(|&i| {
+                (reqs.memory_type_bits & (1u32 << i)) != 0
+                    && mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(want)
+            })
+        };
+        let type_idx = pick_type(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .or_else(|| pick_type(vk::MemoryPropertyFlags::empty()))
+            .ok_or_else(|| {
+                unsafe { raw.device.destroy_buffer(vk_buffer, None) };
+                "no suitable Vulkan memory type for dmabuf".to_string()
+            })?;
+
+        let mut export_info = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut ded_info = vk::MemoryDedicatedAllocateInfo::default().buffer(vk_buffer);
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::default()
+            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(type_idx)
+            .push_next(&mut export_info)
+            .push_next(&mut ded_info);
+        if vk_usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+            alloc_info = alloc_info.push_next(&mut flags_info);
+        }
+
+        let vk_memory = match unsafe { raw.device.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { raw.device.destroy_buffer(vk_buffer, None) };
+                return Err(format!("vkAllocateMemory(dmabuf): {e:?}"));
+            }
+        };
+
+        if let Err(e) = unsafe { raw.device.bind_buffer_memory(vk_buffer, vk_memory, 0) } {
+            unsafe {
+                raw.device.destroy_buffer(vk_buffer, None);
+                raw.device.free_memory(vk_memory, None);
+            }
+            return Err(format!("vkBindBufferMemory(dmabuf): {e:?}"));
+        }
+
+        // Plain BufferCreateInfo (without pNext) for new_buffer_with_vk_buffer metadata validation.
+        let mut plain_info = vk::BufferCreateInfo::default().size(length).usage(vk_usage);
+        if raw.queue_families.len() > 1 {
+            plain_info = plain_info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(raw.queue_families);
+        } else {
+            plain_info = plain_info.sharing_mode(vk::SharingMode::EXCLUSIVE);
+        }
+
+        let opts = raw_opts(0x20)?; // MTLResourceStorageModePrivate
+        let buffer = match unsafe {
+            dev.new_buffer_with_vk_buffer(
+                vk_buffer,
+                &plain_info,
+                VkBufferMemory::new(vk_memory, 0, type_idx, None),
+                length,
+                opts,
+            )
+        } {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe {
+                    raw.device.destroy_buffer(vk_buffer, None);
+                    raw.device.free_memory(vk_memory, None);
+                }
+                return Err(format!("new_buffer_with_vk_buffer: {e:?}"));
+            }
+        };
+
+        let ext_fd = ash::khr::external_memory_fd::Device::new(raw.instance, raw.device);
+        let fd_info = vk::MemoryGetFdInfoKHR::default()
+            .memory(vk_memory)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let fd = match unsafe { ext_fd.get_memory_fd(&fd_info) } {
+            Ok(fd) => fd,
+            Err(e) => {
+                drop(buffer);
+                unsafe {
+                    raw.device.destroy_buffer(vk_buffer, None);
+                    raw.device.free_memory(vk_memory, None);
+                }
+                return Err(format!("vkGetMemoryFdKHR(dmabuf): {e:?}"));
+            }
+        };
+
+        let queue = match dev.new_command_queue() {
+            Ok(q) => q,
+            Err(e) => {
+                unsafe { libc::close(fd) };
+                drop(buffer);
+                unsafe {
+                    raw.device.destroy_buffer(vk_buffer, None);
+                    raw.device.free_memory(vk_memory, None);
+                }
+                return Err(format!("dmabuf command queue: {e:?}"));
+            }
+        };
+
+        *out = Xm2vDmaBufInfo {
+            fd,
+            width,
+            height,
+            stride,
+            dedicated: 1,
+            offset: 0,
+            length,
+            alloc_size: reqs.size,
+            modifier: 0, // DRM_FORMAT_MOD_LINEAR
+        };
+        Ok(boxed(HostDmaBuf {
+            buffer: Some(buffer),
+            queue,
+            device: dev.clone(),
+            vk_buffer,
+            vk_memory,
+            width,
+            height,
+            stride,
+        }))
+    })
+}
+
+/// Pure GPU-side texture-to-DMA-BUF copy (zero CPU pixel readback).
+#[cfg(unix)]
+#[no_mangle]
+pub extern "C" fn xm2v_host_dmabuf_blit_texture(
+    db: *mut HostDmaBuf,
+    tex: *const Texture,
+    width: u32,
+    height: u32,
+) -> bool {
+    guard(false, || {
+        let db = get(db)?;
+        let tex = get(tex)?;
+        let dst_buf = db
+            .buffer
+            .as_ref()
+            .ok_or_else(|| "released dmabuf".to_string())?;
+        let copy_w = width.min(db.width);
+        let copy_h = height.min(db.height);
+        if copy_w == 0 || copy_h == 0 {
+            return Err("zero copy dimensions".to_string());
+        }
+        let cb = db
+            .queue
+            .command_buffer()
+            .map_err(|e| format!("dmabuf cb: {e:?}"))?;
+        {
+            let mut enc = cb
+                .blit_command_encoder()
+                .map_err(|e| format!("dmabuf blit encoder: {e:?}"))?;
+            enc.copy_from_texture_to_buffer(
+                tex,
+                0,
+                0,
+                Origin::new(0, 0, 0),
+                Size::new(u64::from(copy_w), u64::from(copy_h), 1),
+                dst_buf,
+                0,
+                u64::from(db.stride),
+                u64::from(db.stride) * u64::from(copy_h),
+                BlitOption::None,
+            )
+            .map_err(|e| format!("dmabuf copy_from_texture_to_buffer: {e:?}"))?;
+            enc.end_encoding()
+                .map_err(|e| format!("dmabuf end_encoding: {e:?}"))?;
+        }
+        cb.commit().map_err(|e| format!("dmabuf commit: {e:?}"))?;
+        let _ = cb.wait_until_completed();
+        if cb.status() != CommandBufferStatus::Completed {
+            return Err(format!("dmabuf blit status={:?}", cb.status()));
+        }
+        Ok(true)
+    })
+}
+
+#[cfg(unix)]
+#[no_mangle]
+pub extern "C" fn xm2v_host_dmabuf_release(db: *mut HostDmaBuf) {
+    release(db);
+}
+
+/* Guest-callable DMA-BUF direct scanout stubs for local (in-process) libxnu_m2v.dylib;
+ * in remote/local-vk mode, gpu/xnu-m2v-remote/client.c & server.c implement these over
+ * XNUD_DMABUF_SOCK using xm2v_host_dmabuf_*. */
+#[no_mangle]
+pub extern "C" fn xm2v_dmabuf_present(
+    _dev: *mut Device,
+    _tex: *mut Texture,
+    _surface_id: u32,
+    _width: u32,
+    _height: u32,
+    _pixel_format: u64,
+) -> bool {
+    false
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_dmabuf_release_surface(_dev: *mut Device, _surface_id: u32) {}

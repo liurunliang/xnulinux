@@ -73,6 +73,7 @@ struct xnud_gpu {
 	char icd_path[256];
 	char cache_dir[256];
 	char log_path[256];
+	char dmabuf_sock[256];
 	char hc_path[128];
 	char target_desc[256];
 
@@ -514,6 +515,10 @@ static bool spawn_xm2v_server(struct xnud_gpu *gpu)
 				snprintf(lbuf, sizeof(lbuf), "%s", gpu->lib_dir);
 			setenv("LD_LIBRARY_PATH", lbuf, 1);
 		}
+		if (gpu->dmabuf_sock[0])
+			setenv("XNUD_DMABUF_SOCK", gpu->dmabuf_sock, 1);
+		else
+			unsetenv("XNUD_DMABUF_SOCK");
 
 		int null_fd = open("/dev/null", O_RDONLY);
 		if (null_fd >= 0) {
@@ -804,6 +809,9 @@ struct xnud_gpu *xnud_gpu_start(const struct xnud_config *cfg)
 		snprintf(gpu->cache_dir, sizeof(gpu->cache_dir), "%s", cfg->gpu_cache_dir);
 	if (cfg->gpu_log_path)
 		snprintf(gpu->log_path, sizeof(gpu->log_path), "%s", cfg->gpu_log_path);
+	if (cfg->dmabuf_sock_path && cfg->dmabuf_sock_path[0] &&
+	    strcmp(cfg->dmabuf_sock_path, "none") != 0)
+		snprintf(gpu->dmabuf_sock, sizeof(gpu->dmabuf_sock), "%s", cfg->dmabuf_sock_path);
 
 	if (!parse_gpu_target(gpu, cfg->gpu_target)) {
 		xnud_err("gpu", "invalid --gpu-target '%s'", cfg->gpu_target ? cfg->gpu_target : "");

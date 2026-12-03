@@ -41,6 +41,24 @@ static u32 bus_bl_req_pending;
 static u32 bus_bl_req_val;
 static u32 bus_bl_req_max;
 
+/* Multi-display state (0..3) and zero-copy DMA-BUF present state. */
+#define BUS_DMABUF_MAX 32U
+struct bus_dmabuf_entry {
+	u32 surface_id;
+	u32 width;
+	u32 height;
+};
+struct bus_disp_present_entry {
+	u32 surf_id;
+	u32 width;
+	u32 height;
+	u64 seq;
+};
+static struct fki_bus_display bus_displays[FKI_MAX_DISPLAYS];
+static struct bus_dmabuf_entry bus_dmabufs[BUS_DMABUF_MAX];
+static struct bus_disp_present_entry bus_disp_present[FKI_MAX_DISPLAYS];
+static u32 bus_disp_present_mask;
+
 static DECLARE_WAIT_QUEUE_HEAD(bus_waitq);
 static atomic64_t bus_host_ev_seq = ATOMIC64_INIT(0);
 static u32 bus_host_events;
@@ -115,22 +133,31 @@ void fki_bus_note_shm(unsigned int slot, int active, fki_u64 size, fki_u64 meta0
 {
 	unsigned long flags;
 	u32 type = FKI_DEV_NONE;
+	u32 unit = 0;
 	u32 dev_flags = active ? (FKI_DEV_FLAG_PRESENT | FKI_DEV_FLAG_ACTIVE) : 0U;
 	int changed;
+	int is_fb = 0;
 
-	if (slot == FKI_SHM_FB)
+	if (slot == FKI_SHM_FB0) {
 		type = FKI_DEV_DISPLAY;
-	else if (slot == FKI_SHM_AUDIO)
+		unit = 0;
+		is_fb = 1;
+	} else if (slot >= FKI_SHM_FB1 && slot < FKI_SHM_FB1 + (FKI_MAX_DISPLAYS - 1U)) {
+		type = FKI_DEV_DISPLAY;
+		unit = 1U + (slot - FKI_SHM_FB1);
+		is_fb = 1;
+	} else if (slot == FKI_SHM_AUDIO) {
 		type = FKI_DEV_AUDIO;
-	else if (slot == FKI_SHM_CLIP)
+	} else if (slot == FKI_SHM_CLIP) {
 		type = FKI_DEV_CLIPBOARD;
-	else
+	} else {
 		return;
+	}
 
 	raw_spin_lock_irqsave(&bus_lock, flags);
-	changed = bus_dev_upsert_locked(type, 0, dev_flags, slot, FKI_BUS_NONE,
-					slot == FKI_SHM_FB ? meta0 : size,
-					slot == FKI_SHM_FB ? meta1 : 0);
+	changed = bus_dev_upsert_locked(type, unit, dev_flags, slot, FKI_BUS_NONE,
+					is_fb ? meta0 : size,
+					is_fb ? meta1 : 0);
 	raw_spin_unlock_irqrestore(&bus_lock, flags);
 	if (changed > 0)
 		fki_event_raise(FKI_EVENT_BUS);
@@ -576,6 +603,9 @@ long fki_bus_op(struct fki_bus_req *req)
 		raw_spin_lock_irqsave(&bus_lock, flags);
 		bus_bl_req_pending = 0;
 		bus_host_events = 0;
+		bus_disp_present_mask = 0;
+		memset(bus_dmabufs, 0, sizeof(bus_dmabufs));
+		memset(bus_disp_present, 0, sizeof(bus_disp_present));
 		raw_spin_unlock_irqrestore(&bus_lock, flags);
 		req->result = 0;
 		return 0;
@@ -755,6 +785,56 @@ long fki_bus_op(struct fki_bus_req *req)
 		fki_shm_notify(req->unit, req->arg0, req->arg1);
 		req->result = 0;
 		return 0;
+
+	case FKI_BUS_OP_DISPLAY_GET: {
+		struct fki_bus_display *dst = req->buf;
+
+		if (req->unit >= FKI_MAX_DISPLAYS || !dst || req->len < sizeof(*dst)) {
+			req->result = -EINVAL;
+			return -EINVAL;
+		}
+		raw_spin_lock_irqsave(&bus_lock, flags);
+		*dst = bus_displays[req->unit];
+		dst->unit = req->unit;
+		raw_spin_unlock_irqrestore(&bus_lock, flags);
+		req->result = 0;
+		return 0;
+	}
+
+	case FKI_BUS_OP_DISPLAY_PRESENT: {
+		u32 unit = req->unit;
+		u32 w = (u32)(req->arg0 >> 32);
+		u32 h = (u32)(req->arg0 & 0xffffffffU);
+		u32 surf_id = (u32)(req->arg1 >> 32);
+		int direct = 0;
+		u32 i;
+
+		if (unit >= FKI_MAX_DISPLAYS) {
+			req->result = -EINVAL;
+			return -EINVAL;
+		}
+		if (surf_id != 0) {
+			raw_spin_lock_irqsave(&bus_lock, flags);
+			if ((bus_displays[unit].flags & FKI_DISPLAY_FLAG_DMABUF) != 0) {
+				for (i = 0; i < BUS_DMABUF_MAX; i++) {
+					if (bus_dmabufs[i].surface_id == surf_id) {
+						bus_disp_present[unit].surf_id = surf_id;
+						bus_disp_present[unit].width = w ? w : bus_dmabufs[i].width;
+						bus_disp_present[unit].height = h ? h : bus_dmabufs[i].height;
+						bus_disp_present[unit].seq++;
+						bus_disp_present_mask |= (1U << unit);
+						direct = 1;
+						break;
+					}
+				}
+			}
+			raw_spin_unlock_irqrestore(&bus_lock, flags);
+		}
+		if (direct)
+			bus_wake_host(FKI_BUS_HOST_EV_DISPLAY);
+		req->result = direct;
+		return direct;
+	}
 
 	default:
 		req->result = -ENOSYS;
@@ -1085,6 +1165,111 @@ static long bus_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return copy_to_user((void __user *)arg, &req, sizeof(req)) ? -EFAULT : 0;
 	}
 
+	case FKI_BUS_DISPLAY_SET: {
+		struct fki_bus_uapi_display d;
+		struct fki_bus_display *cur;
+		int changed;
+
+		if (copy_from_user(&d, (void __user *)arg, sizeof(d)))
+			return -EFAULT;
+		if (d.unit >= FKI_MAX_DISPLAYS)
+			return -EINVAL;
+		raw_spin_lock_irqsave(&bus_lock, flags);
+		cur = &bus_displays[d.unit];
+		changed = (cur->generation == 0 ||
+			   cur->connected != d.connected ||
+			   cur->width != d.width ||
+			   cur->height != d.height ||
+			   cur->refresh_hz != d.refresh_hz ||
+			   cur->mm_width != d.mm_width ||
+			   cur->mm_height != d.mm_height ||
+			   cur->flags != d.flags);
+		if (changed) {
+			cur->unit = d.unit;
+			cur->connected = d.connected ? 1U : 0U;
+			cur->width = d.width;
+			cur->height = d.height;
+			cur->refresh_hz = d.refresh_hz;
+			cur->mm_width = d.mm_width;
+			cur->mm_height = d.mm_height;
+			cur->flags = d.flags;
+			cur->generation++;
+			if (!cur->connected) {
+				bus_disp_present_mask &= ~(1U << d.unit);
+				bus_disp_present[d.unit].surf_id = 0;
+			}
+			bus_dev_upsert_locked(FKI_DEV_DISPLAY, d.unit,
+					      cur->connected ? (FKI_DEV_FLAG_PRESENT | FKI_DEV_FLAG_ACTIVE) : 0U,
+					      FKI_SHM_FB_UNIT(d.unit), FKI_BUS_NONE,
+					      ((u64)cur->width << 32) | cur->height,
+					      ((u64)cur->flags << 32) | (cur->refresh_hz & 0xffffU));
+		}
+		raw_spin_unlock_irqrestore(&bus_lock, flags);
+		if (changed)
+			fki_event_raise(FKI_EVENT_DISPLAY | FKI_EVENT_BUS);
+		return 0;
+	}
+
+	case FKI_BUS_DMABUF_STATE: {
+		struct fki_bus_uapi_dmabuf_state st;
+		u32 i;
+
+		if (copy_from_user(&st, (void __user *)arg, sizeof(st)))
+			return -EFAULT;
+		raw_spin_lock_irqsave(&bus_lock, flags);
+		if (st.surface_id == 0 && !st.present) {
+			memset(bus_dmabufs, 0, sizeof(bus_dmabufs));
+			bus_disp_present_mask = 0;
+		} else if (st.surface_id != 0) {
+			if (st.present) {
+				int free_idx = -1;
+				int found = -1;
+
+				for (i = 0; i < BUS_DMABUF_MAX; i++) {
+					if (bus_dmabufs[i].surface_id == st.surface_id) {
+						found = (int)i;
+						break;
+					}
+					if (bus_dmabufs[i].surface_id == 0 && free_idx < 0)
+						free_idx = (int)i;
+				}
+				if (found < 0)
+					found = (free_idx >= 0) ? free_idx : 0;
+				bus_dmabufs[found].surface_id = st.surface_id;
+				bus_dmabufs[found].width = st.width;
+				bus_dmabufs[found].height = st.height;
+			} else {
+				for (i = 0; i < BUS_DMABUF_MAX; i++) {
+					if (bus_dmabufs[i].surface_id == st.surface_id) {
+						bus_dmabufs[i].surface_id = 0;
+						bus_dmabufs[i].width = 0;
+						bus_dmabufs[i].height = 0;
+					}
+				}
+			}
+		}
+		raw_spin_unlock_irqrestore(&bus_lock, flags);
+		return 0;
+	}
+
+	case FKI_BUS_DISPLAY_TAKE_PRESENT: {
+		struct fki_bus_uapi_display_present out = {};
+		u32 i;
+
+		raw_spin_lock_irqsave(&bus_lock, flags);
+		out.pending_mask = bus_disp_present_mask;
+		for (i = 0; i < FKI_MAX_DISPLAYS; i++) {
+			out.surf_id[i] = bus_disp_present[i].surf_id;
+			out.width[i] = bus_disp_present[i].width;
+			out.height[i] = bus_disp_present[i].height;
+			out.seq[i] = bus_disp_present[i].seq;
+		}
+		bus_disp_present_mask = 0;
+		bus_host_events &= ~FKI_BUS_HOST_EV_DISPLAY;
+		raw_spin_unlock_irqrestore(&bus_lock, flags);
+		return copy_to_user((void __user *)arg, &out, sizeof(out)) ? -EFAULT : 0;
+	}
+
 	default:
 		return -ENOTTY;
 	}
@@ -1146,6 +1331,10 @@ int fki_bus_init(void)
 	memset(&bus_power, 0, sizeof(bus_power));
 	memset(&bus_backlight, 0, sizeof(bus_backlight));
 	memset(extdisks, 0, sizeof(extdisks));
+	memset(bus_displays, 0, sizeof(bus_displays));
+	memset(bus_dmabufs, 0, sizeof(bus_dmabufs));
+	memset(bus_disp_present, 0, sizeof(bus_disp_present));
+	bus_disp_present_mask = 0;
 	bus_power.ac_online = 1U;
 	bus_bl_req_pending = 0;
 	bus_host_events = 0;

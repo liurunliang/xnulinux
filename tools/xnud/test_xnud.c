@@ -25,6 +25,8 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
+#include <drm/drm_mode.h>
+#include "dmabuf_proto.h"
 #include "xnud.h"
 
 static int g_pass = 0;
@@ -439,6 +441,95 @@ static void test_power_scanner(const char *tmp)
 	xnud_power_destroy(pw);
 }
 
+/* ---- 6. Multi-display priority & DMA-BUF lifecycle / SCM_RIGHTS protocol ---- */
+static void test_drm_dmabuf_and_multidisplay(void)
+{
+	printf("=== 6. Multi-display priority & DMA-BUF protocol ===\n");
+	CHECK("eDP/LVDS/DSI outrank external DP/HDMI",
+	      xnud_drm_connector_priority(DRM_MODE_CONNECTOR_eDP) <
+	      xnud_drm_connector_priority(DRM_MODE_CONNECTOR_DisplayPort) &&
+	      xnud_drm_connector_priority(DRM_MODE_CONNECTOR_DisplayPort) <
+	      xnud_drm_connector_priority(DRM_MODE_CONNECTOR_HDMIA) &&
+	      xnud_drm_connector_priority(DRM_MODE_CONNECTOR_HDMIA) <
+	      xnud_drm_connector_priority(DRM_MODE_CONNECTOR_VGA));
+
+	uint32_t active[4]  = { 101, 102, 0, 0 };
+	uint32_t pending[4] = { 0, 103, 0, 0 };
+	CHECK("active scanout FB on output 0 cannot be reaped",
+	      !xnud_drm_dmabuf_can_reap(101, active, pending, 4));
+	CHECK("pending flip FB on output 1 cannot be reaped",
+	      !xnud_drm_dmabuf_can_reap(103, active, pending, 4));
+	CHECK("idle retired FB can be reaped immediately",
+	      xnud_drm_dmabuf_can_reap(104, active, pending, 4));
+
+	/* Verify SOCK_SEQPACKET + SCM_RIGHTS framing of xm2v_dmabuf_msg/reply. */
+	int sv[2];
+	assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+	int pfd[2];
+	assert(pipe(pfd) == 0);
+
+	struct xm2v_dmabuf_msg tx = {
+		.magic = XM2V_DMABUF_MAGIC,
+		.version = XM2V_DMABUF_VERSION,
+		.op = XM2V_DMABUF_OP_REGISTER,
+		.surface_id = 0x42,
+		.generation = 1,
+		.width = 1920,
+		.height = 1080,
+		.stride = 7680,
+		.drm_format = XM2V_DRM_FORMAT_XRGB8888,
+		.flags = XM2V_DMABUF_FLAG_DEDICATED,
+		.offset = 0,
+		.alloc_size = 8294400,
+		.modifier = XM2V_DRM_FORMAT_MOD_LINEAR,
+	};
+	struct iovec siov = { .iov_base = &tx, .iov_len = sizeof(tx) };
+	char scbuf[CMSG_SPACE(sizeof(int))];
+	memset(scbuf, 0, sizeof(scbuf));
+	struct msghdr smh;
+	memset(&smh, 0, sizeof(smh));
+	smh.msg_iov = &siov;
+	smh.msg_iovlen = 1;
+	smh.msg_control = scbuf;
+	smh.msg_controllen = sizeof(scbuf);
+	struct cmsghdr *scm = CMSG_FIRSTHDR(&smh);
+	scm->cmsg_level = SOL_SOCKET;
+	scm->cmsg_type = SCM_RIGHTS;
+	scm->cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(scm), &pfd[0], sizeof(int));
+	CHECK("SOCK_SEQPACKET sendmsg with SCM_RIGHTS succeeds",
+	      sendmsg(sv[0], &smh, 0) == (ssize_t)sizeof(tx));
+
+	struct xm2v_dmabuf_msg rx;
+	memset(&rx, 0, sizeof(rx));
+	struct iovec riov = { .iov_base = &rx, .iov_len = sizeof(rx) };
+	char rcbuf[CMSG_SPACE(sizeof(int))];
+	struct msghdr rmh;
+	memset(&rmh, 0, sizeof(rmh));
+	rmh.msg_iov = &riov;
+	rmh.msg_iovlen = 1;
+	rmh.msg_control = rcbuf;
+	rmh.msg_controllen = sizeof(rcbuf);
+	ssize_t rn = recvmsg(sv[1], &rmh, MSG_CMSG_CLOEXEC);
+	int got_fd = -1;
+	for (struct cmsghdr *cm = CMSG_FIRSTHDR(&rmh); cm; cm = CMSG_NXTHDR(&rmh, cm)) {
+		if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS)
+			memcpy(&got_fd, CMSG_DATA(cm), sizeof(int));
+	}
+	CHECK("SOCK_SEQPACKET recvmsg restores exact message + SCM_RIGHTS fd",
+	      rn == (ssize_t)sizeof(rx) &&
+	      rx.magic == XM2V_DMABUF_MAGIC &&
+	      rx.surface_id == 0x42 &&
+	      rx.width == 1920 && rx.height == 1080 &&
+	      got_fd >= 0);
+
+	if (got_fd >= 0) close(got_fd);
+	close(pfd[0]);
+	close(pfd[1]);
+	close(sv[0]);
+	close(sv[1]);
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/test-xnud-XXXXXX";
@@ -450,6 +541,7 @@ int main(void)
 	test_alsa_hotplug_selection(tmp);
 	test_gpu_async_tx_relay();
 	test_power_scanner(tmp);
+	test_drm_dmabuf_and_multidisplay();
 
 	rm_rf(tmp);
 

@@ -30,6 +30,187 @@
 #include <unistd.h>
 #include "xnu_m2v.h"
 #include "proto.h"
+#include "dmabuf_proto.h"
+
+extern Xm2vDmaBuf *xm2v_host_dmabuf_new(Xm2vDevice *dev, uint32_t width, uint32_t height,
+                                        uint32_t bytes_per_row, Xm2vDmaBufInfo *out_info);
+extern bool xm2v_host_dmabuf_blit_texture(Xm2vDmaBuf *db, const Xm2vTexture *tex,
+                                          uint32_t width, uint32_t height);
+extern void xm2v_host_dmabuf_release(Xm2vDmaBuf *db);
+
+/* ---- Zero-copy DisplayPipe DMA-BUF export cache (per-connection) ---- */
+#define SV_DMABUF_SLOTS 16
+struct sv_dmabuf_slot {
+    uint32_t surface_id;
+    uint32_t generation;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t drm_format;
+    uint64_t last_used;
+    Xm2vDmaBuf *db;
+};
+static int dmabuf_sock = -1;
+static bool dmabuf_tried = false;
+static uint64_t dmabuf_clock = 0;
+static uint32_t dmabuf_next_gen = 1;
+static struct sv_dmabuf_slot dmabuf_slots[SV_DMABUF_SLOTS];
+
+static uint32_t mtl_fmt_to_drm(uint64_t fmt) {
+    switch (fmt) {
+    case 80: case 81: return XM2V_DRM_FORMAT_XRGB8888;    /* BGRA8Unorm[_sRGB] */
+    case 70: case 71: return XM2V_DRM_FORMAT_XBGR8888;    /* RGBA8Unorm[_sRGB] */
+    case 90:          return XM2V_DRM_FORMAT_XRGB2101010; /* BGR10A2Unorm */
+    default:          return 0;
+    }
+}
+
+static int dmabuf_ensure_sock(void) {
+    if (dmabuf_sock >= 0) return dmabuf_sock;
+    if (dmabuf_tried) return -1;
+    dmabuf_tried = true;
+    const char *path = getenv("XNUD_DMABUF_SOCK");
+    if (!path || !path[0]) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) return -1;
+    strncpy(sa.sun_path, path, sizeof sa.sun_path - 1);
+    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    if (connect(s, (struct sockaddr *)&sa, sizeof sa) < 0) {
+        close(s);
+        return -1;
+    }
+    dmabuf_sock = s;
+    return dmabuf_sock;
+}
+
+static bool dmabuf_rpc(const struct xm2v_dmabuf_msg *msg, int send_fd) {
+    int s = dmabuf_ensure_sock();
+    if (s < 0) return false;
+    struct iovec iov = { .iov_base = (void *)msg, .iov_len = sizeof *msg };
+    struct msghdr mh;
+    memset(&mh, 0, sizeof mh);
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } cbuf;
+    if (send_fd >= 0) {
+        memset(&cbuf, 0, sizeof cbuf);
+        mh.msg_control = cbuf.buf;
+        mh.msg_controllen = sizeof cbuf.buf;
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &send_fd, sizeof(int));
+    }
+    ssize_t w;
+    do { w = sendmsg(s, &mh, MSG_NOSIGNAL); } while (w < 0 && errno == EINTR);
+    if (w != (ssize_t)sizeof *msg) {
+        close(dmabuf_sock); dmabuf_sock = -1;
+        return false;
+    }
+    struct xm2v_dmabuf_reply rep;
+    ssize_t r;
+    do { r = recv(s, &rep, sizeof rep, 0); } while (r < 0 && errno == EINTR);
+    if (r != (ssize_t)sizeof rep || rep.magic != XM2V_DMABUF_MAGIC) {
+        close(dmabuf_sock); dmabuf_sock = -1;
+        return false;
+    }
+    return rep.status == 0;
+}
+
+static void dmabuf_drop_slot(struct sv_dmabuf_slot *sl) {
+    if (!sl->db) return;
+    if (dmabuf_sock >= 0) {
+        struct xm2v_dmabuf_msg msg;
+        memset(&msg, 0, sizeof msg);
+        msg.magic = XM2V_DMABUF_MAGIC;
+        msg.version = XM2V_DMABUF_VERSION;
+        msg.op = XM2V_DMABUF_OP_UNREGISTER;
+        msg.surface_id = sl->surface_id;
+        msg.generation = sl->generation;
+        (void)dmabuf_rpc(&msg, -1);
+    }
+    xm2v_host_dmabuf_release(sl->db);
+    memset(sl, 0, sizeof *sl);
+}
+
+static void sv_fail(uint32_t op);
+static bool dmabuf_present_surface(Xm2vDevice *dev, const Xm2vTexture *tex,
+                                   uint32_t sid, uint32_t w, uint32_t h, uint64_t fmt) {
+    uint32_t drm_fmt = mtl_fmt_to_drm(fmt);
+    if (!dev || !tex || !sid || !w || !h || !drm_fmt) return false;
+    if (dmabuf_ensure_sock() < 0) return false;
+
+    struct sv_dmabuf_slot *slot = 0, *free_sl = 0, *lru_sl = &dmabuf_slots[0];
+    for (int i = 0; i < SV_DMABUF_SLOTS; i++) {
+        if (dmabuf_slots[i].db && dmabuf_slots[i].surface_id == sid) {
+            slot = &dmabuf_slots[i];
+            break;
+        }
+        if (!dmabuf_slots[i].db && !free_sl) free_sl = &dmabuf_slots[i];
+        if (dmabuf_slots[i].last_used < lru_sl->last_used) lru_sl = &dmabuf_slots[i];
+    }
+    if (slot && (slot->width != w || slot->height != h || slot->drm_format != drm_fmt)) {
+        dmabuf_drop_slot(slot);
+        free_sl = slot;
+        slot = 0;
+    }
+    if (!slot) {
+        slot = free_sl ? free_sl : lru_sl;
+        if (slot->db) dmabuf_drop_slot(slot);
+        Xm2vDmaBufInfo info;
+        memset(&info, 0, sizeof info);
+        info.fd = -1;
+        Xm2vDmaBuf *db = xm2v_host_dmabuf_new(dev, w, h, w * 4U, &info);
+        if (!db || info.fd < 0) {
+            if (info.fd >= 0) close(info.fd);
+            if (db) xm2v_host_dmabuf_release(db);
+            return false;
+        }
+        uint32_t gen = dmabuf_next_gen++;
+        if (!gen) gen = dmabuf_next_gen++;
+        struct xm2v_dmabuf_msg msg;
+        memset(&msg, 0, sizeof msg);
+        msg.magic = XM2V_DMABUF_MAGIC;
+        msg.version = XM2V_DMABUF_VERSION;
+        msg.op = XM2V_DMABUF_OP_REGISTER;
+        msg.surface_id = sid;
+        msg.generation = gen;
+        msg.width = info.width;
+        msg.height = info.height;
+        msg.stride = info.stride;
+        msg.drm_format = drm_fmt;
+        msg.flags = info.dedicated ? XM2V_DMABUF_FLAG_DEDICATED : 0U;
+        msg.offset = info.offset;
+        msg.alloc_size = info.alloc_size;
+        msg.modifier = info.modifier;
+        bool reg_ok = dmabuf_rpc(&msg, info.fd);
+        close(info.fd);
+        if (!reg_ok) {
+            xm2v_host_dmabuf_release(db);
+            return false;
+        }
+        slot->surface_id = sid;
+        slot->generation = gen;
+        slot->width = info.width;
+        slot->height = info.height;
+        slot->stride = info.stride;
+        slot->drm_format = drm_fmt;
+        slot->db = db;
+    }
+    slot->last_used = ++dmabuf_clock;
+    if (!xm2v_host_dmabuf_blit_texture(slot->db, tex, w, h)) {
+        sv_fail(OP_xm2v_dmabuf_present);
+        return false;
+    }
+    return true;
+}
 
 struct sbuf { Xm2vBuffer *buf; uint8_t *mem; uint64_t len, opts, *hash; int refs; bool released; };	// what the client has of a buffer
 struct sarg { uint64_t buf_id, base; };	// an argument encoder's argument buffer
@@ -410,6 +591,25 @@ static void serve(void) {
                       h.op == OP_xm2v_render_encoder_set_vertex_bytes ? xm2v_render_encoder_set_vertex_bytes(e, m, len, (uint32_t)index) :
                                                                         xm2v_render_encoder_set_fragment_bytes(e, m, len, (uint32_t)index);
             if (!ok) sv_fail(h.op);
+            break; }
+
+        case OP_xm2v_dmabuf_present: {
+            void *dev = sv_obj(sv_u64(&m)), *tex = sv_obj(sv_u64(&m));
+            uint64_t sid = sv_u64(&m), w = sv_u64(&m), h_px = sv_u64(&m), fmt = sv_u64(&m);
+            bool ok = !sv_bad && dmabuf_present_surface(dev, tex, (uint32_t)sid, (uint32_t)w, (uint32_t)h_px, fmt);
+            sv_answer_u64(h.req, ok ? 1ULL : 0ULL);
+            break; }
+        case OP_xm2v_dmabuf_release_surface: {
+            (void)sv_u64(&m);
+            uint32_t sid = (uint32_t)sv_u64(&m);
+            if (!sv_bad && sid) {
+                for (int i = 0; i < SV_DMABUF_SLOTS; i++) {
+                    if (dmabuf_slots[i].db && dmabuf_slots[i].surface_id == sid) {
+                        dmabuf_drop_slot(&dmabuf_slots[i]);
+                        break;
+                    }
+                }
+            }
             break; }
 
 #include "gen_server.inc"

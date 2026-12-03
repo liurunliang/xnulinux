@@ -254,21 +254,29 @@ struct linux64_chan_req {
 #define LINUX64_EVENT_BIT_POWER   18U
 #define LINUX64_EVENT_BIT_EXTDISK 19U
 #define LINUX64_EVENT_BIT_NET     20U
+#define LINUX64_EVENT_BIT_DISPLAY 21U
 #define LINUX64_EVENT_BUS         (1U << LINUX64_EVENT_BIT_BUS)
 #define LINUX64_EVENT_INPUT       (1U << LINUX64_EVENT_BIT_INPUT)
 #define LINUX64_EVENT_POWER       (1U << LINUX64_EVENT_BIT_POWER)
 #define LINUX64_EVENT_EXTDISK     (1U << LINUX64_EVENT_BIT_EXTDISK)
 #define LINUX64_EVENT_NET         (1U << LINUX64_EVENT_BIT_NET)
+#define LINUX64_EVENT_DISPLAY     (1U << LINUX64_EVENT_BIT_DISPLAY)
 #define LINUX64_EVENT_BUS_MASK    (LINUX64_EVENT_BUS | LINUX64_EVENT_INPUT | LINUX64_EVENT_POWER | \
-				   LINUX64_EVENT_EXTDISK | LINUX64_EVENT_NET)
+				   LINUX64_EVENT_EXTDISK | LINUX64_EVENT_NET | LINUX64_EVENT_DISPLAY)
 
-/* Unified SHM slot indices (LINUX64_BUS_OP_SHM_NOTIFY). */
+/* Unified SHM slot indices (LINUX64_BUS_OP_SHM_NOTIFY / SHM_REGISTER). */
 enum linux64_shm_slot {
 	LINUX64_SHM_FB    = 0,
+	LINUX64_SHM_FB0   = 0,
 	LINUX64_SHM_AUDIO = 1,
 	LINUX64_SHM_CLIP  = 2,
+	LINUX64_SHM_FB1   = 3,
+	LINUX64_SHM_FB2   = 4,
+	LINUX64_SHM_FB3   = 5,
 	LINUX64_SHM_SLOTS = 8,
 };
+#define LINUX64_MAX_DISPLAYS    4U
+#define LINUX64_SHM_FB_UNIT(u)  ((u) == 0U ? (unsigned int)LINUX64_SHM_FB0 : (unsigned int)(LINUX64_SHM_FB1 + ((u) - 1U)))
 
 /* Unified FKI-Bus device types and directory entries (LINUX64_CALL_BUS). */
 enum linux64_dev_type {
@@ -334,6 +342,23 @@ struct linux64_bus_extdisk {
 	__UINT32_TYPE__ reserved;
 };
 
+#define LINUX64_DISPLAY_FLAG_BUILTIN (1U << 0)
+#define LINUX64_DISPLAY_FLAG_HIDPI   (1U << 1)
+#define LINUX64_DISPLAY_FLAG_DMABUF  (1U << 2)
+
+struct linux64_bus_display {
+	__UINT32_TYPE__ unit;
+	__UINT32_TYPE__ connected;
+	__UINT32_TYPE__ width;
+	__UINT32_TYPE__ height;
+	__UINT32_TYPE__ refresh_hz;
+	__UINT32_TYPE__ mm_width;
+	__UINT32_TYPE__ mm_height;
+	__UINT32_TYPE__ flags;
+	__UINT32_TYPE__ generation;
+	__UINT32_TYPE__ reserved;
+};
+
 enum linux64_bus_op_code {
 	LINUX64_BUS_OP_RESET           = 0,
 	LINUX64_BUS_OP_TABLE_READ      = 1,
@@ -347,6 +372,10 @@ enum linux64_bus_op_code {
 	LINUX64_BUS_OP_EXTDISK_EJECT   = 9,
 	LINUX64_BUS_OP_EXTDISK_DISCARD = 10,
 	LINUX64_BUS_OP_SHM_NOTIFY      = 11,
+	LINUX64_BUS_OP_DISPLAY_GET     = 12,
+	LINUX64_BUS_OP_DISPLAY_PRESENT = 13,
+	LINUX64_BUS_OP_SHM_REGISTER    = 14,
+	LINUX64_BUS_OP_SHM_UNREGISTER  = 15,
 };
 
 struct linux64_bus_req {

@@ -434,6 +434,11 @@ void xm2v_shared_event_handle_release(Xm2vSharedEventHandle *h);
 Xm2vFence *xm2v_fence_new(Xm2vDevice *dev);
 void xm2v_fence_release(Xm2vFence *f);
 
+/* DisplayPipe DMA-BUF Direct Scanout (zero-readback GPU-to-DRM presentation) */
+bool xm2v_dmabuf_present(Xm2vDevice *dev, Xm2vTexture *tex, uint32_t surface_id,
+                         uint32_t width, uint32_t height, uint64_t pixel_format);
+void xm2v_dmabuf_release_surface(Xm2vDevice *dev, uint32_t surface_id);
+
 #ifdef __cplusplus
 }
 #endif

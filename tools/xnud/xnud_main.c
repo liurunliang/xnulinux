@@ -34,7 +34,8 @@
 #include "../../fki-ko/fki_bus_uapi.h"
 #include "xnud.h"
 
-#define DEFAULT_CTL_SOCK "/run/xnulinux-direct/xnud.sock"
+#define DEFAULT_CTL_SOCK    "/run/xnulinux-direct/xnud.sock"
+#define DEFAULT_DMABUF_SOCK "/run/xnulinux-direct/xnud-dmabuf.sock"
 
 static void on_sigusr2(int sig)
 {
@@ -48,7 +49,7 @@ static void usage(const char *prog)
 		"Usage:\n"
 		"  %s [daemon options]\n"
 		"  %s --probe [--card PATH] [--connector NAME] [--mode WxH[@HZ]]\n"
-		"  %s ctl [--sock PATH] <status|attach|detach|disk-attach [--ro] PATH|disk-detach [SLOT]|disk-status>\n"
+		"  %s ctl [--sock PATH] <status|attach|detach|screenshot PATH [UNIT]|disk-attach [--ro] PATH|disk-detach [SLOT]|disk-status>\n"
 		"\nDaemon options:\n"
 		"  --early-black              Take DRM master and scan out black while waiting for /dev/xnu-fb\n"
 		"  --tty PATH                 Console TTY for KD_GRAPHICS (default: stdin or /dev/tty0)\n"
@@ -82,6 +83,7 @@ static void usage(const char *prog)
 		"  --rootfs PATH              macOS rootfs image/disk path (excluded from USB hotplug)\n"
 		"  --no-auto-usb-disk         Disable automatic USB disk hotplug to XnuExtDisk\n"
 		"  --ctl-sock PATH            Unix control socket (default: %s, 'none' to disable)\n"
+		"  --dmabuf-sock PATH         Vulkan DMA-BUF SOCK_SEQPACKET socket (local-vk, 'none' to disable)\n"
 		"  --ready-file PATH          Atomically create PATH once GPU+DRM are initialized\n"
 		"  --hotkey-pid PID           Suspend display & send SIGUSR1 to PID on escape hotkey\n"
 		"  -v, --verbose              Verbose logging\n",
@@ -240,6 +242,8 @@ static uint64_t desired_timer_ms(const struct xnud_drm *drm, const struct xnud_i
 		return 100;
 	if (drm && !xnud_drm_is_suspended(drm) && !xnud_drm_pipe_driven(drm))
 		return xnud_drm_frame_interval_ms(drm);
+	if (drm && xnud_drm_needs_secondary_poll(drm))
+		return 200;
 	if (gpu && xnud_gpu_needs_timer(gpu))
 		return 100;
 	return 0; /* Zero idle wakeups once DisplayPipe is active and no periodic task is pending. */
@@ -270,11 +274,11 @@ static void handle_ctl_connection(int listen_fd, struct xnud_drm *drm, struct xn
 		while (n > 0 && (req[n - 1] == '\n' || req[n - 1] == '\r'))
 			req[--n] = '\0';
 
-		char resp[2048];
+		char resp[3072];
 		resp[0] = '\0';
 
 		if (strcmp(req, "status") == 0) {
-			char s_drm[256], s_in[256], s_aud[256], s_gpu[256], s_st[384], s_pw[256];
+			char s_drm[640], s_in[256], s_aud[256], s_gpu[256], s_st[384], s_pw[256];
 			xnud_drm_format_status(drm, s_drm, sizeof(s_drm));
 			xnud_input_format_status(input, s_in, sizeof(s_in));
 			xnud_audio_format_status(audio, s_aud, sizeof(s_aud));
@@ -301,6 +305,31 @@ static void handle_ctl_connection(int listen_fd, struct xnud_drm *drm, struct xn
 			} else {
 				snprintf(resp, sizeof(resp), "ERR failed to re-acquire DRM display\n");
 			}
+		} else if (strncmp(req, "screenshot ", 11) == 0) {
+			const char *p = req + 11;
+			while (*p == ' ')
+				p++;
+			char path[512];
+			uint32_t unit = 0;
+			const char *sp = strchr(p, ' ');
+			if (sp) {
+				size_t plen = (size_t)(sp - p);
+				if (plen >= sizeof(path))
+					plen = sizeof(path) - 1;
+				memcpy(path, p, plen);
+				path[plen] = '\0';
+				while (*sp == ' ')
+					sp++;
+				if (*sp)
+					unit = (uint32_t)strtoul(sp, NULL, 0);
+			} else {
+				snprintf(path, sizeof(path), "%.511s", p);
+			}
+			char ebuf[256];
+			if (xnud_drm_screenshot_ppm(drm, unit, path, ebuf, sizeof(ebuf)) == 0)
+				snprintf(resp, sizeof(resp), "OK screenshot unit=%u %s\n", unit, path);
+			else
+				snprintf(resp, sizeof(resp), "ERR %s\n", ebuf);
 		} else if (strcmp(req, "disk-status") == 0) {
 			char s_st[512];
 			xnud_storage_format_status(storage, s_st, sizeof(s_st));
@@ -447,6 +476,8 @@ int main(int argc, char **argv)
 			cfg.auto_usb_disk = false;
 		} else if (strcmp(argv[i], "--ctl-sock") == 0 && i + 1 < argc) {
 			cfg.ctl_sock_path = argv[++i];
+		} else if (strcmp(argv[i], "--dmabuf-sock") == 0 && i + 1 < argc) {
+			cfg.dmabuf_sock_path = argv[++i];
 		} else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
 			cfg.ready_file_path = argv[++i];
 		} else if (strcmp(argv[i], "--hotkey-pid") == 0 && i + 1 < argc) {
@@ -465,6 +496,9 @@ int main(int argc, char **argv)
 
 	if (cfg.do_probe)
 		return xnud_drm_run_probe(cfg.want_card, cfg.want_conn, cfg.want_mode);
+
+	if (!cfg.dmabuf_sock_path && cfg.gpu_mode == XNUD_GPU_LOCAL_VK)
+		cfg.dmabuf_sock_path = DEFAULT_DMABUF_SOCK;
 
 	signal(SIGPIPE, SIG_IGN);
 	struct sigaction sa2;
@@ -631,8 +665,14 @@ int main(int argc, char **argv)
 				xnud_drm_on_drm_fd(drm);
 				break;
 			case XNUD_EP_FB:
-				if (xnud_drm_on_fb_fd(drm, evs[i].events))
+				if (xnud_drm_on_fb_fd(drm, fd, evs[i].events))
 					stop = true;
+				break;
+			case XNUD_EP_DMABUF_LISTEN:
+				xnud_drm_on_dmabuf_listen(drm);
+				break;
+			case XNUD_EP_DMABUF_CONN:
+				xnud_drm_on_dmabuf_conn(drm, fd, evs[i].events);
 				break;
 			case XNUD_EP_EVDEV:
 				if (xnud_input_on_fd(input, fd)) {
@@ -658,6 +698,8 @@ int main(int argc, char **argv)
 						xnud_power_on_bus_event(power);
 					if (binfo.host_events & FKI_BUS_HOST_EV_EXTDISK)
 						xnud_storage_on_bus_event(storage);
+					if (binfo.host_events & FKI_BUS_HOST_EV_DISPLAY)
+						xnud_drm_on_bus_event(drm);
 				}
 				break;
 			}

@@ -85,6 +85,7 @@ struct xnud_input {
 	bool lctrl, rctrl, lalt, ralt;
 	bool grab;
 	bool rel_mouse;
+	bool cfg_rel_mouse;
 	bool natural_scroll;
 	bool suspended;
 	bool use_bus_ioctl;
@@ -267,6 +268,7 @@ struct xnud_input *xnud_input_create(int epfd, uint32_t scr_w, uint32_t scr_h,
 	in->ptr_y = (double)in->scr_h / 2.0;
 	in->grab = grab;
 	in->rel_mouse = rel_mouse;
+	in->cfg_rel_mouse = rel_mouse;
 	in->natural_scroll = natural_scroll;
 	return in;
 }
@@ -313,6 +315,19 @@ void xnud_input_set_screen_size(struct xnud_input *in, uint32_t w, uint32_t h)
 		in->ptr_x = (double)(w - 1);
 	if (in->ptr_y >= (double)h)
 		in->ptr_y = (double)(h - 1);
+}
+
+void xnud_input_set_multi_display(struct xnud_input *in, bool multi)
+{
+	if (!in)
+		return;
+	/* Relative pointer motion lets macOS span the cursor across arbitrary multi-monitor layouts. */
+	bool want_rel = multi ? true : in->cfg_rel_mouse;
+	if (in->rel_mouse != want_rel) {
+		in->rel_mouse = want_rel;
+		xnud_log("input", "pointer mode -> %s (multi_display=%d)",
+			 in->rel_mouse ? "relative" : "absolute", multi ? 1 : 0);
+	}
 }
 
 void xnud_input_scan(struct xnud_input *in)

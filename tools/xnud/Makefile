@@ -4,7 +4,7 @@
 CC      ?= cc
 OUT     ?= xnud
 CFLAGS  ?= -O2 -Wall -Wextra -Werror
-CPPFLAGS += -I. -I../hosted -I../../gpu/xnu-drm
+CPPFLAGS += -I. -I../hosted -I../../gpu/xnu-drm -I../../gpu/xnu-m2v-remote
 
 DRM_CFLAGS   := $(shell pkg-config --cflags libdrm 2>/dev/null || echo -I/usr/include/libdrm)
 DRM_LIBS     := $(shell pkg-config --libs libdrm 2>/dev/null || echo -ldrm)
@@ -24,18 +24,18 @@ ALL_CFLAGS  := $(CFLAGS) $(CPPFLAGS) $(DRM_CFLAGS) $(ALSA_CFLAGS) $(PULSE_CFLAGS
 ALL_LDFLAGS := $(DRM_LIBS) $(ALSA_LIBS) $(PULSE_LIBS) -pthread
 
 SRCS := xnud_main.c xnud_udev.c xnud_drm.c xnud_input.c xnud_audio.c xnud_storage.c xnud_gpu.c xnud_power.c
-TEST_SRCS := test_xnud.c xnud_udev.c xnud_audio.c xnud_storage.c xnud_gpu.c xnud_power.c
+TEST_SRCS := test_xnud.c xnud_udev.c xnud_drm.c xnud_input.c xnud_audio.c xnud_storage.c xnud_gpu.c xnud_power.c
 
 .PHONY: all test clean
 
 all: $(OUT)
 
-$(OUT): $(SRCS) xnud.h ../../fki-ko/fki_bus_uapi.h ../hosted/xnu_audio_shm.h ../../gpu/xnu-drm/xnudrm_proto.h
+$(OUT): $(SRCS) xnud.h ../../fki-ko/fki_bus_uapi.h ../hosted/xnu_audio_shm.h ../../gpu/xnu-drm/xnudrm_proto.h ../../gpu/xnu-m2v-remote/dmabuf_proto.h
 	@mkdir -p "$(dir $(OUT))"
 	$(CC) $(ALL_CFLAGS) $(SRCS) -o $@ $(ALL_LDFLAGS)
 
-test_xnud: $(TEST_SRCS) xnud.h ../../fki-ko/fki_bus_uapi.h ../hosted/xnu_audio_shm.h ../../gpu/xnu-drm/xnudrm_proto.h
-	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer $(CPPFLAGS) $(ALSA_CFLAGS) $(PULSE_CFLAGS) -pthread $(TEST_SRCS) -o $@ $(ALSA_LIBS) $(PULSE_LIBS) -pthread
+test_xnud: $(TEST_SRCS) xnud.h ../../fki-ko/fki_bus_uapi.h ../hosted/xnu_audio_shm.h ../../gpu/xnu-drm/xnudrm_proto.h ../../gpu/xnu-m2v-remote/dmabuf_proto.h
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer $(CPPFLAGS) $(DRM_CFLAGS) $(ALSA_CFLAGS) $(PULSE_CFLAGS) -pthread $(TEST_SRCS) -o $@ $(DRM_LIBS) $(ALSA_LIBS) $(PULSE_LIBS) -pthread
 
 test: test_xnud
 	./test_xnud
