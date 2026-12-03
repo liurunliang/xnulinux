@@ -530,6 +530,117 @@ static void test_drm_dmabuf_and_multidisplay(void)
 	close(sv[1]);
 }
 
+/* ---- 7. Host Control Bridge (Wi-Fi parsers, ALSA list, telemetry, NDJSON RPC) ---- */
+static void test_hostctl_bridge(const char *root)
+{
+	printf("=== 7. Host Control Bridge (Phase 3.1) ===\n");
+
+	/* 7a. nmcli terse parser: escaped colons, deduplication, connected-first sorting */
+	const char *nmcli_out =
+		" :HiddenEmpty:90:WPA2\n"
+		" ::95:WPA2\n"
+		" :OfficeWiFi:62:WPA2\n"
+		"*:Home\\:5G:78:WPA2 WPA3\n"
+		" :OfficeWiFi:88:WPA2\n"
+		" :CafeFree:45:--\n";
+	struct xnud_wifi_net nets[8];
+	size_t n = xnud_hostctl_parse_nmcli_wifi(nmcli_out, nets, 8);
+	CHECK("nmcli parses 4 unique non-empty SSIDs", n == 4);
+	CHECK("nmcli sorts connected network first and unescapes colon",
+	      n >= 1 && nets[0].connected && strcmp(nets[0].ssid, "Home:5G") == 0 && nets[0].signal == 78);
+	CHECK("nmcli deduplicates OfficeWiFi keeping highest signal (88)",
+	      n >= 3 && strcmp(nets[2].ssid, "OfficeWiFi") == 0 && nets[2].signal == 88);
+	CHECK("nmcli maps '--' security to Open",
+	      n >= 4 && strcmp(nets[3].ssid, "CafeFree") == 0 && strcmp(nets[3].security, "Open") == 0);
+
+	/* 7b. iwctl parser: ANSI strip, connected '>' marker, multi-word SSID, star bars */
+	const char *iwctl_out =
+		"\x1b[0m                               Available networks\n"
+		"--------------------------------------------------------------------------------\n"
+		"  Network name                      Security          Signal\n"
+		"--------------------------------------------------------------------------------\n"
+		"  \x1b[1;90m>\x1b[0m  My Studio Net                  psk               ****\n"
+		"     Guest Hotspot                  open              **\n"
+		"     Corp EAP                       8021x             ***\n";
+	n = xnud_hostctl_parse_iwctl_wifi(iwctl_out, nets, 8);
+	CHECK("iwctl parses 3 networks with ANSI codes stripped", n == 3);
+	CHECK("iwctl detects connected multi-word SSID with 4-star signal",
+	      n >= 1 && nets[0].connected && strcmp(nets[0].ssid, "My Studio Net") == 0 &&
+	      strcmp(nets[0].security, "WPA2") == 0 && nets[0].signal == 95);
+	CHECK("iwctl sorts remaining networks by descending signal",
+	      n == 3 && strcmp(nets[1].ssid, "Corp EAP") == 0 && nets[1].signal == 75 &&
+	      strcmp(nets[2].ssid, "Guest Hotspot") == 0 && strcmp(nets[2].security, "Open") == 0);
+
+	/* 7c. Multi-PCM ALSA playback enumeration from synthetic /proc/asound/pcm */
+	char pcm_file[1024], sys_snd[1024], p[1024];
+	fmt_path(pcm_file, sizeof(pcm_file), root, "asound_pcm");
+	fmt_path(sys_snd, sizeof(sys_snd), root, "hc_sys_sound");
+	mkdir_p(sys_snd);
+	fmt_path(p, sizeof(p), sys_snd, "card0"); mkdir_p(p);
+	fmt_path(p, sizeof(p), sys_snd, "card0/id"); write_file(p, "PCH\n");
+	write_file(pcm_file,
+		   "00-00: ALC233 Analog : ALC233 Analog : playback 1 : capture 1\n"
+		   "00-02: Mic Only : Mic Only : capture 1\n"
+		   "00-03: HDMI 0 : HDMI 0 : playback 1\n");
+	struct xnud_audio_device adevs[8];
+	int na = xnud_audio_list_outputs_from_paths(pcm_file, sys_snd, adevs, 8);
+	CHECK("enumerates playback-only PCMs (skips capture-only)",
+	      na == 2 && strcmp(adevs[0].id, "plughw:0,0") == 0 &&
+	      strcmp(adevs[1].id, "plughw:0,3") == 0 &&
+	      strstr(adevs[0].name, "PCH") != NULL && strstr(adevs[1].name, "HDMI 0") != NULL);
+
+	/* 7d. Host hardware telemetry collector on synthetic procfs/hwmon */
+	char f_load[1024], f_mem[1024], f_up[1024], d_hw[1024];
+	fmt_path(f_load, sizeof(f_load), root, "loadavg");
+	fmt_path(f_mem, sizeof(f_mem), root, "meminfo");
+	fmt_path(f_up, sizeof(f_up), root, "uptime");
+	fmt_path(d_hw, sizeof(d_hw), root, "hwmon");
+	write_file(f_load, "0.75 0.50 0.25 1/200 1234\n");
+	write_file(f_mem, "MemTotal:        4096000 kB\nMemFree:         1024000 kB\nMemAvailable:    2048000 kB\n");
+	write_file(f_up, "3661.42 7000.00\n");
+	mkdir_p(d_hw);
+	fmt_path(p, sizeof(p), d_hw, "hwmon0"); mkdir_p(p);
+	fmt_path(p, sizeof(p), d_hw, "hwmon0/name"); write_file(p, "acpitz\n");
+	fmt_path(p, sizeof(p), d_hw, "hwmon0/temp1_input"); write_file(p, "39000\n");
+	fmt_path(p, sizeof(p), d_hw, "hwmon1"); mkdir_p(p);
+	fmt_path(p, sizeof(p), d_hw, "hwmon1/name"); write_file(p, "coretemp\n");
+	fmt_path(p, sizeof(p), d_hw, "hwmon1/temp1_input"); write_file(p, "52500\n");
+	fmt_path(p, sizeof(p), d_hw, "hwmon2"); mkdir_p(p);
+	fmt_path(p, sizeof(p), d_hw, "hwmon2/name"); write_file(p, "amdgpu\n");
+	fmt_path(p, sizeof(p), d_hw, "hwmon2/temp1_input"); write_file(p, "47000\n");
+	fmt_path(p, sizeof(p), d_hw, "hwmon2/fan1_input"); write_file(p, "1850\n");
+	struct xnud_telemetry tel;
+	xnud_hostctl_collect_telemetry_paths(f_load, f_mem, f_up, d_hw, &tel);
+	CHECK("telemetry parses load, memory, uptime, coretemp over acpitz, GPU temp, and fan RPM",
+	      tel.load1 > 0.7 && tel.load1 < 0.8 &&
+	      tel.mem_total_mb == 4000 && tel.mem_used_mb == 2000 &&
+	      tel.uptime_s == 3661 &&
+	      tel.cpu_temp_mc == 52500 && tel.gpu_temp_mc == 47000 && tel.fan_rpm == 1850);
+
+	/* 7e. NDJSON RPC handler checks (ping, status, input validation, unknown op) */
+	char resp[4096];
+	xnud_hostctl_handle_line(NULL, "{\"id\":7,\"op\":\"ping\"}", resp, sizeof(resp));
+	CHECK("RPC ping returns ok + version 1",
+	      strcmp(resp, "{\"id\":7,\"ok\":true,\"version\":1}\n") == 0);
+
+	xnud_hostctl_handle_line(NULL, "{\"id\":8,\"op\":\"bogus\"}", resp, sizeof(resp));
+	CHECK("RPC unknown op returns structured JSON error",
+	      strstr(resp, "\"id\":8") != NULL && strstr(resp, "\"ok\":false") != NULL);
+
+	xnud_hostctl_handle_line(NULL, "{\"id\":9,\"op\":\"wifi_connect\",\"ssid\":\"bad\\nssid\"}",
+				 resp, sizeof(resp));
+	CHECK("RPC rejects control characters in Wi-Fi SSID",
+	      strstr(resp, "\"ok\":false") != NULL && strstr(resp, "invalid SSID") != NULL);
+
+	xnud_hostctl_handle_line(NULL, "{\"id\":10,\"op\":\"status\"}", resp, sizeof(resp));
+	CHECK("RPC status returns complete structured JSON snapshot",
+	      strstr(resp, "\"id\":10,\"ok\":true") != NULL &&
+	      strstr(resp, "\"host\":{") != NULL &&
+	      strstr(resp, "\"net\":{") != NULL &&
+	      strstr(resp, "\"audio\":{") != NULL &&
+	      strstr(resp, "\"disks\":[") != NULL);
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/test-xnud-XXXXXX";
@@ -542,6 +653,7 @@ int main(void)
 	test_gpu_async_tx_relay();
 	test_power_scanner(tmp);
 	test_drm_dmabuf_and_multidisplay();
+	test_hostctl_bridge(tmp);
 
 	rm_rf(tmp);
 

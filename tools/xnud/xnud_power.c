@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,6 +28,7 @@
 #include "xnud.h"
 
 struct xnud_power {
+	pthread_mutex_t mu;
 	char bus_dev[128];
 	int ac_online;           /* 1 = AC, 0 = battery */
 	bool has_battery;
@@ -323,6 +325,7 @@ struct xnud_power *xnud_power_create(const struct xnud_config *cfg)
 	struct xnud_power *pw = calloc(1, sizeof(*pw));
 	if (!pw)
 		return NULL;
+	pthread_mutex_init(&pw->mu, NULL);
 	snprintf(pw->bus_dev, sizeof(pw->bus_dev), "%s",
 		 (cfg && cfg->bus_dev_path) ? cfg->bus_dev_path : FKI_BUS_DEV_PATH);
 	xnud_power_scan_paths(pw, "/sys/class/power_supply",
@@ -336,6 +339,9 @@ struct xnud_power *xnud_power_create(const struct xnud_config *cfg)
 
 void xnud_power_destroy(struct xnud_power *pw)
 {
+	if (!pw)
+		return;
+	pthread_mutex_destroy(&pw->mu);
 	free(pw);
 }
 
@@ -348,19 +354,40 @@ void xnud_power_on_uevent(struct xnud_power *pw, const struct xnud_uevent *ev)
 	    strcmp(ev->subsystem, "acpi") != 0)
 		return;
 
+	pthread_mutex_lock(&pw->mu);
 	int old_ac = pw->ac_online;
 	int old_cap = pw->bat_capacity;
 	bool old_lid = pw->lid_closed;
 	uint32_t old_bl = pw->bl_cur;
 	xnud_power_scan_paths(pw, "/sys/class/power_supply",
 			      "/sys/class/backlight", "/proc/acpi/button/lid");
+	bool changed = (pw->ac_online != old_ac || pw->bat_capacity != old_cap ||
+			pw->lid_closed != old_lid || pw->bl_cur != old_bl);
+	pthread_mutex_unlock(&pw->mu);
 	xnud_power_push_bus(pw);
-	if (pw->ac_online != old_ac || pw->bat_capacity != old_cap ||
-	    pw->lid_closed != old_lid || pw->bl_cur != old_bl) {
+	if (changed) {
 		char status[256];
 		xnud_power_format_status(pw, status, sizeof(status));
 		xnud_log("power", "state changed: %s", status);
 	}
+}
+
+void xnud_power_get_snapshot(const struct xnud_power *pw, struct xnud_power_snapshot *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->ac_online = true;
+	out->bat_capacity = -1;
+	if (!pw)
+		return;
+	struct xnud_power *m = (struct xnud_power *)pw;
+	pthread_mutex_lock(&m->mu);
+	out->ac_online = m->ac_online != 0;
+	out->has_battery = m->has_battery;
+	out->bat_capacity = m->bat_capacity;
+	out->charging = (m->has_battery && strcmp(m->bat_status, "Charging") == 0);
+	out->lid_closed = m->lid_closed;
+	snprintf(out->bat_status, sizeof(out->bat_status), "%s", m->bat_status);
+	pthread_mutex_unlock(&m->mu);
 }
 
 void xnud_power_format_status(const struct xnud_power *pw, char *buf, size_t cap)
@@ -369,20 +396,23 @@ void xnud_power_format_status(const struct xnud_power *pw, char *buf, size_t cap
 		snprintf(buf, cap, "disabled");
 		return;
 	}
+	struct xnud_power *m = (struct xnud_power *)pw;
+	pthread_mutex_lock(&m->mu);
 	char bat[64];
-	if (pw->has_battery)
-		snprintf(bat, sizeof(bat), "%d%%(%s)", pw->bat_capacity,
-			 pw->bat_status[0] ? pw->bat_status : "unknown");
+	if (m->has_battery)
+		snprintf(bat, sizeof(bat), "%d%%(%s)", m->bat_capacity,
+			 m->bat_status[0] ? m->bat_status : "unknown");
 	else
 		snprintf(bat, sizeof(bat), "none");
 
 	char bl[96];
-	if (pw->has_backlight)
-		snprintf(bl, sizeof(bl), "%s(%u/%u)", pw->bl_name, pw->bl_cur, pw->bl_max);
+	if (m->has_backlight)
+		snprintf(bl, sizeof(bl), "%s(%u/%u)", m->bl_name, m->bl_cur, m->bl_max);
 	else
 		snprintf(bl, sizeof(bl), "none");
 
 	snprintf(buf, cap, "ac=%d battery=%s backlight=%s lid=%s",
-		 pw->ac_online, bat, bl,
-		 pw->has_lid ? (pw->lid_closed ? "closed" : "open") : "none");
+		 m->ac_online, bat, bl,
+		 m->has_lid ? (m->lid_closed ? "closed" : "open") : "none");
+	pthread_mutex_unlock(&m->mu);
 }

@@ -281,14 +281,21 @@ macOS 26.7.3 x86_64（XNU + XnuBus + 精简薄壳 kexts + 原生 Aqua Userspace�
 
 ### Phase 3：主力机日常体验补齐（直启后的三大关键体验）
 
-#### 3.1 macOS 宿主控制桥（Wi-Fi / 音频 / 蓝牙 / 硬件遥测）
+#### 3.1 macOS 宿主控制桥（Wi-Fi / 音频 / 外置盘 / 硬件遥测，✅ 已完成并真机验证）
 
-- **痛点**：直启后用户没有 Linux UI，无法扫 Wi-Fi、输密码、切音频输出或查看硬件状态。
-- **方案**：
-  - Linux 侧使用轻量 `iwd` 管理 Wi-Fi（由 `xnud_hostctl.c` 经 D-Bus 控制扫描、连接、断开、保存凭证）。
-  - 复用 `XnuChan`（`/dev/xnuchan1` 或 `FKI-Bus` `HOSTCTL` 通道），定义紧凑的 JSON/TLV 协议（仅 `uid 501` 可访问）。
-  - macOS 侧开发轻量原生菜单栏 App（`XnuHostBar.app`，交叉编译并签名注册进 v2 Static TrustCache）：提供 Wi-Fi 列表与密码输入、网络状态、音频输出设备切换、已挂外置盘状态、宿主机 CPU/GPU 温度与风扇/负载、重启进 Linux 恢复环境入口。
-- **验收标准**：在完全不切回 Linux 终端的情况下，能在 macOS 菜单栏完成全新 Wi-Fi 连接、切换热点与切换输出声卡。
+- **痛点**：直启后用户没有 Linux UI，无法扫 Wi-Fi、输密码、切音频输出、推出外置盘、查看宿主温控负载或切回 Linux 恢复环境。
+- **已落地交付**：
+  1. **共享 NDJSON 协议（`tools/hosted/xnu_hostctl_proto.h`，MIT）**：复用 `XnuChan` 通道 1（Linux `/dev/xnu-chan1` ↔ macOS `/dev/xnuchan1`，`uid 501`、`mode 0600`、单连接互斥、零内核新接口），采用单行 UTF-8 NDJSON 帧格式，覆盖 `ping` / `status` / `wifi_scan` / `wifi_connect` / `wifi_disconnect` / `wifi_forget` / `wifi_radio` / `audio_set` / `disk_eject` / `rescue_console` / `reboot_linux`。
+  2. **宿主侧无阻塞控制后端（`tools/xnud/xnud_hostctl.c`、`xnud_audio.c`、`xnud_storage.c`、`xnud_power.c`、`xnud_gpu.c`、`xnud_main.c`）**：
+     - 独立零轮询 `poll()` 工作线程监听 `/dev/xnu-chan1`（空闲零唤醒，耗时 Wi-Fi 扫描/关联不阻塞 DRM/输入主循环；并修正 `xnud_gpu_on_sigchld` 仅回收 `server_pid` 避免抢收子进程状态）。
+     - 自动探测并同时兼容 **NetworkManager (`nmcli`)** 与 **`iwd` (`iwctl`)**，全程通过 `fork()` + `execvp()` 传参（零 shell 拼接，杜绝注入），支持 SSID 去重（保留最强信号与连接态）、已保存配置识别、密码连接/断开/忘记与射频开关。
+     - 实时枚举 `/proc/asound/pcm` + `/sys/class/sound` 全部播放输出（Analog / HDMI / DP / USB 耳机/DAC）与 `Automatic (USB Priority)` 并线程安全秒切 `xnud_audio` 输出流；汇总 `XnuExtDisk` 外置盘列表与推出、宿主机 CPU 占比 / 负载 / 内存 / `hwmon` CPU·GPU 温度 / 风扇转速 / 电源遥测，以及一键切回 TTY1 急救菜单或通过 `grub-reboot` 预约下次重启进入 Linux。
+  3. **原生 macOS 菜单栏应用（`tools/hosted/XnuHostBar.m`、`XnuHostBar-Info.plist`）**：
+     - 纯 Objective-C AppKit `LSUIElement` 菜单栏 App（SF Symbols 图标，无 Dock 图标），本地交叉编译、Apple CoreTrust ad-hoc 签名并自动合入 v2 Static TrustCache（`scripts/x86-build-metal-bundle.sh`、`scripts/x86-prep-apfs.sh`、`scripts/x86-setup-desktop.py`、`scripts/x86-boot.sh`），通过 `/Library/LaunchAgents/xnulinux.hostbar.plist` 随 Aqua 登录自启。
+     - **空闲零轮询**：仅在用户点开菜单时按需请求 `status` 与 `wifi_scan`（展开期间 3s 刷新，关闭立即停表）；点击未保存加密 Wi-Fi 弹出原生 `NSSecureTextField` 密码框，点击声卡/外置盘/重启项实时执行。
+- **自动化测试与实机验证**：
+  - `tools/xnud/test_xnud.c` 新增 Phase 3.1 专项套件（ASan + UBSan **56/56 通过**，覆盖 `nmcli` 转义与去重、`iwctl` ANSI 清理、`asound/pcm` 多播放端枚举、`hwmon`/proc 遥测与 NDJSON RPC 校验）；纯 ALSA `HAVE_PULSE=0` 与全量仓库测试全绿。
+  - 在 Intel UHD 620 + Intel CNVi Wi-Fi（`wlp0s20f3`）实机验证：冷启自动拉起 `XnuHostBar.app`（通过严格 AMFI Static TrustCache 校验）并建立 `/dev/xnuchan1` ↔ `/dev/xnu-chan1` 会话（`hostctl: open=1 connected=1 wifi=nmcli(wlp0s20f3)`）；顶部菜单栏正常展示原生 SF Symbol 图标与 Liquid Glass 下拉菜单（实时列出附近 Wi-Fi 列表与信号强度/锁图标、Ethernet IP、`PCH — ALC233 Analog / HDMI 0..2` 声卡与实时 CPU/内存/64°C 温度遥测）；直接点击菜单项成功将宿主音频输出实时切换至 `plughw:0,3`（HDMI 0）、`plughw:0,0`（Analog）并切回 `auto`。
 
 #### 3.2 Vulkan DMA-BUF → DRM/KMS 零拷贝直出 + 多显示器（✅ 已完成并真机验证）
 

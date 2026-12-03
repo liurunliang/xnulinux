@@ -666,8 +666,8 @@ static void *playback_thread(void *arg)
 		if (cur_gen != seen_gen) {
 			seen_gen = cur_gen;
 			drain_fd(aud->play_wake[0]);
-			if (out_open && !ao.use_pulse) {
-				xnud_log("audio", "sound hotplug: reopening playback device");
+			if (out_open) {
+				xnud_log("audio", "audio device change: reopening playback device");
 				close_audio_out(&ao);
 				out_open = false;
 				set_active_name(aud, false, "");
@@ -693,7 +693,15 @@ static void *playback_thread(void *arg)
 			if (!out_open) {
 				uint64_t now = xnud_now_ms();
 				if (now >= next_retry_ms) {
-					if (open_audio_out(&ao, aud->backend, aud->fixed_alsa_dev)) {
+					char want_dev[64];
+					pthread_mutex_lock(&aud->st_mu);
+					snprintf(want_dev, sizeof(want_dev), "%s", aud->fixed_alsa_dev);
+					pthread_mutex_unlock(&aud->st_mu);
+					enum xnud_audio_backend eff_backend = aud->backend;
+					if (want_dev[0] && strcmp(want_dev, "pulse") != 0)
+						eff_backend = XNUD_AUDIO_ALSA;
+					if (open_audio_out(&ao, eff_backend,
+							   strcmp(want_dev, "pulse") == 0 ? "" : want_dev)) {
 						out_open = true;
 						set_active_name(aud, false, ao.dev_name);
 					} else {
@@ -850,10 +858,156 @@ void xnud_audio_format_status(const struct xnud_audio *aud, char *buf, size_t ca
 	}
 	struct xnud_audio *m = (struct xnud_audio *)aud;
 	pthread_mutex_lock(&m->st_mu);
-	snprintf(buf, cap, "shm=%d out=%s in=%s hotplug_switches=%llu",
+	snprintf(buf, cap, "shm=%d out=%s in=%s sel=%s hotplug_switches=%llu",
 		 m->shm_ready ? 1 : 0,
 		 m->active_out_dev[0] ? m->active_out_dev : "idle",
 		 m->active_in_dev[0] ? m->active_in_dev : "idle",
+		 m->fixed_alsa_dev[0] ? m->fixed_alsa_dev : "auto",
 		 (unsigned long long)m->hotplug_switches);
 	pthread_mutex_unlock(&m->st_mu);
+}
+
+static void trim_ws(char *s)
+{
+	size_t len = strlen(s);
+	while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' ||
+			   s[len - 1] == ' ' || s[len - 1] == '\t'))
+		s[--len] = '\0';
+	size_t lead = 0;
+	while (s[lead] == ' ' || s[lead] == '\t')
+		lead++;
+	if (lead > 0)
+		memmove(s, s + lead, len - lead + 1);
+}
+
+static void read_card_id(const char *sys_sound_dir, int card_num, char *out, size_t cap)
+{
+	out[0] = '\0';
+	char p[PATH_MAX];
+	int n = snprintf(p, sizeof(p), "%s/card%d/id", sys_sound_dir, card_num);
+	if (n <= 0 || (size_t)n >= sizeof(p))
+		return;
+	int fd = open(p, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	ssize_t r = read(fd, out, cap - 1);
+	close(fd);
+	if (r > 0) {
+		out[r] = '\0';
+		trim_ws(out);
+	}
+}
+
+int xnud_audio_list_outputs_from_paths(const char *proc_asound_pcm, const char *sys_sound_dir,
+				       struct xnud_audio_device *out, size_t max_out)
+{
+	if (!proc_asound_pcm || !out || !max_out)
+		return 0;
+	FILE *fp = fopen(proc_asound_pcm, "r");
+	if (!fp)
+		return 0;
+
+	size_t count = 0;
+	char line[512];
+	while (count < max_out && fgets(line, sizeof(line), fp)) {
+		if (!strstr(line, "playback"))
+			continue;
+		unsigned int card = 0, dev = 0;
+		char *colon = strchr(line, ':');
+		if (!colon || sscanf(line, "%u-%u", &card, &dev) != 2)
+			continue;
+		char *p1 = colon + 1;
+		char *p2 = strchr(p1, ':');
+		char pcm_name[96];
+		if (p2) {
+			size_t n = (size_t)(p2 - p1);
+			if (n >= sizeof(pcm_name))
+				n = sizeof(pcm_name) - 1;
+			memcpy(pcm_name, p1, n);
+			pcm_name[n] = '\0';
+		} else {
+			snprintf(pcm_name, sizeof(pcm_name), "%s", p1);
+		}
+		trim_ws(pcm_name);
+
+		bool is_usb = sys_sound_dir ? card_is_usb(sys_sound_dir, (int)card) : false;
+		char cid[48] = { 0 };
+		if (sys_sound_dir)
+			read_card_id(sys_sound_dir, (int)card, cid, sizeof(cid));
+
+		struct xnud_audio_device *d = &out[count++];
+		memset(d, 0, sizeof(*d));
+		snprintf(d->id, sizeof(d->id), "plughw:%u,%u", card, dev);
+		if (cid[0] && pcm_name[0])
+			snprintf(d->name, sizeof(d->name), "%s — %s%s",
+				 cid, pcm_name, is_usb ? " (USB)" : "");
+		else if (pcm_name[0])
+			snprintf(d->name, sizeof(d->name), "%s%s",
+				 pcm_name, is_usb ? " (USB)" : "");
+		else
+			snprintf(d->name, sizeof(d->name), "Card %u Device %u%s",
+				 card, dev, is_usb ? " (USB)" : "");
+		d->is_usb = is_usb;
+	}
+	fclose(fp);
+	return (int)count;
+}
+
+int xnud_audio_list_outputs(const struct xnud_audio *aud, struct xnud_audio_device *out, size_t max_out)
+{
+	(void)aud;
+	return xnud_audio_list_outputs_from_paths("/proc/asound/pcm", "/sys/class/sound", out, max_out);
+}
+
+void xnud_audio_get_state(const struct xnud_audio *aud, char *selected, size_t sel_cap,
+			  char *active, size_t act_cap)
+{
+	if (selected && sel_cap)
+		snprintf(selected, sel_cap, "auto");
+	if (active && act_cap)
+		snprintf(active, act_cap, "disabled");
+	if (!aud)
+		return;
+	struct xnud_audio *m = (struct xnud_audio *)aud;
+	pthread_mutex_lock(&m->st_mu);
+	if (selected && sel_cap)
+		snprintf(selected, sel_cap, "%s", m->fixed_alsa_dev[0] ? m->fixed_alsa_dev : "auto");
+	if (active && act_cap)
+		snprintf(active, act_cap, "%s", m->active_out_dev[0] ? m->active_out_dev : "idle");
+	pthread_mutex_unlock(&m->st_mu);
+}
+
+int xnud_audio_set_output(struct xnud_audio *aud, const char *dev_id, char *errbuf, size_t errcap)
+{
+	if (!aud) {
+		if (errbuf && errcap)
+			snprintf(errbuf, errcap, "audio bridge disabled");
+		return -ENODEV;
+	}
+	if (!dev_id || !dev_id[0] || strcmp(dev_id, "auto") == 0) {
+		pthread_mutex_lock(&aud->st_mu);
+		aud->fixed_alsa_dev[0] = '\0';
+		pthread_mutex_unlock(&aud->st_mu);
+		__atomic_add_fetch(&aud->hotplug_gen, 1U, __ATOMIC_ACQ_REL);
+		wake_fd(aud->play_wake[1]);
+		xnud_log("audio", "output switched -> auto");
+		return 0;
+	}
+	unsigned int card = 0, dev = 0;
+	char extra = 0;
+	bool valid = (strcmp(dev_id, "default") == 0 || strcmp(dev_id, "pulse") == 0 ||
+		      sscanf(dev_id, "plughw:%u,%u%c", &card, &dev, &extra) == 2 ||
+		      sscanf(dev_id, "hw:%u,%u%c", &card, &dev, &extra) == 2);
+	if (!valid || strlen(dev_id) >= sizeof(aud->fixed_alsa_dev)) {
+		if (errbuf && errcap)
+			snprintf(errbuf, errcap, "invalid audio device '%s'", dev_id);
+		return -EINVAL;
+	}
+	pthread_mutex_lock(&aud->st_mu);
+	snprintf(aud->fixed_alsa_dev, sizeof(aud->fixed_alsa_dev), "%s", dev_id);
+	pthread_mutex_unlock(&aud->st_mu);
+	__atomic_add_fetch(&aud->hotplug_gen, 1U, __ATOMIC_ACQ_REL);
+	wake_fd(aud->play_wake[1]);
+	xnud_log("audio", "output switched -> %s", dev_id);
+	return 0;
 }

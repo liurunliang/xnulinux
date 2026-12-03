@@ -900,26 +900,24 @@ void xnud_gpu_stop(struct xnud_gpu *gpu)
 
 void xnud_gpu_on_sigchld(struct xnud_gpu *gpu)
 {
-	if (!gpu || gpu->mode != XNUD_GPU_LOCAL_VK)
+	if (!gpu || gpu->mode != XNUD_GPU_LOCAL_VK || gpu->server_pid <= 0)
 		return;
 	int status = 0;
-	pid_t pid;
-	while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-		if (pid == gpu->server_pid) {
-			uint64_t uptime = xnud_now_ms() - gpu->server_start_ms;
-			if (uptime >= 10000ULL)
-				gpu->backoff_ms = 200;
-			xnud_err("gpu", "xm2v-server pid=%d exited (%s=%d) after %llums; restarting in %llums",
-				 (int)pid,
-				 WIFSIGNALED(status) ? "signal" : "code",
-				 WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status),
-				 (unsigned long long)uptime,
-				 (unsigned long long)gpu->backoff_ms);
-			kill_xm2v_server_group(gpu);
-			gpu->respawn_at_ms = xnud_now_ms() + gpu->backoff_ms;
-			if (gpu->backoff_ms < 5000ULL)
-				gpu->backoff_ms *= 2;
-		}
+	pid_t pid = waitpid(gpu->server_pid, &status, WNOHANG);
+	if (pid == gpu->server_pid) {
+		uint64_t uptime = xnud_now_ms() - gpu->server_start_ms;
+		if (uptime >= 10000ULL)
+			gpu->backoff_ms = 200;
+		xnud_err("gpu", "xm2v-server pid=%d exited (%s=%d) after %llums; restarting in %llums",
+			 (int)pid,
+			 WIFSIGNALED(status) ? "signal" : "code",
+			 WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status),
+			 (unsigned long long)uptime,
+			 (unsigned long long)gpu->backoff_ms);
+		kill_xm2v_server_group(gpu);
+		gpu->respawn_at_ms = xnud_now_ms() + gpu->backoff_ms;
+		if (gpu->backoff_ms < 5000ULL)
+			gpu->backoff_ms *= 2;
 	}
 }
 

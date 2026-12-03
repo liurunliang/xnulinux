@@ -792,6 +792,7 @@ check_host() {
       local tc_targets=("$ROOT/build/macos26-intel/XnuCpuMetal.bundle")
       [ -d "$ROOT/build/macos26-intel/XnuAudio.driver" ] && tc_targets+=("$ROOT/build/macos26-intel/XnuAudio.driver")
       [ -f "$ROOT/build/macos26-intel/xnu-clip-agent" ] && tc_targets+=("$ROOT/build/macos26-intel/xnu-clip-agent")
+      [ -d "$ROOT/build/macos26-intel/XnuHostBar.app" ] && tc_targets+=("$ROOT/build/macos26-intel/XnuHostBar.app")
       if python3 "$ROOT/scripts/x86-trustcache.py" verify --tc "$TRUSTCACHE" "${tc_targets[@]}" >/dev/null 2>&1; then
         echo "  [OK]   TrustCache: all local guest binaries signed and registered in $(basename "$TRUSTCACHE")"
       else

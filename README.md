@@ -64,8 +64,9 @@ alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`
   hotplug displays (`XnuDisplay` / `XnuFramebuffer`, with Vulkan DMA-BUF → Atomic DRM/KMS zero-copy direct fullscreen
   scanout and Retina HiDPI), a keyboard and pointer (`XnuInput`), an Ethernet link (`XnuEthernet`, NAT or L2 bridge),
   bidirectional CoreAudio (`XnuAudio`), host power/battery telemetry (`XnuPower`), bidirectional clipboard
-  (`XnuClipboard`), a keystore, a GPU bridge (`XnuDrm` / `XnuCpuMetal`), and physical Apple SMC passthrough on Intel
-  Macs (`XnuSmcNub`).
+  (`XnuClipboard`), a native macOS Host Control menu bar bridge over `XnuChan` (`XnuHostBar.app` for host Wi-Fi,
+  audio output switching, external disks, and thermal/CPU telemetry), a keystore, a GPU bridge (`XnuDrm` /
+  `XnuCpuMetal`), and physical Apple SMC passthrough on Intel Macs (`XnuSmcNub`).
 - **GPU**: Metal in the hosted macOS runs on `gpu/xnu-cpu-metal` (metal2vulkan over Vulkan). Vulkan reaches the Linux
   host's GPU through the DRM bridge (`kexts/XnuDrm` → host call → `gpu/xnu-drm/xnudrmd` → the Linux render node), using
   Mesa's Venus driver; without a supported DRM bridge backend it falls back to Mesa lavapipe on the CPU.

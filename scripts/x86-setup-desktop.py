@@ -299,6 +299,32 @@ def build_desktop_overlay(
             add_tar_bytes(tf, "Library/LaunchAgents/xnulinux.clipboard.plist", clip_plist_bytes, 0o644)
             print(f"  Staged clipboard agent: {clip_agent} -> /Library/Application Support/xnulinux/xnu-clip-agent")
 
+        # Stage XnuHostBar.app LaunchAgent for Host Control Bridge (/dev/xnuchan1)
+        hostbar_app = bundle_dir.parent / "XnuHostBar.app"
+        if hostbar_app.is_dir():
+            hostbar_plist_bytes = plistlib.dumps({
+                "Label": "xnulinux.hostbar",
+                "LimitLoadToSessionType": "Aqua",
+                "RunAtLoad": True,
+                "KeepAlive": True,
+                "ProgramArguments": [
+                    "/Library/Application Support/xnulinux/XnuHostBar.app/Contents/MacOS/XnuHostBar"
+                ],
+            })
+            add_tar_dir(tf, "Library/Application Support", 0o755)
+            add_tar_dir(tf, "Library/Application Support/xnulinux", 0o755)
+            add_tar_dir(tf, "Library/Application Support/xnulinux/XnuHostBar.app", 0o755)
+            for p in sorted(hostbar_app.rglob("*")):
+                rel = p.relative_to(hostbar_app).as_posix()
+                arc = f"Library/Application Support/xnulinux/XnuHostBar.app/{rel}"
+                if p.is_dir():
+                    add_tar_dir(tf, arc, 0o755)
+                elif p.is_file():
+                    mode = 0o755 if os.access(p, os.X_OK) else 0o644
+                    add_tar_bytes(tf, arc, p.read_bytes(), mode)
+            add_tar_bytes(tf, "Library/LaunchAgents/xnulinux.hostbar.plist", hostbar_plist_bytes, 0o644)
+            print(f"  Staged Host Control menu bar app: {hostbar_app} -> /Library/Application Support/xnulinux/XnuHostBar.app")
+
         # Stage Linux <-> macOS Finder shared folder auto-mounter (mount_webdav /Volumes/Linux)
         share_helper = ROOT / "tools/hosted/xnu-share-mount.sh"
         if share_helper.is_file():
@@ -413,7 +439,7 @@ ls -ld /mnt/private/var/db/dslocal/nodes/Default /mnt/Users/{args.user}
     tc_base = bundle_dir.parent / "macos26-os.apple.tc"
     if tc_tool.is_file() and (tc_base.is_file() or tc_out.is_file()):
         tc_targets = [str(bundle_dir)]
-        for extra in ("XnuAudio.driver", "xnu-clip-agent"):
+        for extra in ("XnuAudio.driver", "xnu-clip-agent", "XnuHostBar.app"):
             ep = bundle_dir.parent / extra
             if ep.exists():
                 tc_targets.append(str(ep))

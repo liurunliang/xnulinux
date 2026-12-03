@@ -84,6 +84,7 @@ static void usage(const char *prog)
 		"  --no-auto-usb-disk         Disable automatic USB disk hotplug to XnuExtDisk\n"
 		"  --ctl-sock PATH            Unix control socket (default: %s, 'none' to disable)\n"
 		"  --dmabuf-sock PATH         Vulkan DMA-BUF SOCK_SEQPACKET socket (local-vk, 'none' to disable)\n"
+		"  --hostctl-chan PATH        XnuChan host control channel (default: /dev/xnu-chan1, 'none' to disable)\n"
 		"  --ready-file PATH          Atomically create PATH once GPU+DRM are initialized\n"
 		"  --hotkey-pid PID           Suspend display & send SIGUSR1 to PID on escape hotkey\n"
 		"  -v, --verbose              Verbose logging\n",
@@ -251,7 +252,8 @@ static uint64_t desired_timer_ms(const struct xnud_drm *drm, const struct xnud_i
 
 static void handle_ctl_connection(int listen_fd, struct xnud_drm *drm, struct xnud_input *input,
 				  struct xnud_audio *audio, struct xnud_gpu *gpu,
-				  struct xnud_storage *storage, struct xnud_power *power)
+				  struct xnud_storage *storage, struct xnud_power *power,
+				  struct xnud_hostctl *hostctl)
 {
 	for (;;) {
 		int cfd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
@@ -278,13 +280,14 @@ static void handle_ctl_connection(int listen_fd, struct xnud_drm *drm, struct xn
 		resp[0] = '\0';
 
 		if (strcmp(req, "status") == 0) {
-			char s_drm[640], s_in[256], s_aud[256], s_gpu[256], s_st[384], s_pw[256];
+			char s_drm[640], s_in[256], s_aud[256], s_gpu[256], s_st[384], s_pw[256], s_hc[256];
 			xnud_drm_format_status(drm, s_drm, sizeof(s_drm));
 			xnud_input_format_status(input, s_in, sizeof(s_in));
 			xnud_audio_format_status(audio, s_aud, sizeof(s_aud));
 			xnud_gpu_format_status(gpu, s_gpu, sizeof(s_gpu));
 			xnud_storage_format_status(storage, s_st, sizeof(s_st));
 			xnud_power_format_status(power, s_pw, sizeof(s_pw));
+			xnud_hostctl_format_status(hostctl, s_hc, sizeof(s_hc));
 			snprintf(resp, sizeof(resp),
 				 "pid=%d\n"
 				 "drm: %s\n"
@@ -292,8 +295,9 @@ static void handle_ctl_connection(int listen_fd, struct xnud_drm *drm, struct xn
 				 "audio: %s\n"
 				 "gpu: %s\n"
 				 "storage: %s\n"
-				 "power: %s\n",
-				 (int)getpid(), s_drm, s_in, s_aud, s_gpu, s_st, s_pw);
+				 "power: %s\n"
+				 "hostctl: %s\n",
+				 (int)getpid(), s_drm, s_in, s_aud, s_gpu, s_st, s_pw, s_hc);
 		} else if (strcmp(req, "detach") == 0) {
 			xnud_input_suspend(input);
 			xnud_drm_suspend(drm);
@@ -478,6 +482,8 @@ int main(int argc, char **argv)
 			cfg.ctl_sock_path = argv[++i];
 		} else if (strcmp(argv[i], "--dmabuf-sock") == 0 && i + 1 < argc) {
 			cfg.dmabuf_sock_path = argv[++i];
+		} else if (strcmp(argv[i], "--hostctl-chan") == 0 && i + 1 < argc) {
+			cfg.hostctl_chan_path = argv[++i];
 		} else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
 			cfg.ready_file_path = argv[++i];
 		} else if (strcmp(argv[i], "--hotkey-pid") == 0 && i + 1 < argc) {
@@ -526,6 +532,7 @@ int main(int argc, char **argv)
 	struct xnud_audio *audio = NULL;
 	struct xnud_storage *storage = NULL;
 	struct xnud_power *power = NULL;
+	struct xnud_hostctl *hostctl = NULL;
 
 	epfd = epoll_create1(EPOLL_CLOEXEC);
 	sigfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
@@ -576,6 +583,9 @@ int main(int argc, char **argv)
 	audio = xnud_audio_start(&cfg);
 	storage = xnud_storage_create(&cfg);
 	power = xnud_power_create(&cfg);
+	hostctl = xnud_hostctl_start(&cfg, audio, storage, power);
+	if (xnud_hostctl_action_fd(hostctl) >= 0)
+		(void)xnud_ep_add(epfd, xnud_hostctl_action_fd(hostctl), EPOLLIN, XNUD_EP_HOSTCTL);
 
 	bus_fd = open(cfg.bus_dev_path, O_RDWR | O_CLOEXEC);
 	if (bus_fd >= 0) {
@@ -607,6 +617,7 @@ int main(int argc, char **argv)
 		}
 		xnud_power_push_bus(power);
 		xnud_storage_initial_scan(storage);
+		xnud_hostctl_notify_guest_ready(hostctl);
 	}
 
 	uint64_t cur_timer_ms = (uint64_t)-1;
@@ -688,8 +699,17 @@ int main(int argc, char **argv)
 				}
 				break;
 			case XNUD_EP_CTL:
-				handle_ctl_connection(ctl_fd, drm, input, audio, gpu, storage, power);
+				handle_ctl_connection(ctl_fd, drm, input, audio, gpu, storage, power, hostctl);
 				break;
+			case XNUD_EP_HOSTCTL: {
+				enum xnud_hostctl_action act = xnud_hostctl_take_action(hostctl);
+				if (act == XNUD_HOSTCTL_ACT_RESCUE_CONSOLE && cfg.hotkey_pid > 0) {
+					xnud_input_suspend(input);
+					xnud_drm_suspend(drm);
+					(void)kill(cfg.hotkey_pid, SIGUSR1);
+				}
+				break;
+			}
 			case XNUD_EP_BUS: {
 				struct fki_bus_uapi_info binfo;
 				memset(&binfo, 0, sizeof(binfo));
@@ -748,6 +768,7 @@ cleanup:
 	}
 	if (bus_fd >= 0)
 		close(bus_fd);
+	xnud_hostctl_stop(hostctl);
 	xnud_audio_stop(audio);
 	xnud_gpu_stop(gpu);
 	xnud_storage_destroy(storage);

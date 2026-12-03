@@ -216,6 +216,37 @@ else
   echo "  [WARN] missing $ARTIFACTS/xnu-clip-agent (build with scripts/x86-build-metal-bundle.sh)"
 fi
 
+# 5b. Stage XnuHostBar.app (Host Control Bridge menu bar app over /dev/xnuchan1)
+if [ -d "$ARTIFACTS/XnuHostBar.app" ]; then
+  rm -rf "$TPREFIX/Library/Application Support/xnulinux/XnuHostBar.app"
+  cp -R "$ARTIFACTS/XnuHostBar.app" "$TPREFIX/Library/Application Support/xnulinux/XnuHostBar.app"
+  chown -R 0:0 "$TPREFIX/Library/Application Support/xnulinux/XnuHostBar.app" 2>/dev/null || true
+  chmod -R go-w "$TPREFIX/Library/Application Support/xnulinux/XnuHostBar.app"
+  chmod 0755 "$TPREFIX/Library/Application Support/xnulinux/XnuHostBar.app/Contents/MacOS/XnuHostBar"
+  cat > "$TPREFIX/Library/LaunchAgents/xnulinux.hostbar.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>xnulinux.hostbar</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Library/Application Support/xnulinux/XnuHostBar.app/Contents/MacOS/XnuHostBar</string>
+  </array>
+</dict>
+</plist>
+PLIST
+  chmod 0644 "$TPREFIX/Library/LaunchAgents/xnulinux.hostbar.plist"
+  echo "  [OK] XnuHostBar.app + LaunchAgent"
+fi
+
 # 6. Stage Linux <-> macOS Finder shared folder auto-mounter (/Volumes/Linux)
 if [ -f "$ROOT/tools/hosted/xnu-share-mount.sh" ]; then
   cp -f "$ROOT/tools/hosted/xnu-share-mount.sh" "$TPREFIX/Library/Application Support/xnulinux/xnu-share-mount.sh"
@@ -360,6 +391,7 @@ if [ -f "$ROOT/scripts/x86-trustcache.py" ]; then
     [ -d "$ARTIFACTS/XnuCpuMetal.bundle" ] && TC_TARGETS+=("$ARTIFACTS/XnuCpuMetal.bundle")
     [ -d "$ARTIFACTS/XnuAudio.driver" ] && TC_TARGETS+=("$ARTIFACTS/XnuAudio.driver")
     [ -f "$ARTIFACTS/xnu-clip-agent" ] && TC_TARGETS+=("$ARTIFACTS/xnu-clip-agent")
+    [ -d "$ARTIFACTS/XnuHostBar.app" ] && TC_TARGETS+=("$ARTIFACTS/XnuHostBar.app")
     if [ "${#TC_TARGETS[@]}" -gt 0 ]; then
       python3 "$ROOT/scripts/x86-trustcache.py" merge --base "$TC_BASE" --out "$TC_OUT" "${TC_TARGETS[@]}" || \
         echo "  [WARN] x86-trustcache.py merge skipped (ensure binaries are built with scripts/x86-build-metal-bundle.sh)" >&2

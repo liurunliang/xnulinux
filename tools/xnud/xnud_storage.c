@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,6 +38,7 @@ struct usb_disk_entry {
 };
 
 struct xnud_storage {
+	pthread_mutex_t mu;
 	char bus_dev[128];
 	bool auto_usb;
 	dev_t excl_root;
@@ -334,6 +336,7 @@ struct xnud_storage *xnud_storage_create(const struct xnud_config *cfg)
 	struct xnud_storage *st = calloc(1, sizeof(*st));
 	if (!st)
 		return NULL;
+	pthread_mutex_init(&st->mu, NULL);
 	snprintf(st->bus_dev, sizeof(st->bus_dev), "%s",
 		 (cfg && cfg->bus_dev_path) ? cfg->bus_dev_path : FKI_BUS_DEV_PATH);
 	st->auto_usb = cfg ? cfg->auto_usb_disk : true;
@@ -351,6 +354,9 @@ struct xnud_storage *xnud_storage_create(const struct xnud_config *cfg)
 
 void xnud_storage_destroy(struct xnud_storage *st)
 {
+	if (!st)
+		return;
+	pthread_mutex_destroy(&st->mu);
 	free(st);
 }
 
@@ -358,16 +364,18 @@ void xnud_storage_initial_scan(struct xnud_storage *st)
 {
 	if (!st || !st->auto_usb)
 		return;
+	pthread_mutex_lock(&st->mu);
 	DIR *d = opendir("/sys/block");
-	if (!d)
-		return;
-	struct dirent *de;
-	while ((de = readdir(d)) != NULL) {
-		if (de->d_name[0] == '.')
-			continue;
-		add_usb_disk(st, de->d_name);
+	if (d) {
+		struct dirent *de;
+		while ((de = readdir(d)) != NULL) {
+			if (de->d_name[0] == '.')
+				continue;
+			add_usb_disk(st, de->d_name);
+		}
+		closedir(d);
 	}
-	closedir(d);
+	pthread_mutex_unlock(&st->mu);
 }
 
 void xnud_storage_on_uevent(struct xnud_storage *st, const struct xnud_uevent *ev)
@@ -383,16 +391,19 @@ void xnud_storage_on_uevent(struct xnud_storage *st, const struct xnud_uevent *e
 	if (strncmp(name, "/dev/", 5) == 0)
 		name += 5;
 
+	pthread_mutex_lock(&st->mu);
 	if (strcmp(ev->action, "add") == 0 || strcmp(ev->action, "change") == 0)
 		add_usb_disk(st, name);
 	else if (strcmp(ev->action, "remove") == 0)
 		remove_usb_disk(st, name);
+	pthread_mutex_unlock(&st->mu);
 }
 
 void xnud_storage_on_bus_event(struct xnud_storage *st)
 {
 	if (!st)
 		return;
+	pthread_mutex_lock(&st->mu);
 	bool any_freed = false;
 	for (int i = 0; i < st->ndisks; i++) {
 		struct usb_disk_entry *e = &st->disks[i];
@@ -409,6 +420,7 @@ void xnud_storage_on_bus_event(struct xnud_storage *st)
 	}
 	if (any_freed)
 		promote_queued_usb_disks(st);
+	pthread_mutex_unlock(&st->mu);
 }
 
 int xnud_storage_attach_manual(struct xnud_storage *st, const char *path, bool ro,
@@ -422,8 +434,10 @@ int xnud_storage_attach_manual(struct xnud_storage *st, const char *path, bool r
 	const char *p = realpath(path, resolved);
 	if (!p)
 		p = path;
+	pthread_mutex_lock(&st->mu);
 	uint32_t assigned = 0;
 	int r = bus_extdisk_attach(st, FKI_BUS_AUTO_SLOT, p, ro, &assigned);
+	pthread_mutex_unlock(&st->mu);
 	if (r < 0) {
 		snprintf(errbuf, errcap, "attach %s failed: %s", p, strerror(-r));
 		return r;
@@ -445,6 +459,7 @@ int xnud_storage_detach_manual(struct xnud_storage *st, int slot, char *errbuf, 
 		return -EINVAL;
 	}
 
+	pthread_mutex_lock(&st->mu);
 	uint32_t first = (slot >= 0) ? (uint32_t)slot : 0U;
 	uint32_t last = (slot >= 0) ? (uint32_t)slot : (FKI_BUS_UAPI_EXTDISKS - 1U);
 	for (uint32_t s = first; s <= last; s++) {
@@ -453,6 +468,7 @@ int xnud_storage_detach_manual(struct xnud_storage *st, int slot, char *errbuf, 
 			continue;
 		int r = bus_extdisk_detach(st, s);
 		if (r < 0) {
+			pthread_mutex_unlock(&st->mu);
 			snprintf(errbuf, errcap, "detach slot %u failed: %s", s, strerror(-r));
 			return r;
 		}
@@ -464,7 +480,30 @@ int xnud_storage_detach_manual(struct xnud_storage *st, int slot, char *errbuf, 
 		}
 		xnud_log("storage", "detached XnuExtDisk[%u]", s);
 	}
+	pthread_mutex_unlock(&st->mu);
 	return 0;
+}
+
+int xnud_storage_list_attached(struct xnud_storage *st, struct xnud_disk_info *out, size_t max_out)
+{
+	if (!st || !out || !max_out)
+		return 0;
+	pthread_mutex_lock(&st->mu);
+	size_t n = 0;
+	for (uint32_t s = 0; s < FKI_BUS_UAPI_EXTDISKS && n < max_out; s++) {
+		struct fki_bus_uapi_extdisk_status cur;
+		if (bus_extdisk_status(st, s, &cur) == 0 && cur.present) {
+			struct xnud_disk_info *d = &out[n++];
+			memset(d, 0, sizeof(*d));
+			d->slot = s;
+			d->size_mb = cur.size >> 20;
+			d->readonly = cur.readonly != 0;
+			snprintf(d->path, sizeof(d->path), "%.*s",
+				 (int)(sizeof(d->path) - 1), cur.path);
+		}
+	}
+	pthread_mutex_unlock(&st->mu);
+	return (int)n;
 }
 
 void xnud_storage_format_status(struct xnud_storage *st, char *buf, size_t cap)
@@ -478,6 +517,7 @@ void xnud_storage_format_status(struct xnud_storage *st, char *buf, size_t cap)
 	int active = 0;
 	slots_desc[0] = '\0';
 
+	pthread_mutex_lock(&st->mu);
 	for (uint32_t s = 0; s < FKI_BUS_UAPI_EXTDISKS; s++) {
 		struct fki_bus_uapi_extdisk_status cur;
 		if (bus_extdisk_status(st, s, &cur) == 0 && cur.present) {
@@ -491,12 +531,15 @@ void xnud_storage_format_status(struct xnud_storage *st, char *buf, size_t cap)
 				off += (size_t)n;
 		}
 	}
+	int ndisks = st->ndisks;
+	bool auto_usb = st->auto_usb;
+	pthread_mutex_unlock(&st->mu);
 
 	if (active > 0) {
 		snprintf(buf, cap, "auto_usb=%d present=%d slots=[%s] queued_usb=%d",
-			 st->auto_usb ? 1 : 0, active, slots_desc, st->ndisks);
+			 auto_usb ? 1 : 0, active, slots_desc, ndisks);
 	} else {
 		snprintf(buf, cap, "auto_usb=%d present=0 queued_usb=%d",
-			 st->auto_usb ? 1 : 0, st->ndisks);
+			 auto_usb ? 1 : 0, ndisks);
 	}
 }

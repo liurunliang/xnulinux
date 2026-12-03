@@ -84,6 +84,24 @@ if [ -f "$ROOT/tools/hosted/xnu-clip-agent.m" ]; then
   SIGNED_TARGETS+=("$OUT_DIR/xnu-clip-agent")
 fi
 
+# 5b. Build x86_64 macOS Host Control menu bar app (XnuHostBar.app)
+if [ -f "$ROOT/tools/hosted/XnuHostBar.m" ] && [ -f "$ROOT/tools/hosted/XnuHostBar-Info.plist" ]; then
+  HOSTBAR_APP="$OUT_DIR/XnuHostBar.app"
+  rm -rf "$HOSTBAR_APP"
+  mkdir -p "$HOSTBAR_APP/Contents/MacOS"
+  cp -f "$ROOT/tools/hosted/XnuHostBar-Info.plist" "$HOSTBAR_APP/Contents/Info.plist"
+  clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -fobjc-arc -Wall -Wextra -Werror \
+    -isysroot "$SDK" \
+    -I"$ROOT/tools/hosted" \
+    -Wl,-adhoc_codesign \
+    "$ROOT/tools/hosted/XnuHostBar.m" \
+    -framework AppKit -framework Foundation \
+    -o "$HOSTBAR_APP/Contents/MacOS/XnuHostBar"
+  echo "=== Built x86_64 Host Control menu bar app: $HOSTBAR_APP ==="
+  ls -lh "$HOSTBAR_APP/Contents/MacOS/XnuHostBar"
+  SIGNED_TARGETS+=("$HOSTBAR_APP")
+fi
+
 # 6. Finalize Apple-compatible ad-hoc signatures (adds empty 8-byte CSSLOT_SIGNATURESLOT
 # required by x86_64 AMFI CoreTrust) and merge CDHashes into the v2 Static TrustCache.
 if [ -f "$ROOT/scripts/x86-trustcache.py" ]; then

@@ -25,6 +25,7 @@ enum xnud_ep_tag {
 	XNUD_EP_BUS           = 8,
 	XNUD_EP_DMABUF_LISTEN = 9,
 	XNUD_EP_DMABUF_CONN   = 10,
+	XNUD_EP_HOSTCTL       = 11,
 };
 
 enum xnud_audio_backend {
@@ -92,6 +93,7 @@ struct xnud_config {
 
 	const char *ctl_sock_path;
 	const char *dmabuf_sock_path;
+	const char *hostctl_chan_path;
 	const char *ready_file_path;
 };
 
@@ -192,16 +194,35 @@ bool xnud_drm_dmabuf_can_reap(uint32_t fb_id, const uint32_t *active_fbs,
 /* ---- xnud_audio.c ---- */
 struct xnud_audio;
 
+struct xnud_audio_device {
+	char id[64];
+	char name[128];
+	bool is_usb;
+};
+
 struct xnud_audio *xnud_audio_start(const struct xnud_config *cfg);
 void xnud_audio_stop(struct xnud_audio *aud);
 void xnud_audio_on_uevent(struct xnud_audio *aud, const struct xnud_uevent *ev);
 void xnud_audio_format_status(const struct xnud_audio *aud, char *buf, size_t cap);
+int xnud_audio_list_outputs_from_paths(const char *proc_asound_pcm, const char *sys_sound_dir,
+				       struct xnud_audio_device *out, size_t max_out);
+int xnud_audio_list_outputs(const struct xnud_audio *aud, struct xnud_audio_device *out, size_t max_out);
+void xnud_audio_get_state(const struct xnud_audio *aud, char *selected, size_t sel_cap,
+			  char *active, size_t act_cap);
+int xnud_audio_set_output(struct xnud_audio *aud, const char *dev_id, char *errbuf, size_t errcap);
 /* Testable ALSA card selector (returns true if a device string was written to out). */
 bool xnud_audio_select_alsa_from_paths(const char *sys_sound_dir, const char *dev_snd_dir,
 				       bool capture, char *out, size_t out_cap);
 
 /* ---- xnud_storage.c ---- */
 struct xnud_storage;
+
+struct xnud_disk_info {
+	uint32_t slot;
+	uint64_t size_mb;
+	bool readonly;
+	char path[256];
+};
 
 struct xnud_storage *xnud_storage_create(const struct xnud_config *cfg);
 void xnud_storage_destroy(struct xnud_storage *st);
@@ -211,6 +232,7 @@ void xnud_storage_on_bus_event(struct xnud_storage *st);
 int xnud_storage_attach_manual(struct xnud_storage *st, const char *path, bool ro,
 			       uint32_t *slot_out, char *errbuf, size_t errcap);
 int xnud_storage_detach_manual(struct xnud_storage *st, int slot, char *errbuf, size_t errcap);
+int xnud_storage_list_attached(struct xnud_storage *st, struct xnud_disk_info *out, size_t max_out);
 void xnud_storage_format_status(struct xnud_storage *st, char *buf, size_t cap);
 /* Testable USB block safety filter. */
 bool xnud_storage_is_safe_usb_disk_paths(const char *devname, const char *sys_block_dir,
@@ -239,15 +261,71 @@ size_t xnud_relay_client_qlen(struct xnud_relay *r, uint32_t cid);
 /* ---- xnud_power.c ---- */
 struct xnud_power;
 
+struct xnud_power_snapshot {
+	bool ac_online;
+	bool has_battery;
+	int bat_capacity;
+	bool charging;
+	bool lid_closed;
+	char bat_status[32];
+};
+
 struct xnud_power *xnud_power_create(const struct xnud_config *cfg);
 void xnud_power_destroy(struct xnud_power *pw);
 void xnud_power_push_bus(struct xnud_power *pw);
 void xnud_power_on_uevent(struct xnud_power *pw, const struct xnud_uevent *ev);
 void xnud_power_on_bus_event(struct xnud_power *pw);
+void xnud_power_get_snapshot(const struct xnud_power *pw, struct xnud_power_snapshot *out);
 void xnud_power_format_status(const struct xnud_power *pw, char *buf, size_t cap);
 void xnud_power_scan_paths(struct xnud_power *pw, const char *ps_dir,
 			   const char *bl_dir, const char *lid_dir);
 bool xnud_power_apply_backlight_req_path(struct xnud_power *pw, const char *bl_dir,
 					 uint32_t val, uint32_t max_scale);
+
+/* ---- xnud_hostctl.c ---- */
+struct xnud_hostctl;
+
+enum xnud_hostctl_action {
+	XNUD_HOSTCTL_ACT_NONE           = 0,
+	XNUD_HOSTCTL_ACT_RESCUE_CONSOLE = 1,
+};
+
+struct xnud_wifi_net {
+	char ssid[128];
+	char security[48];
+	int signal;
+	bool connected;
+	bool saved;
+};
+
+struct xnud_telemetry {
+	int cpu_pct;        /* 0..100, or -1 if unknown */
+	double load1;
+	uint64_t mem_used_mb;
+	uint64_t mem_total_mb;
+	int cpu_temp_mc;    /* millidegrees C, or -1 */
+	int gpu_temp_mc;    /* millidegrees C, or -1 */
+	int fan_rpm;        /* RPM, or -1 */
+	uint64_t uptime_s;
+};
+
+struct xnud_hostctl *xnud_hostctl_start(const struct xnud_config *cfg,
+					struct xnud_audio *audio,
+					struct xnud_storage *storage,
+					struct xnud_power *power);
+void xnud_hostctl_stop(struct xnud_hostctl *hc);
+void xnud_hostctl_notify_guest_ready(struct xnud_hostctl *hc);
+int xnud_hostctl_action_fd(const struct xnud_hostctl *hc);
+enum xnud_hostctl_action xnud_hostctl_take_action(struct xnud_hostctl *hc);
+void xnud_hostctl_format_status(const struct xnud_hostctl *hc, char *buf, size_t cap);
+
+/* Pure/testable helpers for test_xnud.c */
+size_t xnud_hostctl_parse_nmcli_wifi(const char *text, struct xnud_wifi_net *out, size_t max_out);
+size_t xnud_hostctl_parse_iwctl_wifi(const char *text, struct xnud_wifi_net *out, size_t max_out);
+void xnud_hostctl_collect_telemetry_paths(const char *proc_loadavg, const char *proc_meminfo,
+					  const char *proc_uptime, const char *sys_hwmon_dir,
+					  struct xnud_telemetry *out);
+void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
+			      char *resp_buf, size_t resp_cap);
 
 #endif /* XNUD_H */
