@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * xnud.h: Shared types, configuration, epoll helpers, and module interfaces
+ * for xnud (xnulinux unified x86_64 host device proxy daemon).
+ */
+#ifndef XNUD_H
+#define XNUD_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/epoll.h>
+#include <sys/types.h>
+
+#define XNUD_EXIT_HOTKEY 42
+
+enum xnud_ep_tag {
+	XNUD_EP_SIGNAL = 1,
+	XNUD_EP_UDEV   = 2,
+	XNUD_EP_DRM    = 3,
+	XNUD_EP_FB     = 4,
+	XNUD_EP_CTL    = 5,
+	XNUD_EP_TIMER  = 6,
+	XNUD_EP_EVDEV  = 7,
+};
+
+enum xnud_audio_backend {
+	XNUD_AUDIO_OFF = 0,
+	XNUD_AUDIO_AUTO,
+	XNUD_AUDIO_ALSA,
+	XNUD_AUDIO_PULSE,
+};
+
+enum xnud_gpu_mode {
+	XNUD_GPU_OFF = 0,
+	XNUD_GPU_LOCAL_VK,
+	XNUD_GPU_REMOTE,
+};
+
+struct xnud_uevent {
+	char action[32];
+	char subsystem[32];
+	char devtype[32];
+	char devname[128];
+	char devpath[256];
+	bool hotplug;
+};
+
+struct xnud_config {
+	bool do_probe;
+	bool early_black;
+	bool enable_input;
+	bool grab_input;
+	bool rel_mouse;
+	bool natural_scroll;
+	bool enable_capture;
+	bool auto_usb_disk;
+	bool verbose;
+
+	int wait_sec;
+	pid_t hotkey_pid;
+
+	const char *tty_path;
+	const char *want_card;
+	const char *want_conn;
+	const char *want_mode;
+	const char *fb_dev_path;
+	const char *fb_file_path;
+	uint32_t raw_w;
+	uint32_t raw_h;
+
+	const char *input_path;
+	const char *audio_dev_path;
+	enum xnud_audio_backend audio_backend;
+	const char *alsa_dev;
+
+	enum xnud_gpu_mode gpu_mode;
+	const char *gpu_server_bin;
+	const char *gpu_lib_dir;
+	const char *gpu_icd;
+	const char *gpu_cache_dir;
+	const char *gpu_target;     /* "unix:/path" or "host:port" */
+	const char *gpu_log_path;
+	const char *hostcall_dev;
+
+	const char *extdisk_dev;
+	const char *rootfs_path;
+
+	const char *ctl_sock_path;
+	const char *ready_file_path;
+};
+
+/* Common utilities (implemented in xnud_udev.c for reuse by unit tests) */
+uint64_t xnud_now_ms(void);
+void xnud_log(const char *subsys, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void xnud_err(const char *subsys, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+static inline uint64_t xnud_ep_data(enum xnud_ep_tag tag, int fd)
+{
+	return ((uint64_t)tag << 32) | (uint32_t)fd;
+}
+
+static inline enum xnud_ep_tag xnud_ep_tag_of(uint64_t data)
+{
+	return (enum xnud_ep_tag)(data >> 32);
+}
+
+static inline int xnud_ep_fd_of(uint64_t data)
+{
+	return (int)(data & 0xffffffffU);
+}
+
+static inline int xnud_ep_add(int epfd, int fd, uint32_t events, enum xnud_ep_tag tag)
+{
+	struct epoll_event ev;
+	ev.events = events;
+	ev.data.u64 = xnud_ep_data(tag, fd);
+	return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+}
+
+static inline int xnud_ep_del(int epfd, int fd)
+{
+	return epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+}
+
+/* ---- xnud_udev.c ---- */
+int xnud_udev_open(void);
+bool xnud_uevent_parse(const char *buf, size_t len, struct xnud_uevent *ev);
+int xnud_udev_read(int nl_fd, struct xnud_uevent *ev);
+
+/* ---- xnud_input.c ---- */
+struct xnud_input;
+
+struct xnud_input *xnud_input_create(int epfd, uint32_t scr_w, uint32_t scr_h,
+				     bool grab, bool rel_mouse, bool natural_scroll);
+void xnud_input_destroy(struct xnud_input *in);
+void xnud_input_open_sink(struct xnud_input *in, const char *input_path);
+void xnud_input_set_screen_size(struct xnud_input *in, uint32_t w, uint32_t h);
+void xnud_input_scan(struct xnud_input *in);
+void xnud_input_suspend(struct xnud_input *in);
+void xnud_input_resume(struct xnud_input *in);
+void xnud_input_on_uevent(struct xnud_input *in, const struct xnud_uevent *ev);
+void xnud_input_on_timer(struct xnud_input *in);
+bool xnud_input_has_pending_retries(const struct xnud_input *in);
+/* Returns true if the escape hotkey (Ctrl+Alt+F12 / Backspace) was pressed. */
+bool xnud_input_on_fd(struct xnud_input *in, int fd);
+void xnud_input_format_status(const struct xnud_input *in, char *buf, size_t cap);
+
+/* ---- xnud_drm.c ---- */
+struct xnud_drm;
+
+int xnud_drm_run_probe(const char *want_card, const char *want_conn, const char *want_mode);
+struct xnud_drm *xnud_drm_create(int epfd, const struct xnud_config *cfg,
+				 struct xnud_input *input);
+void xnud_drm_destroy(struct xnud_drm *drm);
+uint32_t xnud_drm_width(const struct xnud_drm *drm);
+uint32_t xnud_drm_height(const struct xnud_drm *drm);
+bool xnud_drm_fb_ready(const struct xnud_drm *drm);
+bool xnud_drm_pipe_driven(const struct xnud_drm *drm);
+bool xnud_drm_is_suspended(const struct xnud_drm *drm);
+uint64_t xnud_drm_frame_interval_ms(const struct xnud_drm *drm);
+/* Returns: 0 = ok/waiting, 1 = fb just became ready, -1 = timed out */
+int xnud_drm_try_open_fb(struct xnud_drm *drm, uint64_t now);
+void xnud_drm_on_drm_fd(struct xnud_drm *drm);
+/* Returns true if /dev/xnu-fb closed (guest halted). */
+bool xnud_drm_on_fb_fd(struct xnud_drm *drm, uint32_t events);
+/* Returns true if guest FB deactivated while presenting. */
+bool xnud_drm_on_tick(struct xnud_drm *drm, uint64_t now);
+void xnud_drm_on_uevent(struct xnud_drm *drm, const struct xnud_uevent *ev);
+void xnud_drm_suspend(struct xnud_drm *drm);
+bool xnud_drm_resume(struct xnud_drm *drm);
+void xnud_drm_format_status(const struct xnud_drm *drm, char *buf, size_t cap);
+
+/* ---- xnud_audio.c ---- */
+struct xnud_audio;
+
+struct xnud_audio *xnud_audio_start(const struct xnud_config *cfg);
+void xnud_audio_stop(struct xnud_audio *aud);
+void xnud_audio_on_uevent(struct xnud_audio *aud, const struct xnud_uevent *ev);
+void xnud_audio_format_status(const struct xnud_audio *aud, char *buf, size_t cap);
+/* Testable ALSA card selector (returns true if a device string was written to out). */
+bool xnud_audio_select_alsa_from_paths(const char *sys_sound_dir, const char *dev_snd_dir,
+				       bool capture, char *out, size_t out_cap);
+
+/* ---- xnud_storage.c ---- */
+struct xnud_storage;
+
+struct xnud_storage *xnud_storage_create(const struct xnud_config *cfg);
+void xnud_storage_destroy(struct xnud_storage *st);
+void xnud_storage_initial_scan(struct xnud_storage *st);
+void xnud_storage_on_uevent(struct xnud_storage *st, const struct xnud_uevent *ev);
+void xnud_storage_on_timer(struct xnud_storage *st);
+bool xnud_storage_has_active_usb(const struct xnud_storage *st);
+int xnud_storage_attach_manual(struct xnud_storage *st, const char *path, bool ro,
+			       char *errbuf, size_t errcap);
+int xnud_storage_detach_manual(struct xnud_storage *st, char *errbuf, size_t errcap);
+void xnud_storage_format_status(struct xnud_storage *st, char *buf, size_t cap);
+/* Testable USB block safety filter. */
+bool xnud_storage_is_safe_usb_disk_paths(const char *devname, const char *sys_block_dir,
+					 const char *proc_mounts, const char *proc_swaps,
+					 dev_t excl_root, dev_t excl_boot, dev_t excl_rootfs);
+
+/* ---- xnud_gpu.c ---- */
+struct xnud_gpu;
+
+struct xnud_gpu *xnud_gpu_start(const struct xnud_config *cfg);
+void xnud_gpu_stop(struct xnud_gpu *gpu);
+void xnud_gpu_on_sigchld(struct xnud_gpu *gpu);
+void xnud_gpu_on_timer(struct xnud_gpu *gpu, uint64_t now);
+bool xnud_gpu_needs_timer(const struct xnud_gpu *gpu);
+void xnud_gpu_format_status(const struct xnud_gpu *gpu, char *buf, size_t cap);
+
+/* Testable async TX relay primitives (used by test_xnud.c). */
+struct xnud_relay;
+struct xnud_relay *xnud_relay_create(void);
+void xnud_relay_destroy(struct xnud_relay *r);
+int xnud_relay_add_client(struct xnud_relay *r, int fd);
+int xnud_relay_send(struct xnud_relay *r, uint32_t cid, const uint8_t *p, size_t len);
+int xnud_relay_close_client(struct xnud_relay *r, uint32_t cid);
+size_t xnud_relay_client_qlen(struct xnud_relay *r, uint32_t cid);
+
+/* ---- xnud_power.c ---- */
+struct xnud_power;
+
+struct xnud_power *xnud_power_create(void);
+void xnud_power_destroy(struct xnud_power *pw);
+void xnud_power_on_uevent(struct xnud_power *pw, const struct xnud_uevent *ev);
+void xnud_power_format_status(const struct xnud_power *pw, char *buf, size_t cap);
+void xnud_power_scan_paths(struct xnud_power *pw, const char *ps_dir,
+			   const char *bl_dir, const char *lid_dir);
+
+#endif /* XNUD_H */

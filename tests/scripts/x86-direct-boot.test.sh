@@ -38,9 +38,9 @@ DATA_UUID=22222222-2222-2222-2222-222222222222
 VOLUME_GROUP_UUID=22222222-2222-2222-2222-222222222222
 APFS_LAYOUT=split
 APFS
-  cat > "$d/libexec/xnu-drm-kiosk" <<'EOF'
+  cat > "$d/libexec/xnud" <<'EOF'
 #!/bin/bash
-echo "kiosk $*" >> "$T/calls"
+echo "xnud $*" >> "$T/calls"
 if [ "${1:-}" = "--probe" ]; then
   cat <<PROBE
 DRM_CARD=/dev/dri/card0
@@ -54,43 +54,45 @@ DRM_HIDPI=0
 PROBE
   exit 0
 fi
-mode=$(cat "$T/kiosk_mode" 2>/dev/null || echo wait)
-if [ "$mode" = "hotkey-once" ]; then
-  echo "wait" > "$T/kiosk_mode"
-  exit 42
-fi
-if [ "$mode" = "timeout" ]; then
+ready_file=""
+hotkey_pid=""
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+  case "${args[$i]}" in
+    --ready-file) ready_file="${args[$((i+1))]}" ;;
+    --hotkey-pid) hotkey_pid="${args[$((i+1))]}" ;;
+  esac
+done
+mode=$(cat "$T/xnud_mode" 2>/dev/null || echo wait)
+if [ "$mode" = "start-fail" ]; then
+  echo "xnud[gpu]: synthetic startup failure" >&2
   exit 1
 fi
+[ -n "$ready_file" ] && echo "$$" > "$ready_file"
+if [ "$mode" = "timeout" ]; then
+  while [ ! -f "$T/env/sys/module/xnu/parameters/stop_run" ]; do sleep 0.02; done
+  exit 1
+fi
+reattached=0
+trap 'reattached=1; echo "xnud-reattach" >> "$T/calls"' USR1
 trap 'exit 0' TERM INT
+if [ "$mode" = "hotkey-once" ]; then
+  while [ ! -d "$T/env/sys/module/xnu" ]; do sleep 0.02; done
+  [ -n "$hotkey_pid" ] && kill -USR1 "$hotkey_pid"
+fi
 while [ ! -f "$T/guest_done" ]; do sleep 0.02; done
 exit 0
 EOF
   cat > "$d/libexec/xm2v-server" <<'EOF'
 #!/bin/bash
 echo "xm2v-server $*" >> "$T/calls"
-echo "xm2v-server: listening"
-trap 'exit 0' TERM INT
-while true; do sleep 0.1; done
-EOF
-  cat > "$d/libexec/xm2v-relay" <<'EOF'
-#!/bin/bash
-echo "xm2v-relay $*" >> "$T/calls"
-echo "xm2v-relay: serving"
-trap 'exit 0' TERM INT
-while true; do sleep 0.1; done
-EOF
-  cat > "$d/libexec/xnu-audiod" <<'EOF'
-#!/bin/bash
-echo "xnu-audiod $*" >> "$T/calls"
-trap 'exit 0' TERM INT
-while true; do sleep 0.1; done
+exit 0
 EOF
   cat > "$d/libexec/vm-net-up.sh" <<'EOF'
 #!/bin/bash
 echo "vm-net-up $*" >> "$T/calls"
 EOF
-  chmod +x "$d"/libexec/{xnu-drm-kiosk,xm2v-server,xm2v-relay,xnu-audiod,vm-net-up.sh}
+  chmod +x "$d"/libexec/{xnud,xm2v-server,vm-net-up.sh}
 }
 
 stub uname <<'EOF'
@@ -154,8 +156,8 @@ case "$mod" in
     : > "$T/env/sys/module/xnu/parameters/stop_run"
     mode=$(cat "$T/xnu_mode" 2>/dev/null || echo halt)
     if [ "$mode" = "wait-hotkey" ]; then
-      # Stay alive until second kiosk launch (reattach), then halt cleanly
-      while [ "$(grep -c '^kiosk ' "$T/calls" 2>/dev/null || echo 0)" -lt 3 ]; do sleep 0.02; done
+      # Stay alive until xnud receives SIGUSR1 re-attach signal, then halt cleanly
+      while ! grep -qxF 'xnud-reattach' "$T/calls" 2>/dev/null; do sleep 0.02; done
       printf 'fki: xnu: hosted system halted\n' > "$T/klog"
       touch "$T/guest_done"
       exit 0
@@ -274,17 +276,17 @@ check "genuine pre-T2 Intel Mac selects hw SMC" grep -qx 'SMC_EFFECTIVE=hw' <<< 
 mk_base_env "$T/env"
 echo 4 > "$T/nproc"
 : > "$T/calls"; rm -f "$T/guest_done" "$T/klog"
-echo halt > "$T/xnu_mode"; echo wait > "$T/kiosk_mode"
+echo halt > "$T/xnu_mode"; echo wait > "$T/xnud_mode"
 rc=0; run_direct "$T/env" run || rc=$?
 check "clean macOS halt exits 0" test "$rc" -eq 0
 check "clean macOS halt triggers systemctl poweroff" called '^systemctl poweroff$'
-check "initial kiosk launch uses --early-black" called '^kiosk .*--early-black'
-check "audio daemon launched with --backend alsa" called '^xnu-audiod --backend alsa'
+check "unified xnud launched with --early-black and --audio-backend alsa" called '^xnud --early-black .*--audio-backend alsa'
+check "unified xnud supervises local-vk xm2v-server directly" called '^xnud .*--gpu-mode local-vk --gpu-server-bin '
 
 # ---- 3. Lifecycle: clean restart -> reboot ----
 mk_base_env "$T/env"
 : > "$T/calls"; rm -f "$T/guest_done" "$T/klog"
-echo restart > "$T/xnu_mode"; echo wait > "$T/kiosk_mode"
+echo restart > "$T/xnu_mode"; echo wait > "$T/xnud_mode"
 rc=0; run_direct "$T/env" run || rc=$?
 check "clean macOS restart exits 0" test "$rc" -eq 0
 check "clean macOS restart triggers systemctl reboot" called '^systemctl reboot$'
@@ -292,38 +294,37 @@ check "clean macOS restart triggers systemctl reboot" called '^systemctl reboot$
 # ---- 4. Lifecycle: XNU panic -> rescue menu -> [D] reboot default ----
 mk_base_env "$T/env"
 : > "$T/calls"; rm -f "$T/guest_done" "$T/klog"
-echo panic > "$T/xnu_mode"; echo wait > "$T/kiosk_mode"
+echo panic > "$T/xnu_mode"; echo wait > "$T/xnud_mode"
 rc=0; printf 'd' | run_direct "$T/env" run 2>"$T/panic.err" || rc=$?
 check "XNU panic opens rescue menu without immediate poweroff" not called '^systemctl poweroff$'
 check "rescue menu displays XNU kernel panic reason" grep -q 'XNU kernel panic' "$T/panic.err"
 test_rescue_d() { called '^grub-reboot 0$' && called '^systemctl reboot$'; }
 check "rescue menu [D] arms default GRUB entry and reboots" test_rescue_d
 
-# ---- 5. Lifecycle: escape hotkey (42) -> [A] re-attach -> later halt ----
+# ---- 5. Lifecycle: escape hotkey (SIGUSR1) -> [A] live re-attach -> later halt ----
 mk_base_env "$T/env"
 : > "$T/calls"; rm -f "$T/guest_done" "$T/klog"
-echo wait-hotkey > "$T/xnu_mode"; echo hotkey-once > "$T/kiosk_mode"
+echo wait-hotkey > "$T/xnu_mode"; echo hotkey-once > "$T/xnud_mode"
 rc=0; printf 'a' | run_direct "$T/env" run 2>"$T/hotkey.err" || rc=$?
 check "hotkey menu shows guest RUNNING (background)" grep -q 'RUNNING (background)' "$T/hotkey.err"
 check_reattach() {
-  local n reattach
-  n=$(grep -c '^kiosk --input' "$T/calls")
-  reattach=$(grep '^kiosk --input' "$T/calls" | tail -n 1)
-  [ "$n" -eq 2 ] && [[ "$reattach" != *"--early-black"* ]]
+  local n
+  n=$(grep -c '^xnud --early-black' "$T/calls")
+  [ "$n" -eq 1 ] && grep -qxF 'xnud-reattach' "$T/calls"
 }
 check_halt_after_hotkey() {
   [ "$1" -eq 0 ] && called '^systemctl poweroff$'
 }
-check "selecting [A] re-attaches kiosk without --early-black" check_reattach
+check "selecting [A] resumes display in-place via SIGUSR1 without restarting xnud" check_reattach
 check "guest later halts cleanly and powers off" check_halt_after_hotkey "$rc"
 
 # ---- 6. Lifecycle: display timeout (exit 1) -> stops guest & opens rescue ----
 mk_base_env "$T/env"
 : > "$T/calls"; rm -f "$T/guest_done" "$T/klog"
-echo stay-until-stop > "$T/xnu_mode"; echo timeout > "$T/kiosk_mode"
+echo stay-until-stop > "$T/xnu_mode"; echo timeout > "$T/xnud_mode"
 rc=0; printf 'p' | run_direct "$T/env" run 2>"$T/timeout.err" || rc=$?
-check "kiosk timeout stops running guest via stop_run" grep -q 'timed out waiting for /dev/xnu-fb' "$T/timeout.err"
-check "kiosk timeout rescue [P] calls poweroff" called '^systemctl poweroff$'
+check "xnud timeout stops running guest via stop_run" grep -q 'timed out waiting for /dev/xnu-fb' "$T/timeout.err"
+check "xnud timeout rescue [P] calls poweroff" called '^systemctl poweroff$'
 
 # ---- 7. Missing prebuilt .ko fails cleanly without calling make ----
 mk_base_env "$T/env"
@@ -350,10 +351,8 @@ printf '0x8086\n' > "$T/inst/sys/class/drm/renderD128/device/vendor"
 : > "$T/repo/build/macos26-intel/kc-x86_64.bin"
 : > "$T/repo/build/macos26-intel/macos26-os.tc"
 : > "$T/repo/build/macos26-intel/macos26-root.apfs"
-printf '#!/bin/bash\nexit 0\n' > "$T/repo/build/tools/xnu-drm-kiosk"
-printf '#!/bin/bash\nexit 0\n' > "$T/repo/build/tools/xnu-audiod"
+printf '#!/bin/bash\nexit 0\n' > "$T/repo/build/tools/xnud"
 printf '#!/bin/bash\nexit 0\n' > "$T/repo/build/tools/xnu-extdisk"
-printf '#!/bin/bash\nexit 0\n' > "$T/repo/gpu/xnu-m2v-remote/xm2v-relay"
 printf '#!/bin/bash\nexit 0\n' > "$T/repo/gpu/xnu-m2v-remote/xm2v-server"
 : > "$T/repo/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/target/release/libxnu_m2v.so"
 chmod +x "$T/repo/build/tools/"* "$T/repo/gpu/xnu-m2v-remote/xm2v-"*
@@ -409,7 +408,8 @@ run_install() {
 : > "$T/calls"
 run_install install >/dev/null
 check "installer copies prebuilt fki.ko and xnu.ko" bash -c 'test -f "$T/inst/mods/fki.ko" && test -f "$T/inst/mods/xnu.ko"'
-check "installer copies xm2v-server and co-located libxnu_m2v.so" bash -c 'test -x "$T/inst/libexec/xm2v-server" && test -f "$T/inst/libexec/libxnu_m2v.so"'
+check "installer copies unified xnud, xm2v-server, and co-located libxnu_m2v.so" bash -c 'test -x "$T/inst/libexec/xnud" && test -x "$T/inst/libexec/xm2v-server" && test -f "$T/inst/libexec/libxnu_m2v.so"'
+check "installer config enables automatic USB disk hotplug" grep -qF "AUTO_USB_DISK=" "$T/inst/etc/xnulinux-direct.conf"
 check "installer wires enabled network/ssh services only" bash -c '
   test -L "$T/inst/systemd/xnulinux-direct.target.wants/NetworkManager.service" &&
   test -L "$T/inst/systemd/xnulinux-direct.target.wants/ssh.service" &&

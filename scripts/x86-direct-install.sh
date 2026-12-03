@@ -343,24 +343,9 @@ DKMS
 build_and_install_tools() {
   mkdir -p "$ROOT/build/tools"
   if [ "$SKIP_TOOL_BUILD" != "1" ]; then
-    echo "=== Building direct-boot host tools ==="
-    local cflags libs
-    cflags=$(pkg-config --cflags libdrm 2>/dev/null || echo "-I/usr/include/libdrm")
-    libs=$(pkg-config --libs libdrm 2>/dev/null || echo "-ldrm")
-    cc -O2 -Wall -Wextra -Werror $cflags "$ROOT/tools/hosted/xnu-drm-kiosk.c" $libs -o "$ROOT/build/tools/xnu-drm-kiosk"
-
+    echo "=== Building unified host device daemon (xnud) ==="
+    make -s -C "$ROOT/tools/xnud" OUT="$ROOT/build/tools/xnud"
     cc -O2 -Wall -Wextra -Werror "$ROOT/tools/hosted/xnu-extdisk.c" -o "$ROOT/build/tools/xnu-extdisk"
-
-    local acflags alibs
-    acflags=$(pkg-config --cflags libpulse-simple alsa 2>/dev/null || true)
-    alibs=$(pkg-config --libs libpulse-simple alsa 2>/dev/null || echo "-lpulse-simple -lpulse -lasound -pthread")
-    if ! cc -O2 -Wall -Wextra -Werror -I"$ROOT/tools/hosted" $acflags "$ROOT/tools/hosted/xnu-audiod.c" $alibs -pthread -o "$ROOT/build/tools/xnu-audiod" 2>/dev/null; then
-      echo "x86-direct-install: warning: failed to build xnu-audiod (install libpulse-dev libasound2-dev for audio)" >&2
-    fi
-
-    if [ ! -x "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" ] && [ -x "$ROOT/gpu/xnu-m2v-remote/build.sh" ]; then
-      (cd "$ROOT/gpu/xnu-m2v-remote" && bash build.sh relay) || true
-    fi
   fi
 
   run_root mkdir -p "$LIBEXEC_DIR"
@@ -371,12 +356,13 @@ build_and_install_tools() {
   [ -r "$ROOT/docs/x86_64-direct-boot-plan.md" ] && \
     run_root install -m 0644 "$ROOT/docs/x86_64-direct-boot-plan.md" "$LIBEXEC_DIR/x86_64-direct-boot-plan.md"
 
-  [ -x "$ROOT/build/tools/xnu-drm-kiosk" ] || { echo "x86-direct-install: missing $ROOT/build/tools/xnu-drm-kiosk" >&2; exit 1; }
-  run_root install -m 0755 "$ROOT/build/tools/xnu-drm-kiosk" "$LIBEXEC_DIR/xnu-drm-kiosk"
+  [ -x "$ROOT/build/tools/xnud" ] || { echo "x86-direct-install: missing $ROOT/build/tools/xnud" >&2; exit 1; }
+  run_root install -m 0755 "$ROOT/build/tools/xnud" "$LIBEXEC_DIR/xnud"
   [ -x "$ROOT/build/tools/xnu-extdisk" ] && run_root install -m 0755 "$ROOT/build/tools/xnu-extdisk" "$LIBEXEC_DIR/xnu-extdisk"
-  [ -x "$ROOT/build/tools/xnu-audiod" ] && run_root install -m 0755 "$ROOT/build/tools/xnu-audiod" "$LIBEXEC_DIR/xnu-audiod"
-  [ -x "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" ] && run_root install -m 0755 "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" "$LIBEXEC_DIR/xm2v-relay"
   [ -x "$ROOT/gpu/xnu-m2v-remote/xm2v-server" ] && run_root install -m 0755 "$ROOT/gpu/xnu-m2v-remote/xm2v-server" "$LIBEXEC_DIR/xm2v-server"
+
+  # Remove superseded Phase 1 per-subsystem daemons if upgrading in place
+  run_root rm -f "$LIBEXEC_DIR/xnu-drm-kiosk" "$LIBEXEC_DIR/xnu-audiod" "$LIBEXEC_DIR/xm2v-relay"
 
   local m2v_so="$ROOT/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/target/release/libxnu_m2v.so"
   if [ -r "$m2v_so" ]; then
@@ -463,6 +449,7 @@ MAC_MODEL=\${MAC_MODEL:-auto}
 GPU=\${GPU:-auto}
 AUDIO=\${AUDIO:-auto}
 AUDIO_BACKEND=\${AUDIO_BACKEND:-alsa}
+AUTO_USB_DISK=\${AUTO_USB_DISK:-1}
 NET=\${NET:-auto}
 NET_BRIDGE=\${NET_BRIDGE:-}
 KEYSTORE=\${KEYSTORE:-$VAR_DIR/keystore.bin}
@@ -599,7 +586,7 @@ cmd_status() {
   echo "=== xnulinux x86_64 Direct Boot status ($KVER) ==="
   for f in "$MOD_INSTALL_DIR/fki.ko" "$MOD_INSTALL_DIR/xnu.ko" \
            "$FIRMWARE_DIR/xnu/kc-x86_64.bin" \
-           "$LIBEXEC_DIR/xnu-direct-boot.sh" "$LIBEXEC_DIR/xnu-drm-kiosk" \
+           "$LIBEXEC_DIR/xnu-direct-boot.sh" "$LIBEXEC_DIR/xnud" \
            "$SYSTEMD_DIR/xnulinux-direct.target" "$SYSTEMD_DIR/xnulinux-direct.service" \
            "$GRUB_DIR/43_xnulinux_direct" "$DIRECT_CONF"; do
     if [ -r "$f" ]; then
@@ -609,7 +596,7 @@ cmd_status() {
       ok=0
     fi
   done
-  if [ -r "$GRUB_CFG" ] && run_root grep -qF "'xnulinux-direct-$KVER'" "$GRUB_CFG" 2>/dev/null; then
+  if run_root test -r "$GRUB_CFG" && run_root grep -qF "'xnulinux-direct-$KVER'" "$GRUB_CFG" 2>/dev/null; then
     echo "  [OK]   GRUB entry xnulinux-direct-$KVER present in $GRUB_CFG"
   else
     echo "  [MISS] GRUB entry xnulinux-direct-$KVER not in $GRUB_CFG"

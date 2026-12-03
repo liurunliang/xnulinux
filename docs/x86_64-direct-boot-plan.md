@@ -239,21 +239,22 @@ macOS 26.7.3 x86_64（XNU + XnuBus + 精简薄壳 kexts + 原生 Aqua Userspace�
 
 分为 **2A（先统一用户态，风险低、收益立竿见影）** 与 **2B（再收敛内核 FKI v6 与 XNU 总线）** 两步推进：
 
-#### Phase 2A：单一宿主设备代理 `xnud`
+#### Phase 2A：单一宿主设备代理 `xnud`（✅ 已完成并真机验证）
 
-- **目标**：用单一 C 守护进程 `tools/xnud/` 整合零散宿主进程，并补齐直启最急需的自动热插拔能力。
-- **模块拆分**：
-  - `xnud_main.c`：单主循环（`epoll`）+ 配置加载 + 信号/生命周期管理 + 急救退回。
-  - `xnud_drm.c`：吸收 `xnu-drm-kiosk.c`，增加 `udev` 监听 DRM `change` 热插拔事件，支持动态分辨率与外接显示器切换。
-  - `xnud_input.c`：吸收 evdev 采集与手势处理（支持后续切换 `libinput`），支持热插拔新接入的 USB/蓝牙键鼠。
-  - `xnud_audio.c`：吸收 `xnu-audiod.c`，增加 `udev`/ALSA 卡插拔监听，插入 3.5mm/USB 耳机或 HDMI 时自动无缝切换输出设备。
-  - `xnud_storage.c`：通过 `libudev` 监听可移动块设备（USB 闪存/移动 SSD），**自动绑定到多槽位外置盘并通知 macOS 自动挂载**，Finder 点推出后自动 sync 并释放句柄（取代手动 `disk-attach`）。
-  - `xnud_gpu.c`：整合 `xm2v-relay` 逻辑，并以独立子进程方式拉起/监控 `xm2v-server`（支持自动重启）。
-  - `xnud_power.c`：监听 Linux `/sys/class/power_supply/*`、`/sys/class/backlight/*` 和 ACPI 盖子开关事件。
-- **验收标准**：
-  - 宿主侧仅运行 `xnud` + `xm2v-server` 两个核心进程，无 `systemd-run` 临时单元碎片；
-  - 插入/拔出多块 USB 移动硬盘时，macOS Finder 自动挂载与安全推出；
-  - 热插拔 USB 键鼠、耳机/USB 声卡、显示器均能实时生效。
+- **目标**：在不改动现有 FKI v5 内核 ABI 的前提下，用单一 C 守护进程 `tools/xnud/` 整合零散宿主进程，并补齐直启最急需的自动热插拔、进程监管与实时控制能力。
+- **已落地交付（`tools/xnud/`，零 `libudev-dev` 依赖，`-O2 -Wall -Wextra -Werror` 全净编译）**：
+  - `xnud_main.c`：单 `epoll` 事件主循环（`signalfd` + `timerfd` + `netlink` + DRM + `/dev/xnu-fb` + evdev + Unix 控制套接字 `xnud ctl status|attach|detach|disk-attach|disk-detach|disk-status`）；支持 `--ready-file` 原子就绪通知与 `--hotkey-pid` 双向 `SIGUSR1` 显示挂起/恢复（进入 `tty1` 急救菜单再按 `[A]` 返回时不断开 GPU/音频/外置盘）；`DisplayPipe` 激活且无挂起定时任务时自动解除 `timerfd` 实现空闲零唤醒。
+  - `xnud_udev.c`：基于 Linux 原生 `AF_NETLINK` `NETLINK_KOBJECT_UEVENT`（内核 group 1，同时兼容解析 `libudev` group 2 头）的零外部依赖热插拔监听与解析器，向各子系统分发 `drm`/`input`/`sound`/`block`/`power_supply`/`backlight`/`acpi` 事件。
+  - `xnud_drm.c`：吸收 `xnu-drm-kiosk.c`（`--probe`、`--early-black`、3s DP 重训重试、零拷贝 `/dev/xnu-fb` `DisplayPipe` VSync 翻页），新增 `SUBSYSTEM=drm` `change` 热插拔自动重探测/切屏/重应用模式与无损 `suspend`/`resume`。
+  - `xnud_input.c`：吸收 evdev 采集与多指触控板手势，将所有 `/dev/input/event*` 直接纳入主 `epoll` 循环，收到 `SUBSYSTEM=input` `add`/`remove` 实时热插拔新接入的 USB/蓝牙键鼠并清零防粘连修饰键，彻底消灭 2s 轮询扫描。
+  - `xnud_audio.c`：吸收 `xnu-audiod.c`（支持纯 ALSA 与编译期自动检测的可选 `libpulse-simple`），收到 `SUBSYSTEM=sound`/`drm` 热插拔事件时优先自动切换至新接入的 USB 耳机/DAC，拔出后无缝回退板载音频。
+  - `xnud_storage.c`：通过 `NETLINK_KOBJECT_UEVENT` 自动发现未挂载的 USB 闪存与外置 USB SSD 并绑定到 `/dev/xnu-extdisk`（多层宿主盘保护：强制校验 USB 总线路径、非空介质，并严格排除内置 SATA/NVMe、虚拟设备、`/proc/mounts`、`/proc/swaps` 以及 `/`/`/boot`/`ROOTFS` 所在磁盘），支持多盘排队顺位晋升、Finder 推出检测（防重复重挂）及 `xnud ctl disk-*` 手动操作。
+  - `xnud_gpu.c`：完整吸收非阻塞 `xm2v-relay`（异步 `tx_pump` 队列 + 20 ms 温和背压，杜绝 XNU `pmap_flush_tlbs` IPI 超时）与隔离 `xm2v-server` 独立进程组（`setpgid` + `PR_SET_PDEATHSIG`）监管，通过 `SIGCHLD` 捕获异常退出后按指数退避（200 ms 起）自动拉起渲染器，停机时 `SIGUSR2` 秒断 `read(/dev/xnu-hostcall)` 并完整回收进程组。
+  - `xnud_power.c`：跟踪 `/sys/class/power_supply`、`/sys/class/backlight` 与 ACPI 合盖状态，状态变化实时入日志并经 `xnud ctl status` 暴露，为 Phase 2B `FKI-Bus` 推送与 Phase 3 休眠就位。
+  - `tools/direct/xnu-direct-boot.sh`、`scripts/x86-direct-install.sh`：直启切换为单一 `xnud` 守护进程（自动清理升级残留的 `xnu-drm-kiosk`/`xnu-audiod`/`xm2v-relay`），保留 `scripts/x86-boot.sh` 非直启链路零回归。
+- **自动化测试与真机验证**：
+  - `tools/xnud/test_xnud.c`（ASan + UBSan 35/35 通过，纯 ALSA `HAVE_PULSE=0` 编译通过）；`tests/scripts/x86-direct-boot.test.sh`（50/50 通过）；
+  - 在 4 核 8 GiB Intel UHD 620 实机上实测验证：`xnulinux-direct.service` 宿主进程树收敛为单一 `xnud` + `xm2v-server`；零噪点 macOS 26.7.3 Aqua 桌面（`DisplayPipe active`、`xnud ctl status` 全子系统健康）；`xnud ctl detach`/`attach` 实时挂起恢复显示且 `xm2v-server` 保持同 PID 零中断；真实内核 DRM/输入 uevent 实时送达；`xnud ctl disk-attach`/`disk-detach` 170 ms 联动客体 `XnuExtDisk` 挂卸；`SIGKILL` 杀掉 `xm2v-server` 后 200 ms 自动拉起恢复（`restarts=1`）；`systemctl restart` 1.84s 完成零残留。
 
 #### Phase 2B：内核 `FKI-Bus`（FKI v6）与 macOS `XnuBus`
 

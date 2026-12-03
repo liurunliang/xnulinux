@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# xnulinux x86_64 Direct-Boot Appliance Supervisor (Phase 1).
+# xnulinux x86_64 Direct-Boot Appliance Supervisor (Phase 2A: unified xnud).
 #
 # Runs as ExecStart of xnulinux-direct.service on tty1 with zero desktop
 # environment and zero runtime kernel-module compilation:
@@ -8,12 +8,15 @@
 #      alloc_contig_pages capped to largest System RAM span), laptop/desktop/
 #      Intel Mac SMBIOS, AppleSMC (PMIO/T2/fake), APFS UUIDs, DRM display,
 #      Vulkan ICD, and ALSA audio.
-#   2. Loads prebuilt fki.ko + xnu.ko, takes over DRM/KMS immediately with
-#      --early-black, and boots Intel macOS 26.7.3 directly into Aqua userspace.
-#   3. Monitors xnu.ko and xnu-drm-kiosk with wait -n -p (zero polling):
+#   2. Loads prebuilt fki.ko + xnu.ko and runs a single unified C device proxy
+#      daemon (xnud) handling DRM/KMS + display hotplug, evdev HID + hotplug,
+#      ALSA audio + card hotplug, automatic USB disk hotplug, power telemetry,
+#      and the non-blocking GPU hostcall relay supervising isolated xm2v-server.
+#   3. Monitors xnu.ko and xnud with wait -n -p + SIGUSR1 (zero polling):
 #      - macOS Shutdown (LINUX64_CALL_HALT 0) -> sync & physical poweroff
 #      - macOS Restart  (LINUX64_CALL_HALT 1) -> sync & physical reboot
-#      - Escape hotkey  (Ctrl+Alt+F12 / Backspace, exit 42) -> tty1 Control/Rescue menu
+#      - Escape hotkey  (Ctrl+Alt+F12 / Backspace) -> xnud suspends DRM/input
+#        (keeping GPU/audio/USB live) and signals SIGUSR1 -> tty1 Control/Rescue menu
 #      - Panic / early load failure / FB timeout -> tty1 Rescue menu with logs
 #
 # Subcommands:
@@ -93,22 +96,22 @@ NET_BRIDGE=${NET_BRIDGE:-}
 AUDIO=${AUDIO:-auto}
 AUDIO_BACKEND=${AUDIO_BACKEND:-alsa}
 ALSA_DEV=${ALSA_DEV:-}
+AUTO_USB_DISK=${AUTO_USB_DISK:-1}
 FSCK_AUTO=${FSCK_AUTO:-1}
 
 KEYSTORE=${KEYSTORE:-/var/lib/xnulinux/keystore.bin}
 NVRAM=${NVRAM:-/var/lib/xnulinux/nvram.bin}
 CONSOLE_IN=${CONSOLE_IN:-$RUN_DIR/console-in}
 INPUT_IN=${INPUT_IN:-$RUN_DIR/input-in}
+XNUD_CTL_SOCK=${XNUD_CTL_SOCK:-$RUN_DIR/xnud.sock}
 CONLEVEL=${CONLEVEL:-2}
 
 ON_HALT=${ON_HALT:-poweroff}       # poweroff | rescue | exit
 ON_RESTART=${ON_RESTART:-reboot}   # reboot | guest-restart | rescue | exit
 DEFAULT_GRUB_ENTRY=${DEFAULT_GRUB_ENTRY:-0}
 
-KIOSK_BIN=${KIOSK_BIN:-$LIBEXEC_DIR/xnu-drm-kiosk}
-AUDIOD_BIN=${AUDIOD_BIN:-$LIBEXEC_DIR/xnu-audiod}
+XNUD_BIN=${XNUD_BIN:-$LIBEXEC_DIR/xnud}
 XM2V_SERVER_BIN=${XM2V_SERVER_BIN:-$LIBEXEC_DIR/xm2v-server}
-XM2V_RELAY_BIN=${XM2V_RELAY_BIN:-$LIBEXEC_DIR/xm2v-relay}
 APFS_PROBE_BIN=${APFS_PROBE_BIN:-$LIBEXEC_DIR/apfs-probe.py}
 NET_UP_BIN=${NET_UP_BIN:-$LIBEXEC_DIR/vm-net-up.sh}
 
@@ -124,11 +127,9 @@ SMC_EFFECTIVE="none"
 PROBED_DRM_CARD=""
 PROBED_DRM_CONN=""
 
-SERVER_PID=""
-RELAY_PID=""
-KIOSK_PID=""
-AUDIOD_PID=""
+XNUD_PID=""
 XNU_PID=""
+HOTKEY_PRESSED=0
 STOPPING=0
 
 log() {
@@ -461,13 +462,13 @@ resolve_display() {
     [ -n "$DRM_CARD" ] && args+=(--card "$DRM_CARD")
     [ -n "$DRM_CONNECTOR" ] && args+=(--connector "$DRM_CONNECTOR")
     [ -n "$DRM_MODE" ] && args+=(--mode "$DRM_MODE")
-    if [ ! -x "$KIOSK_BIN" ]; then
-      log "missing DRM kiosk binary: $KIOSK_BIN"
+    if [ ! -x "$XNUD_BIN" ]; then
+      log "missing xnud binary: $XNUD_BIN"
       return 1
     fi
     while true; do
       i=$((i + 1))
-      if probe_out=$("$KIOSK_BIN" --probe "${args[@]}"); then
+      if probe_out=$("$XNUD_BIN" --probe "${args[@]}"); then
         break
       fi
       if [ "$i" -ge "$tries" ]; then
@@ -650,7 +651,7 @@ resolve_gpu() {
   if [ "$GPU" = "auto" ]; then
     if [ -n "$GPU_REMOTE" ]; then
       EFF_GPU="remote"
-    elif [ -x "$XM2V_SERVER_BIN" ] && [ -x "$XM2V_RELAY_BIN" ] && EFF_ICD=$(pick_vk_icd); then
+    elif [ -x "$XM2V_SERVER_BIN" ] && EFF_ICD=$(pick_vk_icd); then
       EFF_GPU="local-vk"
     else
       EFF_GPU="off"
@@ -946,17 +947,8 @@ kill_pid() {
 }
 
 stop_helpers() {
-  kill_pid "$KIOSK_PID"; KIOSK_PID=""
-  kill_pid "$AUDIOD_PID"; AUDIOD_PID=""
-  kill_pid "$RELAY_PID"; RELAY_PID=""
-  if [ -n "$SERVER_PID" ] && command -v pkill >/dev/null 2>&1; then
-    pkill -TERM -P "$SERVER_PID" 2>/dev/null || true
-  fi
-  kill_pid "$SERVER_PID"
-  if [ -n "$SERVER_PID" ] && command -v pkill >/dev/null 2>&1; then
-    pkill -KILL -P "$SERVER_PID" 2>/dev/null || true
-  fi
-  SERVER_PID=""
+  kill_pid "$XNUD_PID"; XNUD_PID=""
+  rm -f "$RUN_DIR/xnud.ready" "$XNUD_CTL_SOCK" 2>/dev/null || true
   if [ "$PROC_ROOT" = "/proc" ] && [ -r /run/dnsmasq-xnu0.pid ]; then
     local dpid=""
     dpid=$(cat /run/dnsmasq-xnu0.pid 2>/dev/null || true)
@@ -976,11 +968,16 @@ stop_guest() {
       printf '\nsync\n' > "$DEV_ROOT/xnu-console" 2>/dev/null || true
       sleep 1
     fi
+    local i signaled=0
     if [ -w "$SYSFS_ROOT/module/xnu/parameters/stop_run" ]; then
       echo 1 > "$SYSFS_ROOT/module/xnu/parameters/stop_run" 2>/dev/null || true
+      signaled=1
     fi
-    local i
     for i in $(seq 1 150); do
+      if [ "$signaled" = 0 ] && [ -w "$SYSFS_ROOT/module/xnu/parameters/stop_run" ]; then
+        echo 1 > "$SYSFS_ROOT/module/xnu/parameters/stop_run" 2>/dev/null || true
+        signaled=1
+      fi
       if [ -n "$XNU_PID" ]; then
         kill -0 "$XNU_PID" 2>/dev/null || break
       elif [ ! -d "$SYSFS_ROOT/module/xnu" ]; then
@@ -998,87 +995,78 @@ stop_guest() {
   host_tuning_restore
 }
 
-start_gpu_bridge() {
-  local relay_args=()
-  if [ "$EFF_GPU" = "off" ]; then
-    return 0
-  fi
-  if [ "$EFF_GPU" = "local-vk" ]; then
-    mkdir -p "$M2V_CACHE_DIR"
-    local srv_addr=""
-    if [ -n "$XM2V_SOCK" ] && [ "$XM2V_SOCK" != "tcp" ]; then
-      rm -f "$XM2V_SOCK" 2>/dev/null || true
-      srv_addr="unix:${XM2V_SOCK}"
-      relay_args=("unix:${XM2V_SOCK}")
-    else
-      srv_addr="127.0.0.1:${XM2V_PORT}"
-      relay_args=("127.0.0.1" "$XM2V_PORT")
-    fi
-    LD_LIBRARY_PATH="$LIBEXEC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-      pin_exec "$XM2V_SERVER_BIN" "$srv_addr" libvulkan.so.1 "$EFF_ICD" "$M2V_CACHE_DIR" \
-      > "$RUN_DIR/xm2v-server.log" 2>&1 &
-    SERVER_PID=$!
-    local ready=0 i
-    for i in $(seq 1 50); do
-      if grep -q "xm2v-server:" "$RUN_DIR/xm2v-server.log" 2>/dev/null; then
-        ready=1
-        break
-      fi
-      kill -0 "$SERVER_PID" 2>/dev/null || break
-      sleep 0.1
-    done
-    if [ "$ready" != 1 ]; then
-      log "xm2v-server failed to start ($(tail -5 "$RUN_DIR/xm2v-server.log" 2>/dev/null | tr '\n' ' '))"
-      return 1
-    fi
-  elif [ "$EFF_GPU" = "remote" ]; then
-    [ -n "$GPU_REMOTE" ] || { log "GPU=remote requires GPU_REMOTE"; return 1; }
-    if [[ "$GPU_REMOTE" == unix:* ]]; then
-      relay_args=("$GPU_REMOTE")
-    else
-      relay_args=("${GPU_REMOTE%:*}" "${GPU_REMOTE##*:}")
-    fi
-  fi
-
-  pin_exec "$XM2V_RELAY_BIN" "${relay_args[@]}" > "$RUN_DIR/xm2v-relay.log" 2>&1 &
-  RELAY_PID=$!
-  local rready=0 i
-  for i in $(seq 1 50); do
-    if grep -q "xm2v-relay: serving" "$RUN_DIR/xm2v-relay.log" 2>/dev/null; then
-      rready=1
-      break
-    fi
-    kill -0 "$RELAY_PID" 2>/dev/null || break
-    sleep 0.1
-  done
-  if [ "$rready" != 1 ]; then
-    log "xm2v-relay failed to start ($(tail -5 "$RUN_DIR/xm2v-relay.log" 2>/dev/null | tr '\n' ' '))"
-    return 1
-  fi
-}
-
-launch_kiosk() {
-  local early_mode="${1:-0}"
+start_xnud() {
   local eff_input="$INPUT_IN"
   [ -e "$DEV_ROOT/xnu-input" ] && eff_input="$DEV_ROOT/xnu-input"
-  local args=(--input "$eff_input" --tty "$DIRECT_TTY" --wait "$FB_TIMEOUT")
-  [ "$early_mode" = 1 ] && args+=(--early-black)
+  local ready_file="$RUN_DIR/xnud.ready"
+  rm -f "$ready_file" 2>/dev/null || true
+
+  local args=(
+    --early-black
+    --tty "$DIRECT_TTY"
+    --wait "$FB_TIMEOUT"
+    --input "$eff_input"
+    --ctl-sock "$XNUD_CTL_SOCK"
+    --ready-file "$ready_file"
+    --hotkey-pid "$$"
+    --rootfs "$ROOTFS"
+  )
   [ -n "$DRM_CARD" ] && args+=(--card "$DRM_CARD")
   [ -n "$DRM_CONNECTOR" ] && args+=(--connector "$DRM_CONNECTOR")
   [ -n "$DRM_MODE" ] && args+=(--mode "$DRM_MODE")
   [ "$DRM_REL_MOUSE" = "1" ] && args+=(--relative-mouse)
   [ "$DRM_NATURAL_SCROLL" = "0" ] && args+=(--no-natural-scroll)
-  pin_exec "$KIOSK_BIN" "${args[@]}" > "$RUN_DIR/kiosk.log" 2>&1 &
-  KIOSK_PID=$!
-}
+  [ "$AUTO_USB_DISK" = "0" ] && args+=(--no-auto-usb-disk)
 
-launch_audio() {
-  [ "$AUDIO" = "off" ] && return 0
-  [ -x "$AUDIOD_BIN" ] || return 0
-  local args=(--backend "$AUDIO_BACKEND")
-  [ -n "$ALSA_DEV" ] && args+=(--alsa-dev "$ALSA_DEV")
-  pin_exec "$AUDIOD_BIN" "${args[@]}" > "$RUN_DIR/audiod.log" 2>&1 &
-  AUDIOD_PID=$!
+  if [ "$AUDIO" = "off" ]; then
+    args+=(--audio-backend off)
+  else
+    args+=(--audio-backend "$AUDIO_BACKEND")
+    [ -n "$ALSA_DEV" ] && args+=(--alsa-dev "$ALSA_DEV")
+  fi
+
+  if [ "$EFF_GPU" = "local-vk" ]; then
+    mkdir -p "$M2V_CACHE_DIR"
+    local gpu_target=""
+    if [ -n "$XM2V_SOCK" ] && [ "$XM2V_SOCK" != "tcp" ]; then
+      rm -f "$XM2V_SOCK" 2>/dev/null || true
+      gpu_target="unix:${XM2V_SOCK}"
+    else
+      gpu_target="127.0.0.1:${XM2V_PORT}"
+    fi
+    args+=(
+      --gpu-mode local-vk
+      --gpu-server-bin "$XM2V_SERVER_BIN"
+      --gpu-lib-dir "$LIBEXEC_DIR"
+      --gpu-icd "$EFF_ICD"
+      --gpu-cache-dir "$M2V_CACHE_DIR"
+      --gpu-target "$gpu_target"
+      --gpu-log "$RUN_DIR/xm2v-server.log"
+    )
+  elif [ "$EFF_GPU" = "remote" ]; then
+    [ -n "$GPU_REMOTE" ] || { log "GPU=remote requires GPU_REMOTE"; return 1; }
+    args+=(--gpu-mode remote --gpu-target "$GPU_REMOTE")
+  else
+    args+=(--gpu-mode off)
+  fi
+
+  HOTKEY_PRESSED=0
+  pin_exec "$XNUD_BIN" "${args[@]}" > "$RUN_DIR/xnud.log" 2>&1 &
+  XNUD_PID=$!
+
+  local ready=0 i
+  for i in $(seq 1 100); do
+    if [ -f "$ready_file" ]; then
+      ready=1
+      break
+    fi
+    kill -0 "$XNUD_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [ "$ready" != 1 ]; then
+    log "xnud failed to initialize ($(tail -5 "$RUN_DIR/xnud.log" 2>/dev/null | tr '\n' ' '))"
+    return 1
+  fi
 }
 
 collect_run_log() {
@@ -1087,9 +1075,8 @@ collect_run_log() {
   local log_file="$LOG_DIR/direct-$(date -d @"$start_ts" +%Y%m%d-%H%M%S 2>/dev/null || date +%Y%m%d-%H%M%S).log"
   {
     [ -r "$RUN_DIR/xnu-insmod.log" ] && cat "$RUN_DIR/xnu-insmod.log"
-    [ -r "$RUN_DIR/kiosk.log" ] && sed 's/^/[kiosk] /' "$RUN_DIR/kiosk.log"
+    [ -r "$RUN_DIR/xnud.log" ] && sed 's/^/[xnud] /' "$RUN_DIR/xnud.log"
     [ -r "$RUN_DIR/xm2v-server.log" ] && sed 's/^/[xm2v-server] /' "$RUN_DIR/xm2v-server.log"
-    [ -r "$RUN_DIR/xm2v-relay.log" ] && sed 's/^/[xm2v-relay] /' "$RUN_DIR/xm2v-relay.log"
     if command -v journalctl >/dev/null 2>&1; then
       journalctl -k -q -o short-monotonic --no-pager --since @"$start_ts" 2>/dev/null | grep -a "fki:" || true
     else
@@ -1290,7 +1277,7 @@ PLAN
 
 run_one_session() {
   mkdir -p "$RUN_DIR" "$(dirname "$KEYSTORE")" "$(dirname "$NVRAM")"
-  rm -f "$RUN_DIR/xnu-insmod.log" "$RUN_DIR/kiosk.log" "$RUN_DIR/xm2v-server.log" "$RUN_DIR/xm2v-relay.log" "$RUN_DIR/audiod.log"
+  rm -f "$RUN_DIR/xnu-insmod.log" "$RUN_DIR/xnud.log" "$RUN_DIR/xm2v-server.log" "$RUN_DIR/xnud.ready"
 
   if [ "$(uname -m)" != "x86_64" ]; then
     LAST_REASON="host architecture must be x86_64 (found $(uname -m))"
@@ -1379,13 +1366,6 @@ run_one_session() {
 
   host_tuning_apply
 
-  if ! start_gpu_bridge; then
-    stop_helpers
-    host_tuning_restore
-    LAST_REASON="GPU bridge startup failed (check $RUN_DIR/xm2v-*.log)"
-    return 10
-  fi
-
   # Reclaim page cache right before dynamic contiguous allocation
   if [ "$ACTIVE_CARVE_MB" -eq 0 ] && [ -w "$PROC_ROOT/sys/vm/drop_caches" ]; then
     sync 2>/dev/null || true
@@ -1419,8 +1399,13 @@ run_one_session() {
     xnu_extra+=($XNU_ARGS)
   fi
 
-  # Take over DRM display with an early black buffer before insmod xnu.ko for flicker-free boot
-  launch_kiosk 1
+  # Launch unified xnud (GPU bridge + supervised xm2v-server + early-black DRM + evdev + audio + USB storage)
+  if ! start_xnud; then
+    stop_helpers
+    host_tuning_restore
+    LAST_REASON="xnud startup failed (check $RUN_DIR/xnud.log and $RUN_DIR/xm2v-server.log)"
+    return 10
+  fi
 
   local boot_start
   boot_start=$(date +%s)
@@ -1434,20 +1419,20 @@ run_one_session() {
     > "$RUN_DIR/xnu-insmod.log" 2>&1 &
   XNU_PID=$!
 
-  launch_audio
-
-  # Event-driven monitoring loop (zero polling): react immediately when xnu.ko or kiosk exits.
+  # Event-driven monitoring loop (zero polling): react immediately to xnu.ko, xnud, or SIGUSR1 hotkey.
   while true; do
     local exited_pid="" rc=0
-    if [ -n "$KIOSK_PID" ] && [ -n "$XNU_PID" ]; then
-      rc=0
-      wait -n -p exited_pid "$XNU_PID" "$KIOSK_PID" || rc=$?
-    elif [ -n "$XNU_PID" ]; then
-      rc=0
-      wait "$XNU_PID" || rc=$?
-      exited_pid="$XNU_PID"
-    else
-      break
+    if [ "$HOTKEY_PRESSED" != 1 ]; then
+      if [ -n "$XNUD_PID" ] && [ -n "$XNU_PID" ]; then
+        rc=0
+        wait -n -p exited_pid "$XNU_PID" "$XNUD_PID" || rc=$?
+      elif [ -n "$XNU_PID" ]; then
+        rc=0
+        wait "$XNU_PID" || rc=$?
+        exited_pid="$XNU_PID"
+      else
+        break
+      fi
     fi
 
     if [ "$STOPPING" = 1 ]; then
@@ -1456,52 +1441,55 @@ run_one_session() {
       return 3
     fi
 
-    if [ "$exited_pid" = "$KIOSK_PID" ]; then
-      KIOSK_PID=""
-      if [ "$rc" -eq 42 ]; then
-        # User pressed escape hotkey (Ctrl+Alt+F12 or Ctrl+Alt+Backspace)
-        local live_log action
-        live_log=$(collect_run_log "$boot_start")
-        action=$(rescue_menu "Escape hotkey pressed (Ctrl+Alt+F12 / Backspace)" "$live_log" 1) || action="eof"
-        case "$action" in
-          reattach)
-            if kill -0 "$XNU_PID" 2>/dev/null; then
-              launch_kiosk 0
-              continue
-            fi
-            ;;
-          restart-guest)
-            stop_guest
-            return 5
-            ;;
-          poweroff)
-            stop_guest
-            do_poweroff
-            return 3
-            ;;
-          reboot-default)
-            stop_guest
-            do_reboot_default
-            return 3
-            ;;
-          *)
-            stop_guest
-            return 3
-            ;;
-        esac
-      elif [ "$rc" -ne 0 ]; then
-        # DRM error or FB startup timeout
+    if [ "$HOTKEY_PRESSED" = 1 ]; then
+      HOTKEY_PRESSED=0
+      # xnud suspended DRM + evdev (keeping GPU/audio/USB live) and sent SIGUSR1
+      local live_log action
+      live_log=$(collect_run_log "$boot_start")
+      action=$(rescue_menu "Escape hotkey pressed (Ctrl+Alt+F12 / Backspace)" "$live_log" 1) || action="eof"
+      case "$action" in
+        reattach)
+          if [ -n "$XNU_PID" ] && kill -0 "$XNU_PID" 2>/dev/null && \
+             [ -n "$XNUD_PID" ] && kill -0 "$XNUD_PID" 2>/dev/null; then
+            kill -USR1 "$XNUD_PID" 2>/dev/null || true
+            continue
+          fi
+          ;;
+        restart-guest)
+          stop_guest
+          return 5
+          ;;
+        poweroff)
+          stop_guest
+          do_poweroff
+          return 3
+          ;;
+        reboot-default)
+          stop_guest
+          do_reboot_default
+          return 3
+          ;;
+        *)
+          stop_guest
+          return 3
+          ;;
+      esac
+    fi
+
+    if [ -n "$exited_pid" ] && [ "$exited_pid" = "$XNUD_PID" ]; then
+      XNUD_PID=""
+      if [ "$rc" -ne 0 ]; then
         stop_guest
         LAST_LOG=$(collect_run_log "$boot_start")
-        LAST_REASON="DRM display failed or timed out waiting for /dev/xnu-fb (kiosk exit $rc)"
+        LAST_REASON="xnud display failed or timed out waiting for /dev/xnu-fb (xnud exit $rc)"
         return 10
       else
-        # Kiosk exited 0 (normally /dev/xnu-fb closed because guest halted); wait for xnu.ko to finish
+        # xnud exited 0 (normally /dev/xnu-fb closed because guest halted); wait for xnu.ko to finish
         continue
       fi
     fi
 
-    if [ "$exited_pid" = "$XNU_PID" ]; then
+    if [ -n "$exited_pid" ] && [ "$exited_pid" = "$XNU_PID" ]; then
       XNU_PID=""
       stop_helpers
       if [ -d "$SYSFS_ROOT/module/xnu" ]; then
@@ -1543,6 +1531,10 @@ on_term() {
   exit 0
 }
 
+on_hotkey() {
+  HOTKEY_PRESSED=1
+}
+
 case "${1:-run}" in
   plan)
     print_plan
@@ -1561,6 +1553,7 @@ case "${1:-run}" in
 esac
 
 trap on_term TERM INT
+trap on_hotkey USR1
 
 while true; do
   LAST_REASON=""
