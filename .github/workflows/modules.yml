@@ -41,6 +41,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: fki's byte channels in user space (AddressSanitizer)
         run: fki-ko/test/chan/run.sh
+      - name: fki's unified bus and SHM in user space (AddressSanitizer)
+        run: fki-ko/test/bus/run.sh
   apple-kc:
     runs-on: ubuntu-24.04
     steps:

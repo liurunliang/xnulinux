@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 8
+#define LINUX64_ABI_VERSION 9
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -59,22 +59,13 @@ enum linux64_call {
 	LINUX64_CALL_DISK_SYNC      = 823,	/* a1 = i64 *: what was written to the system disk to stable storage; 0 or a
 					 * negative errno into *a1 */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
+	LINUX64_CALL_BUS            = 825,	/* a1 = struct linux64_bus_req: unified FKI-Bus operation */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
-	LINUX64_CALL_FB_FLUSH       = 831,	/* a1 = (w << 32) | h (0 = unchanged), a2 = stride: wake /dev/xnu-fb waiters */
-	LINUX64_CALL_AUDIO_WAKE     = 832,	/* wake /dev/xnu-audio host audio daemon */
-	LINUX64_CALL_POWER_READ     = 833,	/* a1 = struct linux64_power_info *: host AC/battery status */
-	/* 834 retired (aligned to LINUX64_CALL_DISK_SYNC = 823) */
-	LINUX64_CALL_CLIP_WAKE      = 835,	/* wake /dev/xnu-clip host clipboard daemon */
-	LINUX64_CALL_EXTDISK_STATE  = 836,	/* a1 = struct linux64_extdisk_state *: hotplug external disk state */
-	LINUX64_CALL_EXTDISK_RW     = 837,	/* a1 = struct linux64_rw_req *: hotplug external disk read/write */
-	LINUX64_CALL_EXTDISK_SYNC   = 838,	/* a1 = i64 * (optional): fsync hotplug external disk; 0 or -errno into *a1 */
-	LINUX64_CALL_EXTDISK_EJECT  = 839,	/* eject & close hotplug external disk */
+	/* 831..839 retired (converged into LINUX64_CALL_BUS = 825) */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
 	LINUX64_CALL_DISK_DISCARD   = 842,	/* a1 = byte offset, a2 = byte length: TRIM / punch hole in system disk */
-	LINUX64_CALL_EXTDISK_DISCARD = 843,	/* a1 = byte offset, a2 = byte length: TRIM / punch hole in external disk */
-	LINUX64_CALL_BACKLIGHT_GET  = 844,	/* a1 = struct linux64_backlight_info *: read host panel backlight */
-	LINUX64_CALL_BACKLIGHT_SET  = 845,	/* a1 = value, a2 = max_scale: set host panel backlight */
+	/* 843..845 retired (converged into LINUX64_CALL_BUS = 825) */
 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
 	LINUX64_CALL_CONSOLE_READ   = 993,	/* a1 = struct linux64_buf_req: console input bytes, result 0 when none wait */
 	LINUX64_CALL_RAMDISK_RW     = 994,	/* a1 = struct linux64_rw_req on the host-file md disk */
@@ -228,7 +219,7 @@ struct linux64_hostcall_req {
  * until XNU's end closes and opens again. The device's next opener has no room to write until then, and XNU's end has
  * none (`out` 0) while a device that was left in a stream by XNU's close has not closed and opened again itself.
  */
-#define LINUX64_CHANNELS 2
+#define LINUX64_CHANNELS 16
 
 enum {
 	LINUX64_CHAN_OP_OPEN  = 0,	/* XNU's end: 0, -EBUSY when it is open, -ENODEV when the host has no such channel */
@@ -253,28 +244,65 @@ struct linux64_chan_req {
 /*
  * Host events: what happened on the host's side of something XNU may be waiting on. The host sets their bits in
  * linux64_host_events (an atomic or), together with linux64_ipi_pending of XNU's boot CPU, where that CPU returns from a
- * call into the host (it makes that CPU call when it idles or runs user code: an interrupt of the host's); XNU takes
- * them as it takes its CPUs' interrupts (linux64_ipi_take: an atomic exchange with 0, on whichever CPU gets there first).
- * LINUX64_EVENT_CHAN(n): channel n's device opened or closed, wrote to a ring that was empty or read from one that was
- * full. An event says where to look: one may come with nothing new behind it.
+ * call into the host; XNU takes them as it takes its CPUs' interrupts (linux64_ipi_take -> linux64_host_events_take).
+ *   Bits  0..15: LINUX64_EVENT_CHAN(n) — byte channels
+ *   Bits 16..31: LINUX64_EVENT_*       — FKI-Bus / host device wakeups
  */
-#define LINUX64_EVENT_CHAN(n) (1U << (n))
+#define LINUX64_EVENT_CHAN(n)     (1U << (n))
+#define LINUX64_EVENT_BIT_BUS     16U
+#define LINUX64_EVENT_BIT_INPUT   17U
+#define LINUX64_EVENT_BIT_POWER   18U
+#define LINUX64_EVENT_BIT_EXTDISK 19U
+#define LINUX64_EVENT_BIT_NET     20U
+#define LINUX64_EVENT_BUS         (1U << LINUX64_EVENT_BIT_BUS)
+#define LINUX64_EVENT_INPUT       (1U << LINUX64_EVENT_BIT_INPUT)
+#define LINUX64_EVENT_POWER       (1U << LINUX64_EVENT_BIT_POWER)
+#define LINUX64_EVENT_EXTDISK     (1U << LINUX64_EVENT_BIT_EXTDISK)
+#define LINUX64_EVENT_NET         (1U << LINUX64_EVENT_BIT_NET)
+#define LINUX64_EVENT_BUS_MASK    (LINUX64_EVENT_BUS | LINUX64_EVENT_INPUT | LINUX64_EVENT_POWER | \
+				   LINUX64_EVENT_EXTDISK | LINUX64_EVENT_NET)
 
-struct linux64_assert_info {
-	const char *file;
-	long line;
-	const char *expr;
+/* Unified SHM slot indices (LINUX64_BUS_OP_SHM_NOTIFY). */
+enum linux64_shm_slot {
+	LINUX64_SHM_FB    = 0,
+	LINUX64_SHM_AUDIO = 1,
+	LINUX64_SHM_CLIP  = 2,
+	LINUX64_SHM_SLOTS = 8,
 };
 
-/* An input event: Linux evdev's type, code and value. */
-struct linux64_input_event {
-	unsigned short type;
-	unsigned short code;
-	int value;
+/* Unified FKI-Bus device types and directory entries (LINUX64_CALL_BUS). */
+enum linux64_dev_type {
+	LINUX64_DEV_NONE      = 0,
+	LINUX64_DEV_DISPLAY   = 1,
+	LINUX64_DEV_GPU       = 2,
+	LINUX64_DEV_INPUT     = 3,
+	LINUX64_DEV_AUDIO     = 4,
+	LINUX64_DEV_EXTDISK   = 5,
+	LINUX64_DEV_POWER     = 6,
+	LINUX64_DEV_HOSTCTL   = 7,
+	LINUX64_DEV_CONSOLE   = 8,
+	LINUX64_DEV_CLIPBOARD = 9,
 };
 
-/* Host AC/battery telemetry (LINUX64_CALL_POWER_READ). */
-struct linux64_power_info {
+#define LINUX64_DEV_FLAG_PRESENT  (1U << 0)
+#define LINUX64_DEV_FLAG_READONLY (1U << 1)
+#define LINUX64_DEV_FLAG_ACTIVE   (1U << 2)
+#define LINUX64_BUS_NONE          0xffffffffU
+#define LINUX64_BUS_MAX_DEVS      32U
+#define LINUX64_EXTDISK_SLOTS     8U
+
+struct linux64_bus_dev {
+	__UINT32_TYPE__ type;
+	__UINT32_TYPE__ unit;
+	__UINT32_TYPE__ flags;
+	__UINT32_TYPE__ generation;
+	__UINT32_TYPE__ shm_slot;
+	__UINT32_TYPE__ chan;
+	__UINT64_TYPE__ arg0;
+	__UINT64_TYPE__ arg1;
+};
+
+struct linux64_bus_power {
 	__UINT32_TYPE__ ac_online;
 	__UINT32_TYPE__ battery_present;
 	__UINT32_TYPE__ charging;
@@ -287,10 +315,18 @@ struct linux64_power_info {
 	__UINT32_TYPE__ cycle_count;
 	__INT32_TYPE__  time_remaining_min;
 	__UINT32_TYPE__ adapter_watts;
+	__UINT32_TYPE__ lid_closed;
+	__UINT32_TYPE__ generation;
 };
 
-/* Hotplug external disk status (LINUX64_CALL_EXTDISK_STATE). */
-struct linux64_extdisk_state {
+struct linux64_bus_backlight {
+	__UINT32_TYPE__ present;
+	__UINT32_TYPE__ current_val;
+	__UINT32_TYPE__ max_val;
+	__UINT32_TYPE__ generation;
+};
+
+struct linux64_bus_extdisk {
 	__UINT64_TYPE__ size;
 	__UINT32_TYPE__ present;
 	__UINT32_TYPE__ generation;
@@ -298,12 +334,44 @@ struct linux64_extdisk_state {
 	__UINT32_TYPE__ reserved;
 };
 
-/* Host laptop panel backlight state (LINUX64_CALL_BACKLIGHT_GET). */
-struct linux64_backlight_info {
-	__UINT32_TYPE__ present;
-	__UINT32_TYPE__ current_val;
-	__UINT32_TYPE__ max_val;
+enum linux64_bus_op_code {
+	LINUX64_BUS_OP_RESET           = 0,
+	LINUX64_BUS_OP_TABLE_READ      = 1,
+	LINUX64_BUS_OP_INPUT_READ      = 2,
+	LINUX64_BUS_OP_POWER_READ      = 3,
+	LINUX64_BUS_OP_BACKLIGHT_GET   = 4,
+	LINUX64_BUS_OP_BACKLIGHT_SET   = 5,
+	LINUX64_BUS_OP_EXTDISK_STATE   = 6,
+	LINUX64_BUS_OP_EXTDISK_RW      = 7,
+	LINUX64_BUS_OP_EXTDISK_SYNC    = 8,
+	LINUX64_BUS_OP_EXTDISK_EJECT   = 9,
+	LINUX64_BUS_OP_EXTDISK_DISCARD = 10,
+	LINUX64_BUS_OP_SHM_NOTIFY      = 11,
+};
+
+struct linux64_bus_req {
+	__UINT32_TYPE__ op;
+	__UINT32_TYPE__ unit;
+	__UINT32_TYPE__ flags;
 	__UINT32_TYPE__ reserved;
+	__UINT64_TYPE__ arg0;
+	__UINT64_TYPE__ arg1;
+	void *buf;
+	__UINT64_TYPE__ len;
+	__INT64_TYPE__ result;
+};
+
+struct linux64_assert_info {
+	const char *file;
+	long line;
+	const char *expr;
+};
+
+/* An input event: Linux evdev's type, code and value. */
+struct linux64_input_event {
+	unsigned short type;
+	unsigned short code;
+	int value;
 };
 
 /*

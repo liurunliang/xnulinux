@@ -387,7 +387,7 @@ static void test_power_scanner(const char *tmp)
 	fmt_path(bl, sizeof(bl), root, "bl");
 	fmt_path(lid, sizeof(lid), root, "lid");
 
-	struct xnud_power *pw = xnud_power_create();
+	struct xnud_power *pw = xnud_power_create(NULL);
 	assert(pw != NULL);
 
 	/* Empty desktop directories */
@@ -407,6 +407,11 @@ static void test_power_scanner(const char *tmp)
 	fmt_path(p, sizeof(p), ps, "BAT0/type"); write_file(p, "Battery\n");
 	fmt_path(p, sizeof(p), ps, "BAT0/capacity"); write_file(p, "68\n");
 	fmt_path(p, sizeof(p), ps, "BAT0/status"); write_file(p, "Discharging\n");
+	fmt_path(p, sizeof(p), ps, "BAT0/charge_now"); write_file(p, "3400000\n");
+	fmt_path(p, sizeof(p), ps, "BAT0/charge_full"); write_file(p, "5000000\n");
+	fmt_path(p, sizeof(p), ps, "BAT0/voltage_now"); write_file(p, "11400000\n");
+	fmt_path(p, sizeof(p), ps, "BAT0/current_now"); write_file(p, "850000\n");
+	fmt_path(p, sizeof(p), ps, "BAT0/cycle_count"); write_file(p, "37\n");
 
 	fmt_path(p, sizeof(p), bl, "intel_backlight"); mkdir_p(p);
 	fmt_path(p, sizeof(p), bl, "intel_backlight/brightness"); write_file(p, "450\n");
@@ -419,6 +424,17 @@ static void test_power_scanner(const char *tmp)
 	xnud_power_format_status(pw, status, sizeof(status));
 	CHECK("laptop telemetry reports battery, backlight, and closed lid",
 	      strcmp(status, "ac=0 battery=68%(Discharging) backlight=intel_backlight(450/1000) lid=closed") == 0);
+
+	/* Guest backlight adjustment writes scaled brightness directly to userspace sysfs */
+	CHECK("guest backlight request scales and writes sysfs brightness",
+	      xnud_power_apply_backlight_req_path(pw, bl, 512, 1024));
+	char bl_val[32] = {0};
+	fmt_path(p, sizeof(p), bl, "intel_backlight/brightness");
+	int bfd = open(p, O_RDONLY);
+	assert(bfd >= 0);
+	ssize_t bn = read(bfd, bl_val, sizeof(bl_val) - 1);
+	close(bfd);
+	CHECK("backlight sysfs file reflects 50% (500)", bn > 0 && atoi(bl_val) == 500);
 
 	xnud_power_destroy(pw);
 }

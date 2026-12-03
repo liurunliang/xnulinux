@@ -21,98 +21,24 @@
 #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
 #include <kern/thread.h>
+#include <libkern/c++/OSNumber.h>
+#include <linux64/linux64_abi.h>
 
-extern "C" uint64_t linux64_disk_size(void);
-extern "C" long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
-extern "C" long linux64_disk_sync(void);
-extern "C" unsigned long linux64_hook;
+extern "C" {
+uint64_t linux64_disk_size(void);
+long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
+long linux64_disk_sync(void);
+void linux64_disk_discard(uint64_t off, uint64_t len);
+int linux64_bus_extdisk_state(uint32_t slot, struct linux64_bus_extdisk *out);
+long linux64_bus_extdisk_rw(uint32_t slot, int write, void *buf, unsigned long len, uint64_t off);
+long linux64_bus_extdisk_sync(uint32_t slot);
+long linux64_bus_extdisk_eject(uint32_t slot);
+long linux64_bus_extdisk_discard(uint32_t slot, uint64_t off, uint64_t len);
+}
 
 namespace {
 constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as the host tools wrote it
 constexpr IOByteCount kBounce = 1024 * 1024; // the largest piece one upcall moves
-constexpr unsigned long kLinux64CallExtDiskState = 836UL;
-constexpr unsigned long kLinux64CallExtDiskRw = 837UL;
-constexpr unsigned long kLinux64CallExtDiskSync = 838UL;
-constexpr unsigned long kLinux64CallExtDiskEject = 839UL;
-constexpr unsigned long kLinux64CallDiskDiscard = 842UL;
-constexpr unsigned long kLinux64CallExtDiskDiscard = 843UL;
-
-struct ExtDiskState {
-    uint64_t size;
-    uint32_t present;
-    uint32_t generation;
-    uint32_t readonly;
-    uint32_t reserved;
-};
-
-// Must match struct linux64_rw_req (xnu-patches/include/linux64_abi.h).
-struct ExtDiskRwReq {
-    uint64_t write;
-    uint64_t off;
-    uint64_t len;
-    void *buf;
-    int64_t result;
-};
-
-__attribute__((noinline)) void discardHostDisk(uint64_t off, uint64_t len)
-{
-    unsigned long hook = linux64_hook;
-    if (!hook || !len)
-        return;
-    using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-    reinterpret_cast<HookFn>(hook)(kLinux64CallDiskDiscard, static_cast<unsigned long>(off), static_cast<unsigned long>(len));
-}
-
-__attribute__((noinline)) void discardExtDisk(uint64_t off, uint64_t len)
-{
-    unsigned long hook = linux64_hook;
-    if (!hook || !len)
-        return;
-    using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-    reinterpret_cast<HookFn>(hook)(kLinux64CallExtDiskDiscard, static_cast<unsigned long>(off), static_cast<unsigned long>(len));
-}
-
-__attribute__((noinline)) bool queryExtDisk(ExtDiskState *st)
-{
-    unsigned long hook = linux64_hook;
-    if (!hook || !st)
-        return false;
-    memset(st, 0, sizeof(*st));
-    using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-    reinterpret_cast<HookFn>(hook)(kLinux64CallExtDiskState, reinterpret_cast<unsigned long>(st), 0);
-    return true;
-}
-
-__attribute__((noinline)) long rwExtDisk(int write, void *buf, unsigned long len, uint64_t off)
-{
-    unsigned long hook = linux64_hook;
-    if (!hook)
-        return -6;
-    ExtDiskRwReq q = { static_cast<uint64_t>(write ? 1 : 0), off, len, buf, -6 };
-    using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-    reinterpret_cast<HookFn>(hook)(kLinux64CallExtDiskRw, reinterpret_cast<unsigned long>(&q), 0);
-    return static_cast<long>(q.result);
-}
-
-__attribute__((noinline)) long syncExtDisk()
-{
-    unsigned long hook = linux64_hook;
-    if (!hook)
-        return -6;
-    int64_t r = -6;
-    using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-    reinterpret_cast<HookFn>(hook)(kLinux64CallExtDiskSync, reinterpret_cast<unsigned long>(&r), 0);
-    return static_cast<long>(r);
-}
-
-__attribute__((noinline)) void ejectExtDisk()
-{
-    unsigned long hook = linux64_hook;
-    if (!hook)
-        return;
-    using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-    reinterpret_cast<HookFn>(hook)(kLinux64CallExtDiskEject, 0, 0);
-}
 }
 
 class XnuDisk : public IOBlockStorageDevice {
@@ -166,7 +92,7 @@ public:
         if (block + nblks > fBlocks)
             return kIOReturnBadArgument;
         if (nblks)
-            discardHostDisk(block * fBlockSize, nblks * fBlockSize);
+            linux64_disk_discard(block * fBlockSize, nblks * fBlockSize);
         return kIOReturnSuccess;
     }
     IOReturn doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions) override
@@ -179,7 +105,7 @@ public:
             if (blk < fBlocks && cnt > 0) {
                 if (blk + cnt > fBlocks)
                     cnt = fBlocks - blk;
-                discardHostDisk(blk * fBlockSize, cnt * fBlockSize);
+                linux64_disk_discard(blk * fBlockSize, cnt * fBlockSize);
             }
         }
         return kIOReturnSuccess;
@@ -311,24 +237,26 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
 }
 
 // ---------------------------------------------------------------------------
-// XnuExtDisk: Hotplug external USB/removable storage device (/dev/xnu-extdisk)
+// XnuExtDisk: Event-driven multi-slot (0..7) hotplug external USB storage
+// device matching XnuBusDevice (XnuBusType = LINUX64_DEV_EXTDISK = 5).
+// Zero polling: instances are dynamically created and terminated by XnuBus
+// in response to FKI_EVENT_BUS notifications.
 // ---------------------------------------------------------------------------
 
 class XnuExtDisk : public IOBlockStorageDevice {
     OSDeclareDefaultStructors(XnuExtDisk)
+    uint32_t fSlot = 0;
     UInt64 fBlocks = 0, fBlockSize = kBlockSize;
     IOLock *fLock = nullptr;
     uint8_t *fBounce = nullptr;
     bool fPresent = false;
     bool fReadOnly = false;
     uint32_t fGen = 0;
-    char fVendor[8] = "Apple", fProduct[24] = "xnulinux USB Disk", fRevision[8] = "1.0", fInfo[4] = "";
-
-    static void pollThread(void *arg, wait_result_t);
-    void refreshMedia(const ExtDiskState &st);
+    char fVendor[8] = "Apple", fProduct[32] = "xnulinux USB Disk", fRevision[8] = "1.0", fInfo[4] = "";
 
 public:
     bool start(IOService *provider) override;
+    bool willTerminate(IOService *provider, IOOptionBits options) override;
     void free() override;
     IOReturn doEjectMedia() override;
     IOReturn doFormatMedia(UInt64) override { return kIOReturnUnsupported; }
@@ -362,9 +290,9 @@ public:
     IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override
     {
         if (fPresent) {
-            long r = syncExtDisk();
+            long r = linux64_bus_extdisk_sync(fSlot);
             if (r < 0) {
-                IOLog("XnuExtDisk: synchronize failed (%ld)\n", r);
+                IOLog("XnuExtDisk[%u]: synchronize failed (%ld)\n", fSlot, r);
                 return kIOReturnIOError;
             }
         }
@@ -379,7 +307,7 @@ public:
         if (block + nblks > fBlocks)
             return kIOReturnBadArgument;
         if (nblks)
-            discardExtDisk(block * fBlockSize, nblks * fBlockSize);
+            (void)linux64_bus_extdisk_discard(fSlot, block * fBlockSize, nblks * fBlockSize);
         return kIOReturnSuccess;
     }
     IOReturn doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions) override
@@ -396,7 +324,7 @@ public:
             if (blk < fBlocks && cnt > 0) {
                 if (blk + cnt > fBlocks)
                     cnt = fBlocks - blk;
-                discardExtDisk(blk * fBlockSize, cnt * fBlockSize);
+                (void)linux64_bus_extdisk_discard(fSlot, blk * fBlockSize, cnt * fBlockSize);
             }
         }
         return kIOReturnSuccess;
@@ -409,12 +337,41 @@ OSDefineMetaClassAndStructors(XnuExtDisk, IOBlockStorageDevice)
 
 bool XnuExtDisk::start(IOService *provider)
 {
-    if (!IOBlockStorageDevice::start(provider))
+    if (!provider || !IOBlockStorageDevice::start(provider))
         return false;
+
+    if (OSNumber *unitNum = OSDynamicCast(OSNumber, provider->getProperty("XnuBusUnit")))
+        fSlot = unitNum->unsigned32BitValue();
+    else
+        fSlot = 0;
+
+    if (fSlot >= LINUX64_EXTDISK_SLOTS)
+        return false;
+
+    struct linux64_bus_extdisk st;
+    memset(&st, 0, sizeof(st));
+    if (linux64_bus_extdisk_state(fSlot, &st) <= 0 || !st.present || st.size < 8192)
+        return false;
+
     fLock = IOLockAlloc();
     fBounce = (uint8_t *)IOMallocData(kBounce);
     if (!fLock || !fBounce)
         return false;
+
+    UInt64 bsz = kBlockSize;
+    if (linux64_bus_extdisk_rw(fSlot, 0, fBounce, 8, 4096) == 8 && !memcmp(fBounce, "EFI PART", 8) &&
+        !(linux64_bus_extdisk_rw(fSlot, 0, fBounce, 8, 512) == 8 && !memcmp(fBounce, "EFI PART", 8)))
+        bsz = 4096;
+
+    fBlockSize = bsz;
+    fBlocks = st.size / bsz;
+    fReadOnly = (st.readonly != 0);
+    fGen = st.generation;
+    fPresent = (fBlocks > 0);
+    if (!fPresent)
+        return false;
+
+    snprintf(fProduct, sizeof(fProduct), "xnulinux USB Disk %u", fSlot);
 
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);
@@ -436,17 +393,33 @@ bool XnuExtDisk::start(IOService *provider)
     }
     OSSafeReleaseNULL(protocol);
     OSSafeReleaseNULL(device);
+    setProperty("XnuBusUnit", static_cast<uint64_t>(fSlot), 32);
 
     registerService();
-    thread_t thread;
-    retain();
-    if (kernel_thread_start(&XnuExtDisk::pollThread, this, &thread) == KERN_SUCCESS) {
-        thread_deallocate(thread);
-    } else {
-        release();
-    }
-    IOLog("XnuExtDisk: hotplug external USB disk controller ready\n");
+    IOLog("XnuExtDisk[%u]: media attached (%llu blocks of %llu bytes, %llu MB, ro=%d, gen=%u, event-driven)\n",
+          fSlot, fBlocks, fBlockSize, st.size >> 20, fReadOnly ? 1 : 0, fGen);
     return true;
+}
+
+bool XnuExtDisk::willTerminate(IOService *provider, IOOptionBits options)
+{
+    bool wasPresent = false;
+    if (fLock) {
+        IOLockLock(fLock);
+        wasPresent = fPresent;
+        fPresent = false;
+        fBlocks = 0;
+        IOLockUnlock(fLock);
+    } else {
+        wasPresent = fPresent;
+        fPresent = false;
+        fBlocks = 0;
+    }
+    if (wasPresent) {
+        messageClients(kIOMessageMediaStateHasChanged, (void *)kIOMediaStateOffline);
+        IOLog("XnuExtDisk[%u]: media removed (gen=%u)\n", fSlot, fGen);
+    }
+    return IOBlockStorageDevice::willTerminate(provider, options);
 }
 
 void XnuExtDisk::free()
@@ -458,64 +431,21 @@ void XnuExtDisk::free()
     IOBlockStorageDevice::free();
 }
 
-void XnuExtDisk::refreshMedia(const ExtDiskState &st)
-{
-    bool wasPresent = fPresent;
-    if (wasPresent && (!st.present || st.generation != fGen)) {
-        IOLockLock(fLock);
-        fPresent = false;
-        fBlocks = 0;
-        fReadOnly = false;
-        IOLockUnlock(fLock);
-        messageClients(kIOMessageMediaStateHasChanged, (void *)kIOMediaStateOffline);
-        IOLog("XnuExtDisk: media removed (gen=%u)\n", st.generation);
-    }
-    if (st.present && (!fPresent || st.generation != fGen)) {
-        UInt64 bsz = kBlockSize;
-        IOLockLock(fLock);
-        if (rwExtDisk(0, fBounce, 8, 4096) == 8 && !memcmp(fBounce, "EFI PART", 8) &&
-            !(rwExtDisk(0, fBounce, 8, 512) == 8 && !memcmp(fBounce, "EFI PART", 8)))
-            bsz = 4096;
-        fBlockSize = bsz;
-        fBlocks = st.size / bsz;
-        fReadOnly = (st.readonly != 0);
-        fGen = st.generation;
-        fPresent = (fBlocks > 0);
-        IOLockUnlock(fLock);
-        if (fPresent) {
-            messageClients(kIOMessageMediaStateHasChanged, (void *)kIOMediaStateOnline);
-            IOLog("XnuExtDisk: media attached (%llu blocks of %llu bytes, %llu MB, ro=%d, gen=%u)\n",
-                  fBlocks, fBlockSize, st.size >> 20, fReadOnly ? 1 : 0, fGen);
-        }
-    } else {
-        fGen = st.generation;
-    }
-}
-
-void XnuExtDisk::pollThread(void *arg, wait_result_t)
-{
-    XnuExtDisk *self = (XnuExtDisk *)arg;
-    for (;;) {
-        ExtDiskState st;
-        if (queryExtDisk(&st)) {
-            if (st.present != (self->fPresent ? 1U : 0U) || st.generation != self->fGen)
-                self->refreshMedia(st);
-        }
-        IOSleep(1000);
-    }
-}
-
 IOReturn XnuExtDisk::doEjectMedia()
 {
-    if (fPresent) {
-        syncExtDisk();
-        ejectExtDisk();
+    bool wasPresent = false;
+    if (fLock) {
         IOLockLock(fLock);
+        wasPresent = fPresent;
         fPresent = false;
         fBlocks = 0;
         IOLockUnlock(fLock);
+    }
+    if (wasPresent) {
+        (void)linux64_bus_extdisk_sync(fSlot);
+        (void)linux64_bus_extdisk_eject(fSlot);
         messageClients(kIOMessageMediaStateHasChanged, (void *)kIOMediaStateOffline);
-        IOLog("XnuExtDisk: media ejected by macOS\n");
+        IOLog("XnuExtDisk[%u]: media ejected by macOS\n", fSlot);
     }
     return kIOReturnSuccess;
 }
@@ -544,7 +474,7 @@ IOReturn XnuExtDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, 
                 status = kIOReturnIOError;
                 break;
             }
-            long moved = rwExtDisk(write, fBounce, piece, block * fBlockSize + done);
+            long moved = linux64_bus_extdisk_rw(fSlot, write, fBounce, piece, block * fBlockSize + done);
             if (moved != (long)piece) {
                 status = kIOReturnIOError;
                 break;

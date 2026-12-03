@@ -3,6 +3,13 @@
 #ifndef FKI_INTERNAL_H
 #define FKI_INTERNAL_H
 
+#include "fki.h"
+
+struct file;
+struct vm_area_struct;
+struct poll_table_struct;
+struct fki_bus_uapi_shm_info;
+
 /* Run fn(arg) where Linux may run it (a Linux-compliant stack), keeping the caller's exception mask. */
 void fki_linux_runs_ext(void (*fn)(void *), void *arg);
 
@@ -21,16 +28,21 @@ int fki_chan_init(void);
 void fki_chan_exit(void);
 /* Raise host events (fki.h: FKI_EVENT_*), from any Linux context. */
 void fki_event_raise(unsigned int events);
-int fki_fb_init(void);
-void fki_fb_exit(void);
-int fki_audio_init(void);
-void fki_audio_exit(void);
-int fki_clip_init(void);
-void fki_clip_exit(void);
-int fki_extdisk_init(void);
-void fki_extdisk_exit(void);
-int fki_input_init(void);
-void fki_input_exit(void);
+
+/* Unified SHM slot driver (fki_shm.c). */
+int fki_shm_init(void);
+void fki_shm_exit(void);
+int fki_shm_get_info(unsigned int slot, struct fki_bus_uapi_shm_info *out);
+int fki_shm_mmap_slot(unsigned int slot, struct vm_area_struct *vma);
+unsigned int fki_shm_poll_slot(unsigned int slot, struct file *f,
+			       struct poll_table_struct *wait, fki_u64 *last_seq);
+fki_u64 fki_shm_current_seq(unsigned int slot);
+
+/* Unified FKI-Bus driver (fki_bus.c). */
+int fki_bus_init(void);
+void fki_bus_exit(void);
+void fki_bus_note_shm(unsigned int slot, int active, fki_u64 size, fki_u64 meta0, fki_u64 meta1);
+
 int fki_console_init(void);
 void fki_console_exit(void);
 #endif

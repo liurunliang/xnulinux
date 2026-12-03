@@ -28,6 +28,7 @@ SDK = ROOT / "build/dvm/toolchains/sdks/MacOSX26.1.sdk"
 OUT_ROOT = ROOT / "build/macos26-intel/native-kexts"
 
 DEFAULT_KEXTS = {
+    "XnuBus": [ROOT / "kexts/XnuBus/XnuBus.cpp"],
     "XnuDisk": [ROOT / "kexts/XnuDisk/XnuDisk.cpp"],
     "XnuEthernet": [ROOT / "kexts/XnuEthernet/XnuEthernet.cpp"],
     "XnuInput": [ROOT / "kexts/XnuInput/XnuInput.cpp"],

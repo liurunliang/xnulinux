@@ -3,7 +3,7 @@
  * xnu-audiod: Zero-copy Linux audio bridge daemon for hosted macOS (xnulinux).
  *
  * Maps /dev/xnu-audio read-write directly onto XNU's shared audio ring buffer
- * (fki-ko/fki_audio.c + kexts/XnuAudio + XnuAudio.driver CoreAudio HAL plugin)
+ * (fki-ko/fki_shm.c + kexts/XnuAudio + XnuAudio.driver CoreAudio HAL plugin)
  * and bridges 48 kHz stereo PCM playback and microphone capture to the host's
  * PipeWire/PulseAudio server (libpulse-simple) with automatic fallback to ALSA
  * (libasound) on bare-metal headless consoles.

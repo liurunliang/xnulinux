@@ -83,6 +83,8 @@ static int fb_dump_ms = 500;
 module_param(fb_dump_ms, int, 0444);
 static int trace_user;
 module_param(trace_user, int, 0444);
+static int perf;		/* writing 1 prints 2s hostcall rate & FKI-Bus op stats */
+module_param(perf, int, 0644);
 
 #define XNU_MAX_CPUS LINUX64_MAX_CPUS
 struct xnu_world_x86 xnu_W;
@@ -113,6 +115,7 @@ static void *nv_file;
 static fki_u64 nv_size;
 static unsigned char *nv_dt_ptr;
 static void *fb_thread;
+static void *perf_thread;
 static u64_t fb_off;
 static u64_t fb_bytes;
 static u64_t audio_off;
@@ -136,9 +139,23 @@ static volatile unsigned int *xnu_host_events;
 #define CONSOLE_CHAN 0
 static int console_open;
 static volatile unsigned int xnu_chans;
-_Static_assert(FKI_CHANNELS <= LINUX64_CHANNELS && FKI_EVENT_CHAN(1) == LINUX64_EVENT_CHAN(1) &&
-	       FKI_CHAN_OPEN == LINUX64_CHAN_OPEN && FKI_CHAN_HUP == LINUX64_CHAN_HUP,
-	       "fki's channels must match linux64_abi.h");
+_Static_assert(FKI_CHANNELS == LINUX64_CHANNELS && FKI_EVENT_CHAN(1) == LINUX64_EVENT_CHAN(1) &&
+	       FKI_CHAN_OPEN == LINUX64_CHAN_OPEN && FKI_CHAN_HUP == LINUX64_CHAN_HUP &&
+	       FKI_EVENT_BUS_MASK == LINUX64_EVENT_BUS_MASK,
+	       "fki channels and events must match linux64_abi.h");
+_Static_assert(sizeof(struct fki_bus_req) == sizeof(struct linux64_bus_req) &&
+	       sizeof(struct fki_bus_dev) == sizeof(struct linux64_bus_dev) &&
+	       sizeof(struct fki_bus_power) == sizeof(struct linux64_bus_power) &&
+	       sizeof(struct fki_bus_backlight) == sizeof(struct linux64_bus_backlight) &&
+	       sizeof(struct fki_bus_extdisk) == sizeof(struct linux64_bus_extdisk) &&
+	       (int)FKI_BUS_OP_SHM_NOTIFY == (int)LINUX64_BUS_OP_SHM_NOTIFY,
+	       "fki bus ABI must match linux64_abi.h");
+
+#define ACCT_N 64
+#define ACCT_BUS_OPS 16
+static unsigned long acct_ticks_slot[LINUX64_CPU_SLOTS][ACCT_N];
+static unsigned long acct_calls_slot[LINUX64_CPU_SLOTS][ACCT_N];
+static unsigned long acct_bus_slot[LINUX64_CPU_SLOTS][ACCT_BUS_OPS];
 static unsigned long upcalls_slot[LINUX64_CPU_SLOTS];
 static unsigned long idle_slot[LINUX64_CPU_SLOTS];
 static unsigned long user_run_slot[LINUX64_CPU_SLOTS];
@@ -530,12 +547,161 @@ static void host_events_post(unsigned slot)
 
 	if (slot_to_xnu_cpu[slot] != 0)
 		return;
-	ev = fki_events() & xnu_chans;
+	ev = fki_events() & (xnu_chans | FKI_EVENT_BUS_MASK);
 	if (!ev || !xnu_host_events)
 		return;
 	__atomic_fetch_or(xnu_host_events, ev, __ATOMIC_RELEASE);
 	if (xnu_ipi_pending)
 		__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+}
+
+static void xnu_bus_reset(void)
+{
+	struct fki_bus_req q;
+
+	x_zero(&q, sizeof(q));
+	q.op = FKI_BUS_OP_RESET;
+	(void)fki_bus_op(&q);
+}
+
+static inline unsigned acct_bucket(unsigned long call)
+{
+	return (call >= 800 && call < 800 + ACCT_N - 1) ? (unsigned)(call - 800) : (ACCT_N - 1);
+}
+
+static char *put_str(char *p, char *end, const char *s)
+{
+	while (*s && p < end)
+		*p++ = *s++;
+	return p;
+}
+
+static char *put_dec(char *p, char *end, unsigned long v)
+{
+	char tmp[24];
+	int n = 0;
+
+	do {
+		tmp[n++] = (char)('0' + (v % 10));
+		v /= 10;
+	} while (v && n < (int)sizeof(tmp));
+	while (n-- > 0 && p < end)
+		*p++ = tmp[n];
+	return p;
+}
+
+static int perf_fn(void *arg)
+{
+	u64_t last_t = 0;
+	unsigned long last_ticks[ACCT_N];
+	unsigned long last_calls[ACCT_N];
+	unsigned long last_bus[ACCT_BUS_OPS];
+
+	(void)arg;
+	x_zero(last_ticks, sizeof(last_ticks));
+	x_zero(last_calls, sizeof(last_calls));
+	x_zero(last_bus, sizeof(last_bus));
+
+	while (!fki_thread_should_stop()) {
+		fki_msleep(2000);
+		if (fki_thread_should_stop())
+			break;
+		if (!__atomic_load_n(&perf, __ATOMIC_RELAXED)) {
+			last_t = 0;
+			continue;
+		}
+		u64_t now = fki_counter();
+		u64_t freq = fki_counter_frequency();
+		if (!last_t || now <= last_t || !freq) {
+			last_t = now;
+			for (unsigned b = 0; b < ACCT_N; b++) {
+				unsigned long t = 0, c = 0;
+				for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++) {
+					t += __atomic_load_n(&acct_ticks_slot[s][b], __ATOMIC_RELAXED);
+					c += __atomic_load_n(&acct_calls_slot[s][b], __ATOMIC_RELAXED);
+				}
+				last_ticks[b] = t;
+				last_calls[b] = c;
+			}
+			for (unsigned op = 0; op < ACCT_BUS_OPS; op++) {
+				unsigned long c = 0;
+				for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++)
+					c += __atomic_load_n(&acct_bus_slot[s][op], __ATOMIC_RELAXED);
+				last_bus[op] = c;
+			}
+			continue;
+		}
+		u64_t dt = now - last_t;
+		last_t = now;
+		char buf[640];
+		char *p = buf;
+		char *end = buf + sizeof(buf) - 1;
+		p = put_str(p, end, "xnu: perf ms=");
+		p = put_dec(p, end, (unsigned long)((dt * 1000ULL) / freq));
+		for (unsigned b = 0; b < ACCT_N && p < end - 40; b++) {
+			unsigned long t = 0, c = 0, dn, dtk;
+			for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++) {
+				t += __atomic_load_n(&acct_ticks_slot[s][b], __ATOMIC_RELAXED);
+				c += __atomic_load_n(&acct_calls_slot[s][b], __ATOMIC_RELAXED);
+			}
+			dtk = t - last_ticks[b];
+			dn = c - last_calls[b];
+			last_ticks[b] = t;
+			last_calls[b] = c;
+			if (!dn)
+				continue;
+			if (b == ACCT_N - 1) {
+				p = put_str(p, end, " other=");
+			} else {
+				p = put_str(p, end, " c");
+				p = put_dec(p, end, 800UL + b);
+				p = put_str(p, end, "=");
+			}
+			p = put_dec(p, end, (unsigned long)(((u64_t)dtk * 1000ULL) / dt));
+			p = put_str(p, end, "pm/");
+			p = put_dec(p, end, dn);
+		}
+		/* Report key polling-sensitive counts explicitly (even when 0). */
+		{
+			static const char *const bnames[ACCT_BUS_OPS] = {
+				"rst", "tbl", "in", "pwr", "blg", "bls",
+				"xst", "xrw", "xsy", "xej", "xds", "shm",
+				"b12", "b13", "b14", "b15"
+			};
+			unsigned long bdelta[ACCT_BUS_OPS];
+			for (unsigned op = 0; op < ACCT_BUS_OPS; op++) {
+				unsigned long c = 0;
+				for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++)
+					c += __atomic_load_n(&acct_bus_slot[s][op], __ATOMIC_RELAXED);
+				bdelta[op] = c - last_bus[op];
+				last_bus[op] = c;
+			}
+			p = put_str(p, end, " bus[in=");
+			p = put_dec(p, end, bdelta[FKI_BUS_OP_INPUT_READ]);
+			p = put_str(p, end, ",pwr=");
+			p = put_dec(p, end, bdelta[FKI_BUS_OP_POWER_READ]);
+			p = put_str(p, end, ",ext=");
+			p = put_dec(p, end, bdelta[FKI_BUS_OP_EXTDISK_STATE] + bdelta[FKI_BUS_OP_EXTDISK_RW]);
+			p = put_str(p, end, ",shm=");
+			p = put_dec(p, end, bdelta[FKI_BUS_OP_SHM_NOTIFY]);
+			for (unsigned op = 0; op < 12 && p < end - 20; op++) {
+				if (op == FKI_BUS_OP_INPUT_READ || op == FKI_BUS_OP_POWER_READ ||
+				    op == FKI_BUS_OP_EXTDISK_STATE || op == FKI_BUS_OP_EXTDISK_RW ||
+				    op == FKI_BUS_OP_SHM_NOTIFY)
+					continue;
+				if (bdelta[op]) {
+					p = put_str(p, end, ",");
+					p = put_str(p, end, bnames[op]);
+					p = put_str(p, end, "=");
+					p = put_dec(p, end, bdelta[op]);
+				}
+			}
+			p = put_str(p, end, "]");
+		}
+		*p = '\0';
+		logs(buf);
+	}
+	return 0;
 }
 
 static long console_chan_input(void *buf, unsigned long len)
@@ -741,12 +907,23 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			return 0;
 		q->result = 0;
 		if (fb_width <= 0 && !in_file) {
-			/* Headless boot with no input source: let XnuInput terminate its poll thread once. */
+			/* Headless boot with no input source: let XnuInput stay idle. */
 			q->result = -19;
 			return 0;
 		}
 		want = (unsigned long)(q->len & ~7ULL);
-		n = want ? fki_input_read(q->buf, want) : 0;
+		if (want) {
+			struct fki_bus_req bq;
+			x_zero(&bq, sizeof(bq));
+			bq.op = FKI_BUS_OP_INPUT_READ;
+			bq.buf = q->buf;
+			bq.len = want;
+			n = fki_bus_op(&bq);
+			if (__builtin_expect(__atomic_load_n(&perf, __ATOMIC_RELAXED), 0))
+				acct_bus_slot[slot][FKI_BUS_OP_INPUT_READ]++;
+		} else {
+			n = 0;
+		}
 		if (n >= 8) {
 			q->result = n;
 		} else if (in_file && __atomic_exchange_n(&in_lock, 1, __ATOMIC_ACQUIRE) == 0) {
@@ -760,6 +937,27 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		}
 		return 0;
 	}
+	if (call == LINUX64_CALL_BUS && a1) {
+		struct linux64_bus_req *q = (struct linux64_bus_req *)a1;
+		struct fki_bus_req fq;
+
+		fq.op = q->op;
+		fq.unit = q->unit;
+		fq.flags = q->flags;
+		fq.reserved = q->reserved;
+		fq.arg0 = q->arg0;
+		fq.arg1 = q->arg1;
+		fq.buf = q->buf;
+		fq.len = q->len;
+		fq.result = -6;
+		if (__builtin_expect(__atomic_load_n(&perf, __ATOMIC_RELAXED), 0) && fq.op < ACCT_BUS_OPS)
+			acct_bus_slot[slot][fq.op]++;
+		fki_bus_op(&fq);
+		q->arg0 = fq.arg0;
+		q->arg1 = fq.arg1;
+		q->result = fq.result;
+		return 0;
+	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {
 		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
 		if (q)
@@ -770,39 +968,6 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		struct linux64_hostcall_req *q = (struct linux64_hostcall_req *)a1;
 		if (q)
 			q->result = fki_hostcall(q->req, (unsigned long)q->len, q->reply, (unsigned long)q->max);
-		return 0;
-	}
-	if (call == LINUX64_CALL_FB_FLUSH) {
-		unsigned int w = (unsigned int)(a1 >> 32);
-		unsigned int h = (unsigned int)(a1 & 0xffffffffULL);
-		unsigned int stride = (unsigned int)a2;
-
-		fki_fb_notify(w, h, stride);
-		return 0;
-	}
-	if (call == LINUX64_CALL_AUDIO_WAKE) {
-		fki_audio_notify();
-		return 0;
-	}
-	if (call == LINUX64_CALL_POWER_READ && a1) {
-		struct linux64_power_info *dst = (struct linux64_power_info *)a1;
-		struct fki_power_info src;
-
-		x_zero(&src, sizeof(src));
-		if (fki_power_read(&src) == 0) {
-			dst->ac_online = src.ac_online;
-			dst->battery_present = src.battery_present;
-			dst->charging = src.charging;
-			dst->charged = src.charged;
-			dst->capacity_pct = src.capacity_pct;
-			dst->current_mah = src.current_mah;
-			dst->max_mah = src.max_mah;
-			dst->voltage_mv = src.voltage_mv;
-			dst->amperage_ma = src.amperage_ma;
-			dst->cycle_count = src.cycle_count;
-			dst->time_remaining_min = src.time_remaining_min;
-			dst->adapter_watts = src.adapter_watts;
-		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_DISK_SYNC) {
@@ -821,63 +986,11 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			*(long long *)a1 = r;
 		return 0;
 	}
-	if (call == LINUX64_CALL_CLIP_WAKE) {
-		fki_clip_notify();
-		return 0;
-	}
-	if (call == LINUX64_CALL_EXTDISK_STATE && a1) {
-		struct linux64_extdisk_state *st = (struct linux64_extdisk_state *)a1;
-		fki_u64 sz = 0;
-		unsigned int gen = 0, ro = 0;
-
-		st->present = (unsigned int)fki_extdisk_state(&sz, &gen, &ro);
-		st->size = sz;
-		st->generation = gen;
-		st->readonly = ro;
-		st->reserved = 0;
-		return 0;
-	}
-	if (call == LINUX64_CALL_EXTDISK_RW && a1) {
-		struct linux64_rw_req *q = (struct linux64_rw_req *)a1;
-
-		q->result = fki_extdisk_rw((int)q->write, q->buf, (unsigned long)q->len, q->off);
-		return 0;
-	}
-	if (call == LINUX64_CALL_EXTDISK_SYNC) {
-		long r = fki_extdisk_sync();
-		if (a1)
-			*(long long *)a1 = r;
-		return 0;
-	}
-	if (call == LINUX64_CALL_EXTDISK_EJECT) {
-		fki_extdisk_eject();
-		return 0;
-	}
 	if (call == LINUX64_CALL_DISK_DISCARD) {
 		if (dk_file)
 			fki_file_discard(dk_file, a1, a2);
 		else if (hd_file && hostdisk_rw)
 			fki_file_discard(hd_file, a1, a2);
-		return 0;
-	}
-	if (call == LINUX64_CALL_EXTDISK_DISCARD) {
-		fki_extdisk_discard(a1, a2);
-		return 0;
-	}
-	if (call == LINUX64_CALL_BACKLIGHT_GET && a1) {
-		struct linux64_backlight_info *dst = (struct linux64_backlight_info *)a1;
-		struct fki_backlight_info src;
-
-		x_zero(&src, sizeof(src));
-		fki_backlight_get(&src);
-		dst->present = src.present;
-		dst->current_val = src.current_val;
-		dst->max_val = src.max_val;
-		dst->reserved = 0;
-		return 0;
-	}
-	if (call == LINUX64_CALL_BACKLIGHT_SET) {
-		fki_backlight_set((unsigned int)a1, (unsigned int)a2);
 		return 0;
 	}
 	if (call == LINUX64_CALL_KPRINTF) {
@@ -1004,6 +1117,8 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 {
 	unsigned slot = this_slot();
+	int do_perf = __builtin_expect(__atomic_load_n(&perf, __ATOMIC_RELAXED), 0);
+	u64_t t0 = do_perf ? fki_counter() : 0;
 
 	if (__atomic_load_n(&stop_run, __ATOMIC_ACQUIRE)) {
 		if (!__atomic_exchange_n(&stop_logged, 1, __ATOMIC_ACQ_REL))
@@ -1011,6 +1126,11 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		return 1;
 	}
 	long r = xnu_hook_body(call, a1, a2, slot);
+	if (do_perf) {
+		unsigned b = acct_bucket(call);
+		acct_ticks_slot[slot][b] += fki_counter() - t0;
+		acct_calls_slot[slot][b]++;
+	}
 	if (r) {
 		trigger_stop_all();
 		return 1;
@@ -1608,21 +1728,21 @@ static int run_m2_boot(void)
 	}
 
 	if (audio_bytes && img.region.va) {
-		if (fki_audio_register(img.region.pa + audio_off, (unsigned long)audio_bytes) == 0)
-			logkv("xnu: /dev/xnu-audio registered, pa", img.region.pa + audio_off);
+		if (fki_shm_register(FKI_SHM_AUDIO, img.region.pa + audio_off, (unsigned long)audio_bytes, 0, 0) == 0)
+			logkv("xnu: FKI_SHM_AUDIO registered, pa", img.region.pa + audio_off);
 	}
 	if (clip_bytes && img.region.va) {
-		if (fki_clip_register(img.region.pa + clip_off, (unsigned long)clip_bytes) == 0)
-			logkv("xnu: /dev/xnu-clip registered, pa", img.region.pa + clip_off);
+		if (fki_shm_register(FKI_SHM_CLIP, img.region.pa + clip_off, (unsigned long)clip_bytes, 0, 0) == 0)
+			logkv("xnu: FKI_SHM_CLIP registered, pa", img.region.pa + clip_off);
 	}
 	if (fb_bytes && img.region.va) {
 		unsigned int hz = (fb_hz >= 24 && fb_hz <= 240) ? (unsigned int)fb_hz : 60U;
 		unsigned int sc = (fb_scale >= 0 && fb_scale <= 2) ? (unsigned int)fb_scale : 0U;
+		fki_u64 meta0 = ((fki_u64)(unsigned int)fb_width << 32) | (fki_u64)(unsigned int)fb_height;
+		fki_u64 meta1 = ((fki_u64)((unsigned int)fb_width * 4U) << 32) | ((fki_u64)sc << 16) | (fki_u64)hz;
 
-		if (fki_fb_register(img.region.pa + fb_off, (unsigned long)fb_bytes,
-		    (unsigned int)fb_width, (unsigned int)fb_height,
-		    (unsigned int)fb_width * 4U, hz, sc) == 0)
-			logkv("xnu: /dev/xnu-fb registered, pa", img.region.pa + fb_off);
+		if (fki_shm_register(FKI_SHM_FB, img.region.pa + fb_off, (unsigned long)fb_bytes, meta0, meta1) == 0)
+			logkv("xnu: FKI_SHM_FB registered, pa", img.region.pa + fb_off);
 	}
 	if (fb_bytes && fb_dump && fb_dump[0] && fb_dump_ms > 0 && img.region.va) {
 		int fcpu = (ncpus_active < fki_num_cpus()) ? ncpus_active : 0;
@@ -1630,8 +1750,15 @@ static int run_m2_boot(void)
 		if (fb_thread)
 			logkv("xnu: fb_dump thread started on cpu", (u64_t)fcpu);
 	}
+	{
+		int pcpu = (ncpus_active < fki_num_cpus()) ? ncpus_active : 0;
+		x_zero(acct_ticks_slot, sizeof(acct_ticks_slot));
+		x_zero(acct_calls_slot, sizeof(acct_calls_slot));
+		x_zero(acct_bus_slot, sizeof(acct_bus_slot));
+		perf_thread = fki_thread_start(perf_fn, 0, pcpu, "xnu-perf");
+	}
 
-	fki_input_reset();
+	xnu_bus_reset();
 	fki_console_reset();
 	logkv("xnu: entering _linux64_i386_init at", s_entry);
 	logkv("xnu:   boot_args VA", (u64_t)ba);
@@ -1642,14 +1769,18 @@ static int run_m2_boot(void)
 
 	long aborted = xnu_world_call(s_entry, (unsigned long)ba_gpa);
 	trigger_stop_all();
+	if (perf_thread) {
+		fki_thread_stop(perf_thread);
+		perf_thread = 0;
+	}
 	if (fb_thread) {
 		fki_thread_stop(fb_thread);
 		fb_thread = 0;
 	}
-	fki_fb_unregister();
-	fki_audio_unregister();
-	fki_clip_unregister();
-	fki_input_reset();
+	fki_shm_unregister(FKI_SHM_FB);
+	fki_shm_unregister(FKI_SHM_AUDIO);
+	fki_shm_unregister(FKI_SHM_CLIP);
+	xnu_bus_reset();
 	fki_console_reset();
 	if (nv_file && nv_dt_ptr) {
 		fki_file_pwrite(nv_file, nv_dt_ptr, 0x10000, 0);
@@ -1705,14 +1836,18 @@ static void xnu_cleanup(void)
 		dk_file = 0;
 		dk_size = 0;
 	}
+	if (perf_thread) {
+		fki_thread_stop(perf_thread);
+		perf_thread = 0;
+	}
 	if (fb_thread) {
 		fki_thread_stop(fb_thread);
 		fb_thread = 0;
 	}
-	fki_fb_unregister();
-	fki_audio_unregister();
-	fki_clip_unregister();
-	fki_input_reset();
+	fki_shm_unregister(FKI_SHM_FB);
+	fki_shm_unregister(FKI_SHM_AUDIO);
+	fki_shm_unregister(FKI_SHM_CLIP);
+	xnu_bus_reset();
 	fki_console_reset();
 	if (nv_file && nv_dt_ptr) {
 		fki_file_pwrite(nv_file, nv_dt_ptr, 0x10000, 0);

@@ -25,9 +25,10 @@
     "XnuExtDisk": {
       "CFBundleIdentifier": "org.xnulinux.driver.XnuDisk",
       "IOClass": "XnuExtDisk",
-      "IOProviderClass": "IOResources",
-      "IOResourceMatch": "IOBSD",
-      "IOMatchCategory": "XnuExtDisk"
+      "IOProviderClass": "XnuBusDevice",
+      "IOPropertyMatch": {
+        "XnuBusType": 5
+      }
     }
   }
 }

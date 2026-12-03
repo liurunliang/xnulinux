@@ -3,7 +3,8 @@
  * xnud_input.c: Event-driven Linux evdev keyboard/mouse/touchpad capture
  * with live USB/Bluetooth hotplug and multi-touch macOS gesture translation.
  *
- * Forwards 8-byte Linux evdev tuples to /dev/xnu-input (fki-ko/fki_input.c).
+ * Forwards 8-byte Linux evdev tuples via /dev/fki-bus (FKI_BUS_INPUT_WRITE,
+ * fki-ko/fki_bus.c), falling back to /dev/xnu-input.
  * Integrates directly into xnud's main epoll loop and reacts immediately to
  * NETLINK_KOBJECT_UEVENT input add/remove events without periodic /dev/input
  * polling.
@@ -22,6 +23,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../../fki-ko/fki_bus_uapi.h"
 #include "xnud.h"
 
 /* Matches kexts/XnuInput/XnuInput.cpp 8-byte record */
@@ -85,6 +87,7 @@ struct xnud_input {
 	bool rel_mouse;
 	bool natural_scroll;
 	bool suspended;
+	bool use_bus_ioctl;
 };
 
 static uint64_t isqrt64(uint64_t v)
@@ -276,7 +279,18 @@ void xnud_input_open_sink(struct xnud_input *in, const char *input_path)
 		close(in->out_fd);
 		in->out_fd = -1;
 	}
+	in->use_bus_ioctl = false;
 	const char *p = input_path;
+	if (!p || !p[0] || strcmp(p, FKI_BUS_DEV_PATH) == 0) {
+		if (access(FKI_BUS_DEV_PATH, R_OK | W_OK) == 0) {
+			in->out_fd = open(FKI_BUS_DEV_PATH, O_RDWR | O_CLOEXEC);
+			if (in->out_fd >= 0) {
+				in->use_bus_ioctl = true;
+				snprintf(in->sink_path, sizeof(in->sink_path), "%s", FKI_BUS_DEV_PATH);
+				return;
+			}
+		}
+	}
 	if (!p || !p[0])
 		p = (access("/dev/xnu-input", W_OK) == 0) ? "/dev/xnu-input" : "/var/tmp/xnu-x86-input";
 	snprintf(in->sink_path, sizeof(in->sink_path), "%s", p);
@@ -411,8 +425,16 @@ static void emit_events(struct xnud_input *in, const struct xnu_ev *evs, size_t 
 		n = 15;
 	memcpy(buf, evs, n * sizeof(*evs));
 	buf[n] = (struct xnu_ev){ .type = EV_SYN, .code = SYN_REPORT, .value = 0 };
-	ssize_t unused = write(in->out_fd, buf, (n + 1) * sizeof(*evs));
-	(void)unused;
+	if (in->use_bus_ioctl) {
+		struct fki_bus_uapi_input req;
+		memset(&req, 0, sizeof(req));
+		req.events_ptr = (uint64_t)(uintptr_t)buf;
+		req.count = (uint32_t)(n + 1);
+		(void)ioctl(in->out_fd, FKI_BUS_INPUT_WRITE, &req);
+	} else {
+		ssize_t unused = write(in->out_fd, buf, (n + 1) * sizeof(*evs));
+		(void)unused;
+	}
 }
 
 static int32_t scale_abs(double v, double maxv)

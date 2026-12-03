@@ -94,9 +94,9 @@ Working across both **arm64** and **x86_64** Linux setups:
   - **Runs on stock 4-level x86_64 Linux kernels** — **KASLR, KPTI, and Intel CET Kernel IBT** stay enabled, and
     contiguous guest RAM is allocated dynamically via `alloc_contig_pages()` (no `nokaslr`, `ibt=off`, `pti=off`, or
     `memmap=` GRUB parameters required; `install-grub` remains optional for static large carve-outs or `LA57` CPUs).
-  - Event-driven kernel char devices (`/dev/xnu-input`, bidirectional `/dev/xnu-console`, `/dev/xnu-chan0`/`/dev/xnu-chan1`
-    ↔ `/dev/xnuchan1` FKI v5 byte channels with host event delivery, `/dev/xnu-fb`, `/dev/xnu-audio`, `/dev/xnu-clip`,
-    `/dev/xnu-extdisk`, `/dev/xnu-hostcall`) and sub-millisecond `XnuEthernet` (~0.1–0.2 ms host RTT).
+  - Unified FKI v6 kernel device bus & event-driven zero-polling kexts (`/dev/fki-bus`, 8-slot `fki_shm`, 16-channel
+    `/dev/xnu-chan{0..15}` ↔ `/dev/xnuchan1`, bidirectional `/dev/xnu-console`, `/dev/xnu-hostcall`, `XnuBus`, `0/s`
+    idle hostcalls for input/power/extdisk) and event-driven sub-millisecond `XnuEthernet` (~0.08 ms avg host RTT).
   - Hardware **`CompositorMetal`** GPU acceleration via `XnuCpuMetal.bundle` → `XnuDrm` → `xm2v-relay`/`xm2v-server`
     (protocol v6, 164 functions) over a local `0600` `AF_UNIX` socket (`/run/xnu-m2v.sock`) with persistent Vulkan shader
     caching (plus in-memory shader cache fallback for sandboxed browser processes), IORegistry `XnuMetalCaps` + async
@@ -106,14 +106,14 @@ Working across both **arm64** and **x86_64** Linux setups:
     or Mesa Lavapipe — paired with zero-copy `/dev/xnu-fb` event-driven display output in both **DRM/KMS direct fullscreen
     scanout** (`DISPLAY_MODE=drm`, VSync page-flips, native Retina HiDPI, zero idle blits) and the **windowed GTK3 viewer**
     (`xnu-viewer.py`, 60–120 Hz `poll()`, dynamic resize, `Ctrl+Alt+F` fullscreen).
-  - Native desktop hardware subsystems: **bidirectional CoreAudio** (`XnuAudio` + `XnuAudio.driver` + `xnu-audiod` via
-    PipeWire/PulseAudio/ALSA), **host power/battery** (`XnuPower`), **laptop backlight brightness**
-    (`XnuBacklightHandler` ↔ `/sys/class/backlight/*`), **durable APFS/HFS+ disk sync + SSD TRIM hole-punching** +
-    **runtime hotplug external USB/disk passthrough** (`XnuExtDisk` with APFS/HFS+/exFAT/FAT32), **Linux ↔ macOS Finder
-    shared folder** (`SHARE_DIR` / `xnu-shared.py` WebDAV + relocated native `nfs` / `triggers` NFSv4 client), **bidirectional
-    clipboard** (`XnuClipboard`), **FKI v5 byte channel** (`XnuChan` `/dev/xnuchan1`), **HID media keys, relative mouse &
-    multi-touch trackpad gestures**, **persistent NVRAM**, **APFS UUID auto-probing**, and **optional L2 LAN bridge**
-    (`NET_BRIDGE=br0`).
+  - Native desktop hardware subsystems: **bidirectional CoreAudio** (`XnuAudio` + `XnuAudio.driver` + `xnud`/`xnu-audiod` via
+    PipeWire/PulseAudio/ALSA), **event-driven host power/battery/lid** (`XnuPower`), **event-driven laptop backlight brightness**
+    (`XnuBacklightHandler` ↔ `xnud` via `/dev/fki-bus`), **durable APFS/HFS+ disk sync + SSD TRIM hole-punching** +
+    **multi-slot (0..7) runtime hotplug external USB/disk passthrough** (`XnuBus` + `XnuExtDisk` with APFS/HFS+/exFAT/FAT32),
+    **Linux ↔ macOS Finder shared folder** (`SHARE_DIR` / `xnu-shared.py` WebDAV + relocated native `nfs` / `triggers` NFSv4
+    client), **bidirectional clipboard** (`XnuClipboard`), **FKI v6 byte channels** (`XnuChan` `/dev/xnuchan1`), **event-driven
+    HID media keys, relative mouse & multi-touch trackpad gestures**, **persistent NVRAM**, **APFS UUID auto-probing**, and
+    **optional L2 LAN bridge** (`NET_BRIDGE=br0`).
   - **Strict AMFI, SIP & Native Split APFS Volume Group**: locally built guest Mach-O binaries are ad-hoc signed and merged into the v2 Static TrustCache (`scripts/x86-trustcache.py` + `0015-linux64-x86_64-static-trustcache-platform.patch`), running real `AppleMobileFileIntegrity.kext` + Library Validation with **no `amfi_get_out_of_my_way=1`** (`AMFI=on` default). `scripts/x86-mk-apfs.py` builds a native Apple **Read-Only System + Read-Write Data APFS Volume Group** with all 19 native APFS firmlinks (`/usr/share/firmlinks`), `Preboot`, and `VM`, booting with `lp-sip0=2050` (`0x802`, required for Apple's `Metal.framework` to load `/Library/GPUBundles/XnuCpuMetal.bundle`) when GPU acceleration is active or `lp-sip0=2048` (`0x800`) on headless `GPU=off` runs.
   - **Desktopless Direct Boot (`scripts/x86-direct-install.sh`)**: boots straight from a standalone GRUB2 entry into `xnulinux-direct.target` (no X11/Wayland/display manager) with zero boot-time compilation, automatic CPU/RAM/dGPU-first/VRAM/SMBIOS/SMC/DRM/ALSA provisioning, macOS shutdown/restart linked to host poweroff/reboot, and a `Ctrl+Alt+F12` `tty1` rescue console (see [docs/x86_64.md](docs/x86_64.md) and [docs/x86_64-direct-boot-plan.md](docs/x86_64-direct-boot-plan.md)).
   - On genuine Intel Macs (verified end-to-end on `Macmini7,1`, with T2 MMIO SMC support in `XnuSmcNub`), unmodified

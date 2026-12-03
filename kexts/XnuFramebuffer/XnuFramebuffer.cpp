@@ -21,6 +21,7 @@
 #include <IOKit/graphics/IODisplay.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <libkern/c++/OSSerialize.h>
+#include <linux64/linux64_abi.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
@@ -37,7 +38,11 @@ uint64_t ioSurfaceBaseOffset(const IOSurface *) __asm("__ZNK9IOSurface13getBaseO
 uint32_t ioSurfacePixelFormat(const IOSurface *) __asm("__ZNK9IOSurface14getPixelFormatEv");
 IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
 
-extern "C" unsigned long linux64_hook;
+extern "C" {
+void linux64_shm_notify(uint32_t slot, uint64_t arg0, uint64_t arg1);
+int linux64_bus_backlight_get(struct linux64_bus_backlight *out);
+int linux64_bus_backlight_set(uint32_t val, uint32_t max_scale);
+}
 
 namespace {
 
@@ -45,9 +50,6 @@ constexpr IODisplayModeID kXnuModeID = 1;
 constexpr uint32_t kDefaultRefreshHz = 60;
 constexpr uint32_t kDefaultClearBGRA = 0xff1a1d24U;
 constexpr uint32_t kMaxModes = 12;
-constexpr unsigned long kLinux64CallFbFlush = 831UL;
-constexpr unsigned long kLinux64CallBacklightGet = 844UL;
-constexpr unsigned long kLinux64CallBacklightSet = 845UL;
 
 struct HostBacklightInfo {
   uint32_t present;
@@ -56,24 +58,24 @@ struct HostBacklightInfo {
   uint32_t reserved;
 };
 
-__attribute__((noinline)) bool queryHostBacklight(HostBacklightInfo *out)
+bool queryHostBacklight(HostBacklightInfo *out)
 {
-  unsigned long hook = linux64_hook;
-  if (!hook || !out)
+  if (!out)
     return false;
-  memset(out, 0, sizeof(*out));
-  using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-  reinterpret_cast<HookFn>(hook)(kLinux64CallBacklightGet, reinterpret_cast<unsigned long>(out), 0);
+  struct linux64_bus_backlight raw;
+  memset(&raw, 0, sizeof(raw));
+  if (linux64_bus_backlight_get(&raw) != 0)
+    return false;
+  out->present = raw.present;
+  out->currentVal = raw.current_val;
+  out->maxVal = raw.max_val;
+  out->reserved = raw.generation;
   return out->present != 0 && out->maxVal > 0;
 }
 
-__attribute__((noinline)) void setHostBacklight(uint32_t val, uint32_t maxScale)
+void setHostBacklight(uint32_t val, uint32_t maxScale)
 {
-  unsigned long hook = linux64_hook;
-  if (!hook)
-    return;
-  using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-  reinterpret_cast<HookFn>(hook)(kLinux64CallBacklightSet, val, maxScale);
+  (void)linux64_bus_backlight_set(val, maxScale);
 }
 
 struct XnuDisplayMode {
@@ -84,16 +86,11 @@ struct XnuDisplayMode {
   UInt32 flags;
 };
 
-__attribute__((noinline)) void notifyHostFramebuffer(uint32_t w, uint32_t h, uint32_t stride)
+void notifyHostFramebuffer(uint32_t w, uint32_t h, uint32_t stride)
 {
-  unsigned long hook = linux64_hook;
-  if (!hook)
-    return;
-  using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-  reinterpret_cast<HookFn>(hook)(
-      kLinux64CallFbFlush,
-      (static_cast<unsigned long>(w) << 32) | static_cast<unsigned long>(h),
-      static_cast<unsigned long>(stride));
+  linux64_shm_notify(LINUX64_SHM_FB,
+                     (static_cast<uint64_t>(w) << 32) | static_cast<uint64_t>(h),
+                     static_cast<uint64_t>(stride));
 }
 
 void buildDisplayIdExt(uint8_t ext[128], uint32_t w, uint32_t h, uint32_t hz)

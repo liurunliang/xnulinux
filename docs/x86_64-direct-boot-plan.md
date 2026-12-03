@@ -256,19 +256,26 @@ macOS 26.7.3 x86_64（XNU + XnuBus + 精简薄壳 kexts + 原生 Aqua Userspace�
   - `tools/xnud/test_xnud.c`（ASan + UBSan 35/35 通过，纯 ALSA `HAVE_PULSE=0` 编译通过）；`tests/scripts/x86-direct-boot.test.sh`（50/50 通过）；
   - 在 4 核 8 GiB Intel UHD 620 实机上实测验证：`xnulinux-direct.service` 宿主进程树收敛为单一 `xnud` + `xm2v-server`；零噪点 macOS 26.7.3 Aqua 桌面（`DisplayPipe active`、`xnud ctl status` 全子系统健康）；`xnud ctl detach`/`attach` 实时挂起恢复显示且 `xm2v-server` 保持同 PID 零中断；真实内核 DRM/输入 uevent 实时送达；`xnud ctl disk-attach`/`disk-detach` 170 ms 联动客体 `XnuExtDisk` 挂卸；`SIGKILL` 杀掉 `xm2v-server` 后 200 ms 自动拉起恢复（`restarts=1`）；`systemctl restart` 1.84s 完成零残留。
 
-#### Phase 2B：内核 `FKI-Bus`（FKI v6）与 macOS `XnuBus`
+#### Phase 2B：内核 `FKI-Bus`（FKI v6）与 macOS `XnuBus`（✅ 已完成并真机验证）
 
-- **目标**：收敛 `fki-ko/`、`xnu-ko/`、`linux64_abi.h` 与 `kexts/` 的碎片化接口。
-- **核心改动**：
-  1. `fki-ko/fki_shm.c`：合并 `fki_fb.c`、`fki_audio.c`、`fki_clip.c` 为统一 SHM 槽位驱动。
-  2. `fki-ko/fki_bus.c`：暴露 `/dev/fki-bus` 统一管理 Device Table、多槽 `extdisk`（`0..7`）、SHM 槽位与扩展后的多通道 `fki_chan`（16 通道 + `FKI_EVENT_*` 位图）。
-  3. 逐步移除 `fki_power.c`、`fki_backlight.c` 的内核 `filp_open("/sys/...")` 代码，改为由 `xnud_power.c` 经 `FKI-Bus` 控制通道推送事件。
-  4. `kexts/XnuBus/`：新增统一 IOKit 总线驱动，读取 Device Table 动态创建子 nub，把 `XnuPower`、`XnuInput`、`XnuExtDisk`、`XnuFramebuffer`、`XnuAudio` 全部切换为事件驱动，彻底消灭轮询与散落 `linux64_hook` 魔数。
-  5. 保持 `fki-ko/test/chan/` 扩展为 `fki-ko/test/bus/` 用户态 ASan 单元测试，持续校验 GPL/APSL 符号边界。
-- **验收标准**：
-  - 桌面空闲状态下，`xnu.ko perf=1` 显示输入/电源/外置盘的 hostcall 频率降至 `0/s`；
-  - `nm -u xnu-ko/xnu.ko` 符号数量较 Phase 1 显著精简，所有单元测试与 CI 构建全绿；
-  - 新增外设只需加设备类型和薄壳 kext，不再改动 `fki.h` 与 `xnu.ko`。
+- **目标**：收敛 `fki-ko/`、`xnu-ko/`、`linux64_abi.h` 与 `kexts/` 的碎片化接口，全面切入事件驱动零轮询。
+- **已落地交付**：
+  1. **FKI v6 内核统一层（`fki-ko/`）**：
+     - `fki-ko/fki.h` 升级至 `FKI_VERSION = 6`、`FKI_CHANNELS = 16`，新增 `FKI_EVENT_{BUS,INPUT,POWER,EXTDISK,NET,BUS_MASK}` 事件位图、统一 SHM 接口 `fki_shm_{register,unregister,notify}` 及单一总线调用 `fki_bus_op()`；新增 GPL 用户态 UAPI 契约 `fki-ko/fki_bus_uapi.h`。
+     - `fki-ko/fki_shm.c`：合并原 `fki_fb.c`、`fki_audio.c`、`fki_clip.c` 为 8 槽位统一 SHM 驱动（支持 `/dev/fki-bus` `FKI_BUS_BIND_SHM` 及向后兼容薄别名 `/dev/xnu-{fb,audio,clip}`）。
+     - `fki-ko/fki_bus.c`：暴露 `/dev/fki-bus` 统一管理单调递增 `generation` 的 Device Table、事件驱动 HID 输入环（`FKI_EVENT_INPUT` + `/dev/xnu-input` 薄别名）、宿主推送电源/背光/合盖遥测（`FKI_EVENT_POWER | FKI_EVENT_BUS` + 客体背光请求 `poll()` 秒唤醒，彻底删除内核态 `filp_open("/sys/...")`）以及多槽位（`0..7`）热插拔外置盘（`FKI_EVENT_BUS | FKI_EVENT_EXTDISK` + 客体 Finder 推出即时唤醒）。
+     - 完整删除 7 个旧文件：`fki_fb.c`、`fki_audio.c`、`fki_clip.c`、`fki_power.c`、`fki_backlight.c`、`fki_extdisk.c`、`fki_input.c`；`fki_common.c` 在 `fki_net_xmit()` 触发 `FKI_EVENT_NET`。
+  2. **XNU 机器层（ABI v9）与 `xnu.ko` 精简**：
+     - `xnu-patches/include/linux64_abi.h` 升级至 `LINUX64_ABI_VERSION = 9`、`LINUX64_CHANNELS = 16`，新增 `LINUX64_CALL_BUS = 825` 与 `LINUX64_EVENT_*`，退役 12 个分散的旧 `831..839, 843..845` 调用号；`bsd/kern/linux64_host.c` 导出 `linux64_event_register/unregister`（高 16 位总线事件经 `THREAD_CALL_OPTIONS_ONCE` 回调）、`linux64_bus_*`、`linux64_shm_notify` 与 `linux64_disk_discard`。
+     - `xnu-ko/xnu_main_x86_64.c` 切至 `fki_shm_*` 与 `fki_bus_op` 并转发 `FKI_EVENT_BUS_MASK`；`nm -u xnu-ko/xnu.ko` 符号数由 **81 精简至 65（-20%，严格仅含 `fki_*`）**，新增运行期 `perf=1` 2s 周期 `bus[in,pwr,ext,shm]` 统计输出。
+  3. **macOS 统一总线 `kexts/XnuBus/` 与零轮询薄壳 kexts**：
+     - 新增 `kexts/XnuBus/`（IOKit 总线驱动，监听 `LINUX64_EVENT_BIT_BUS`，按 Device Table 动态发布/撤回 `XnuBusDevice` 子 nub，含 `IOBSD` 门控的多槽位 `XnuExtDiskNub0..7`），加入 `scripts/x86-build-kexts.py`（12 个原生 kext）。
+     - 全部原生 kext（`XnuInput`、`XnuPower`、`XnuExtDisk`、`XnuEthernet`、`XnuFramebuffer`、`XnuAudio`、`XnuClipboard`）切换至事件驱动或 `linux64_bus_*`/`linux64_shm_notify` 命名接口，**全仓 `kexts/Xnu*/` 彻底清零裸 `linux64_hook` 魔数**；`XnuInput`/`XnuPower`/`XnuExtDisk`/`XnuEthernet` 全部移除空闲轮询。
+  4. **宿主侧 `tools/xnud/` 与 `tools/hosted/xnu-extdisk.c` 迁至 `/dev/fki-bus`**：
+     - `xnud_main.c` 将 `/dev/fki-bus` 纳入主 `epoll` 循环即时响应客体背光调节与 Finder 推出事件（删除原 1s 存储轮询定时器）；`xnud_drm.c`/`xnud_audio.c` 使用 `FKI_BUS_BIND_SHM`，`xnud_input.c` 使用 `FKI_BUS_INPUT_WRITE`，`xnud_storage.c` 升级为 8 槽位并行外置盘热插拔，`xnud_power.c` 采集完整 sysfs 电池/背光/合盖遥测并经 `FKI_BUS_{POWER,BACKLIGHT}_SET` 推送。
+  5. **自动化测试与实机验证**：
+     - 新增 `fki-ko/test/bus/`（ASan + UBSan 5/5 覆盖真实 `fki_shm.c` + `fki_bus.c`，接入 `.github/workflows/modules.yml`）；`fki-ko/test/chan/run.sh`（16 通道 12/12）、`xnu-ko/test/run.sh`（70/70）、`tools/xnud/test_xnud`（37/37，含纯 ALSA 编译）、`tests/scripts/run.sh`（50/50）与 `tests/tools`（28/28）全绿。
+     - 在 Intel UHD 620 实机（Debian 13 Linux `6.12.111` + macOS 26.7.3）真机验证：10.5s 启动进入纯原生 Aqua 桌面（`XnuBus` 发布 8 个 `XnuBusDevice` nub）；桌面空闲 `xnu.ko perf=1` 显示 `bus[in=0,pwr=0,ext=0,shm=0]` 且无 `c818`/`c825` 轮询调用（`c810=2948~2980pm` 近满核休眠）；`FKI_BUS_INPUT_WRITE` 单次注入精确唤醒 1 次并立即回零；双外置盘（`slot=0` RW + `slot=1` RO）并行挂卸延迟 **0.57–1.23 ms**（原轮询 170–1000 ms）；事件驱动 `XnuEthernet` `en0` ping 平均 RTT **0.080 ms**（最小 `0.057 ms`）；`FKI_BUS_POWER_SET` 推送模拟电池/AC 切换实时同步至 `pmset -g batt`。
 
 ---
 
@@ -333,9 +340,9 @@ macOS 26.7.3 x86_64（XNU + XnuBus + 精简薄壳 kexts + 原生 Aqua Userspace�
    - x86_64 现有架构手册：`docs/x86_64.md`
 2. **按阶段定向阅读代码**：
    - **做 Phase 1**：读 `scripts/x86-boot.sh`、`scripts/install-service.sh`、`tools/hosted/xnu-drm-kiosk.c`、`tools/hosted/xnu-audiod.c`、`xnu-ko/xnu_main_x86_64.c`（`LINUX64_CALL_HALT` 与模块参数部分）。
-   - **做 Phase 2**：读 `fki-ko/fki.h`、`fki-ko/fki_chan.c`、`fki-ko/fki_{fb,audio,clip,extdisk,input,power,backlight}.c`、`xnu-patches/include/linux64_abi.h`、`xnu-patches-x86_64/0016-linux64-x86_64-host-events.patch`、`kexts/XnuChan/XnuChan.cpp`。
-   - **做 Phase 3**：读 `gpu/xnu-m2v-remote/`、`kexts/XnuFramebuffer/`、`kexts/XnuPower/XnuPower.cpp`、`fki-ko/fki_x86_64.c`。
+   - **做 Phase 2**：读 `fki-ko/fki.h`、`fki-ko/fki_bus_uapi.h`、`fki-ko/fki_chan.c`、`fki-ko/fki_shm.c`、`fki-ko/fki_bus.c`、`xnu-patches/include/linux64_abi.h`、`xnu-patches-x86_64/0016-linux64-x86_64-host-events.patch`、`kexts/XnuBus/XnuBus.cpp`、`tools/xnud/`。
+   - **做 Phase 3**：读 `gpu/xnu-m2v-remote/`、`kexts/XnuFramebuffer/`、`kexts/XnuPower/XnuPower.cpp`、`fki-ko/fki_x86_64.c`、`fki-ko/fki_bus.c`、`tools/xnud/`。
 3. **每次改动后的必跑检查**：
    - 模块编译与边界：`make -C /lib/modules/$(uname -r)/build M=$PWD/fki-ko modules`、`make -C /lib/modules/$(uname -r)/build M=$PWD/xnu-ko KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers modules`、`nm -u xnu-ko/xnu.ko`
-   - 单元测试：`fki-ko/test/chan/run.sh`、`xnu-ko/test/run.sh`、`bash tests/scripts/run.sh`
+   - 单元测试：`fki-ko/test/chan/run.sh`、`fki-ko/test/bus/run.sh`、`xnu-ko/test/run.sh`、`make -C tools/xnud clean test`、`bash tests/scripts/run.sh`
    - SPDX 检查：确保所有新增源码文件前 3 行包含正确的 `SPDX-License-Identifier`。

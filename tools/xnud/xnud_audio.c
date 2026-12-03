@@ -27,6 +27,7 @@
 #include <pulse/simple.h>
 #endif
 
+#include "../../fki-ko/fki_bus_uapi.h"
 #include "../hosted/xnu_audio_shm.h"
 #include "xnud.h"
 
@@ -59,6 +60,7 @@ struct audio_in {
 };
 
 struct xnud_audio {
+	char bus_path[128];
 	char dev_path[128];
 	enum xnud_audio_backend backend;
 	char fixed_alsa_dev[64];
@@ -579,8 +581,33 @@ static void *playback_thread(void *arg)
 	memset(&info, 0, sizeof(info));
 	struct xnu_audio_shm_hdr *shm = NULL;
 
-	/* Wait asynchronously for /dev/xnu-audio to be registered by xnu.ko. */
+	/* Wait asynchronously for FKI_SHM_AUDIO (/dev/fki-bus preferred, /dev/xnu-audio fallback). */
 	while (!__atomic_load_n(&aud->stop_flag, __ATOMIC_ACQUIRE)) {
+		if (aud->bus_path[0] && strcmp(aud->dev_path, "/dev/xnu-audio") == 0) {
+			fd = open(aud->bus_path, O_RDWR | O_CLOEXEC);
+			if (fd >= 0) {
+				__u32 slot = FKI_BUS_SHM_AUDIO;
+				struct fki_bus_uapi_shm_info sh;
+				memset(&sh, 0, sizeof(sh));
+				sh.slot = slot;
+				if (ioctl(fd, FKI_BUS_BIND_SHM, &slot) == 0 &&
+				    ioctl(fd, FKI_BUS_SHM_INFO, &sh) == 0 &&
+				    (sh.flags & FKI_SHM_FLAG_ACTIVE) &&
+				    sh.size >= XNU_AUDIO_SHM_SIZE) {
+					void *p = mmap(NULL, (size_t)sh.size, PROT_READ | PROT_WRITE,
+						       MAP_SHARED, fd, 0);
+					if (p != MAP_FAILED) {
+						info.size = sh.size;
+						info.seq = sh.seq;
+						info.flags = sh.flags;
+						shm = p;
+						break;
+					}
+				}
+				close(fd);
+				fd = -1;
+			}
+		}
 		fd = open(aud->dev_path, O_RDWR | O_CLOEXEC);
 		if (fd >= 0) {
 			if (ioctl(fd, XNU_AUDIO_GET_INFO, &info) == 0 &&
@@ -745,6 +772,8 @@ struct xnud_audio *xnud_audio_start(const struct xnud_config *cfg)
 	aud->play_wake[0] = aud->play_wake[1] = -1;
 	aud->cap_wake[0] = aud->cap_wake[1] = -1;
 	pthread_mutex_init(&aud->st_mu, NULL);
+	snprintf(aud->bus_path, sizeof(aud->bus_path), "%s",
+		 cfg->bus_dev_path ? cfg->bus_dev_path : FKI_BUS_DEV_PATH);
 	snprintf(aud->dev_path, sizeof(aud->dev_path), "%s",
 		 cfg->audio_dev_path ? cfg->audio_dev_path : "/dev/xnu-audio");
 	aud->backend = cfg->audio_backend;

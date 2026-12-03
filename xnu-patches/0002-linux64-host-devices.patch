@@ -226,10 +226,11 @@ index d24535d..386e6ad 100644
  	assert(*size < (UINT64_MAX - *base));
 diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
 new file mode 100644
-index 0000000..99276e9
+index 0000000..fki6bus
 --- /dev/null
 +++ b/bsd/kern/linux64_host.c
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,573 @@
++// SPDX-License-Identifier: APSL-2.0
 +/*
 + * Copyright (c) 2026 xnulinux contributors. All rights reserved.
 + *
@@ -363,6 +364,16 @@ index 0000000..99276e9
 +	return (long)result;
 +}
 +
++/* Discard / TRIM a byte range on the system disk (no-op if unsupported). */
++void linux64_disk_discard(uint64_t off, uint64_t len);
++void
++linux64_disk_discard(uint64_t off, uint64_t len)
++{
++	if (linux64_hook != 0 && len != 0) {
++		linux64_call2(LINUX64_CALL_DISK_DISCARD, (unsigned long)off, (unsigned long)len);
++	}
++}
++
 +/*
 + * A host call: len bytes at req to a Linux service, its reply into reply (at most max bytes). The reply's length, or a
 + * negative errno. The CPU waits in the call.
@@ -387,6 +398,7 @@ index 0000000..99276e9
 + * then runs in a thread: it looks (linux64_chan_state) and wakes what waits.
 + */
 +typedef void (*linux64_chan_handler_t)(void *arg);
++typedef void (*linux64_event_handler_t)(unsigned int events, void *arg);
 +
 +unsigned int linux64_host_events;
 +
@@ -397,6 +409,16 @@ index 0000000..99276e9
 +	linux64_chan_handler_t handler;         /* NULL: not open here. With arg, under linux64_chan_mtx */
 +	void *arg;
 +} linux64_chans[LINUX64_CHANNELS];
++
++#define L64_BUS_EVENT_BASE  16U
++#define L64_BUS_EVENT_COUNT 16U
++
++static struct linux64_bus_ev {
++	thread_call_t call;
++	linux64_event_handler_t handler;
++	void *arg;
++	unsigned int mask;
++} linux64_bus_events[L64_BUS_EVENT_COUNT];
 +
 +static long
 +linux64_chan_op(struct linux64_chan_req *q)
@@ -424,9 +446,28 @@ index 0000000..99276e9
 +	}
 +}
 +
++static void
++linux64_bus_event_cb(thread_call_param_t param0, __unused thread_call_param_t param1)
++{
++	struct linux64_bus_ev *e = param0;
++	linux64_event_handler_t handler;
++	void *arg;
++	unsigned int mask;
++
++	lck_mtx_lock(&linux64_chan_mtx);
++	handler = e->handler;
++	arg = e->arg;
++	mask = e->mask;
++	lck_mtx_unlock(&linux64_chan_mtx);
++	if (handler != NULL) {
++		handler(mask, arg);
++	}
++}
++
 +/*
-+ * The host's events, where a CPU takes its interrupts (linux64_ipi_take), interrupts off: each channel's goes to its
-+ * thread call. One that is pending or running already runs once more, not once for every event. (Any CPU: the exchange.)
++ * The host's events, where a CPU takes its interrupts (linux64_ipi_take), interrupts off: each channel's (bits 0..15)
++ * and bus event's (bits 16..31) goes to its thread call. One that is pending or running already runs once more, not
++ * once for every event. (Any CPU: the exchange.)
 + */
 +void
 +linux64_host_events_take(void)
@@ -439,6 +480,62 @@ index 0000000..99276e9
 +		if ((events & LINUX64_EVENT_CHAN(chan)) != 0 && call != NULL) {
 +			(void)thread_call_enter(call);
 +		}
++	}
++	for (unsigned int idx = 0; idx < L64_BUS_EVENT_COUNT; idx++) {
++		unsigned int mask = 1U << (L64_BUS_EVENT_BASE + idx);
++		thread_call_t call = os_atomic_load(&linux64_bus_events[idx].call, acquire);
++
++		if ((events & mask) != 0 && call != NULL) {
++			(void)thread_call_enter(call);
++		}
++	}
++}
++
++int linux64_event_register(unsigned int bit, linux64_event_handler_t handler, void *arg);
++int
++linux64_event_register(unsigned int bit, linux64_event_handler_t handler, void *arg)
++{
++	struct linux64_bus_ev *e;
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	if (bit < L64_BUS_EVENT_BASE || bit >= L64_BUS_EVENT_BASE + L64_BUS_EVENT_COUNT || handler == NULL) {
++		return -L64_EINVAL;
++	}
++	e = &linux64_bus_events[bit - L64_BUS_EVENT_BASE];
++	lck_mtx_lock(&linux64_chan_mtx);
++	e->mask = 1U << bit;
++	if (e->call == NULL) {
++		os_atomic_store(&e->call, thread_call_allocate_with_options(linux64_bus_event_cb, e,
++		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE), release);
++	}
++	e->handler = handler;
++	e->arg = arg;
++	lck_mtx_unlock(&linux64_chan_mtx);
++	return 0;
++}
++
++void linux64_event_unregister(unsigned int bit);
++void
++linux64_event_unregister(unsigned int bit)
++{
++	struct linux64_bus_ev *e;
++	thread_call_t call = NULL;
++
++	if (bit < L64_BUS_EVENT_BASE || bit >= L64_BUS_EVENT_BASE + L64_BUS_EVENT_COUNT) {
++		return;
++	}
++	e = &linux64_bus_events[bit - L64_BUS_EVENT_BASE];
++	lck_mtx_lock(&linux64_chan_mtx);
++	if (e->handler != NULL) {
++		e->handler = NULL;
++		e->arg = NULL;
++		call = e->call;
++	}
++	lck_mtx_unlock(&linux64_chan_mtx);
++	if (call != NULL) {
++		(void)thread_call_cancel_wait(call);
 +	}
 +}
 +
@@ -542,6 +639,169 @@ index 0000000..99276e9
 +	*in = (unsigned long)q.in;
 +	*out = (unsigned long)q.out;
 +	return (unsigned int)result;
++}
++
++/* ---- FKI-Bus unified device interface (LINUX64_CALL_BUS) ---- */
++
++long linux64_bus_op(struct linux64_bus_req *q);
++long
++linux64_bus_op(struct linux64_bus_req *q)
++{
++	if (q == NULL) {
++		return -L64_EINVAL;
++	}
++	q->result = -L64_ENXIO;
++	if (linux64_hook != 0) {
++		linux64_call(LINUX64_CALL_BUS, q);
++	}
++	return (long)q->result;
++}
++
++int linux64_bus_present(void);
++int
++linux64_bus_present(void)
++{
++	struct linux64_bus_req q = { .op = LINUX64_BUS_OP_TABLE_READ };
++
++	return linux64_bus_op(&q) >= 0 ? 1 : 0;
++}
++
++long linux64_bus_read_table(struct linux64_bus_dev *devs, unsigned int max_devs, uint32_t *gen_out);
++long
++linux64_bus_read_table(struct linux64_bus_dev *devs, unsigned int max_devs, uint32_t *gen_out)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_TABLE_READ,
++		.buf = devs,
++		.len = (uint64_t)max_devs * sizeof(*devs),
++	};
++	long r = linux64_bus_op(&q);
++
++	if (gen_out != NULL) {
++		*gen_out = (uint32_t)q.arg0;
++	}
++	return r;
++}
++
++int linux64_bus_power_read(struct linux64_bus_power *out);
++int
++linux64_bus_power_read(struct linux64_bus_power *out)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_POWER_READ,
++		.buf = out,
++		.len = out != NULL ? sizeof(*out) : 0,
++	};
++
++	return (int)linux64_bus_op(&q);
++}
++
++int linux64_bus_backlight_get(struct linux64_bus_backlight *out);
++int
++linux64_bus_backlight_get(struct linux64_bus_backlight *out)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_BACKLIGHT_GET,
++		.buf = out,
++		.len = out != NULL ? sizeof(*out) : 0,
++	};
++
++	return (int)linux64_bus_op(&q);
++}
++
++int linux64_bus_backlight_set(uint32_t val, uint32_t max_scale);
++int
++linux64_bus_backlight_set(uint32_t val, uint32_t max_scale)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_BACKLIGHT_SET,
++		.arg0 = val,
++		.arg1 = max_scale,
++	};
++
++	return (int)linux64_bus_op(&q);
++}
++
++int linux64_bus_extdisk_state(uint32_t slot, struct linux64_bus_extdisk *out);
++int
++linux64_bus_extdisk_state(uint32_t slot, struct linux64_bus_extdisk *out)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_EXTDISK_STATE,
++		.unit = slot,
++		.buf = out,
++		.len = out != NULL ? sizeof(*out) : 0,
++	};
++
++	return (int)linux64_bus_op(&q);
++}
++
++long linux64_bus_extdisk_rw(uint32_t slot, int write, void *buf, unsigned long len, uint64_t off);
++long
++linux64_bus_extdisk_rw(uint32_t slot, int write, void *buf, unsigned long len, uint64_t off)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_EXTDISK_RW,
++		.unit = slot,
++		.flags = write ? 1U : 0U,
++		.arg0 = off,
++		.buf = buf,
++		.len = len,
++	};
++
++	return linux64_bus_op(&q);
++}
++
++long linux64_bus_extdisk_sync(uint32_t slot);
++long
++linux64_bus_extdisk_sync(uint32_t slot)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_EXTDISK_SYNC,
++		.unit = slot,
++	};
++
++	return linux64_bus_op(&q);
++}
++
++long linux64_bus_extdisk_eject(uint32_t slot);
++long
++linux64_bus_extdisk_eject(uint32_t slot)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_EXTDISK_EJECT,
++		.unit = slot,
++	};
++
++	return linux64_bus_op(&q);
++}
++
++long linux64_bus_extdisk_discard(uint32_t slot, uint64_t off, uint64_t len);
++long
++linux64_bus_extdisk_discard(uint32_t slot, uint64_t off, uint64_t len)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_EXTDISK_DISCARD,
++		.unit = slot,
++		.arg0 = off,
++		.arg1 = len,
++	};
++
++	return linux64_bus_op(&q);
++}
++
++void linux64_shm_notify(uint32_t slot, uint64_t arg0, uint64_t arg1);
++void
++linux64_shm_notify(uint32_t slot, uint64_t arg0, uint64_t arg1)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_SHM_NOTIFY,
++		.unit = slot,
++		.arg0 = arg0,
++		.arg1 = arg1,
++	};
++
++	(void)linux64_bus_op(&q);
 +}
 diff --git a/iokit/Kernel/IONVRAMCHRPHandler.cpp b/iokit/Kernel/IONVRAMCHRPHandler.cpp
 index 0cc7f6e..c07d35c 100644

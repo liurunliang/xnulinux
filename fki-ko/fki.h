@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 /*
- * Foreign kernel interface (FKI), version 3.
+ * Foreign kernel interface (FKI), version 6.
  *
  * The only interface between Linux and a foreign-kernel module. It is
  * semantic and shaped like a hypervisor interface: plain integer types and
@@ -10,14 +10,20 @@
 #ifndef _LINUX_FKI_H
 #define _LINUX_FKI_H
 
-#define FKI_VERSION 5
+#define FKI_VERSION 6
 
 #ifndef __KERNEL__
 #include <stdint.h>
+typedef uint32_t fki_u32;
+typedef int32_t  fki_s32;
 typedef uint64_t fki_u64;
+typedef int64_t  fki_s64;
 #else
 #include <linux/types.h>
+typedef u32 fki_u32;
+typedef s32 fki_s32;
 typedef u64 fki_u64;
+typedef s64 fki_s64;
 #endif
 
 /* Host capability bits returned by fki_caps(). */
@@ -269,7 +275,7 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
  * The foreign kernel's calls never wait: they move what fits now. From inside fki_enter() or ordinary Linux context, on
  * any CPU; the foreign kernel has one reader and one writer in a channel at a time.
  */
-#define FKI_CHANNELS 2
+#define FKI_CHANNELS 16
 #define FKI_CHAN_OPEN (1U << 0)	/* the device is open */
 #define FKI_CHAN_HUP  (1U << 1)	/* this end's stream is over: the device, open with it, has closed (and may be open again) */
 /* The foreign kernel's end: 0, -EBUSY when it is open already, -ENODEV when there is no such channel. */
@@ -291,69 +297,135 @@ long fki_chan_write(unsigned int chan, const void *buf, unsigned long len);
  */
 unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long *out);
 /*
- * Host events: what happens on the host's side of something the foreign kernel may be waiting on. FKI_EVENT_CHAN(n):
- * channel n's device opened or closed, wrote to an empty ring or read from a full one (the foreign end being open).
+ * Host events: what happens on the host's side of something the foreign kernel may be waiting on.
+ *   Bits  0..15: FKI_EVENT_CHAN(n) — byte channel n opened/closed, data readable or room writable.
+ *   Bits 16..31: FKI-Bus / host device events (device table, HID input, power/backlight, extdisk, net RX).
  * Raising one makes the foreign kernel's first CPU look, as fki_kick_cpu() does, and fki_idle_until() on that CPU does
- * not sleep while one is pending. fki_events() returns the pending events and clears them: the foreign kernel asks on
- * that CPU when a call of fki's that let Linux run returns (idle, yield, file I/O, a host call), since what raised an
- * event may have run right there. An event says where to look, not what is there: one may come with nothing new
- * behind it.
+ * not sleep while one is pending. fki_events() returns the pending events and clears them.
  */
-#define FKI_EVENT_CHAN(n) (1U << (n))
+#define FKI_EVENT_CHAN(n)  (1U << (n))
+#define FKI_EVENT_BUS      (1U << 16)
+#define FKI_EVENT_INPUT    (1U << 17)
+#define FKI_EVENT_POWER    (1U << 18)
+#define FKI_EVENT_EXTDISK  (1U << 19)
+#define FKI_EVENT_NET      (1U << 20)
+#define FKI_EVENT_BUS_MASK (FKI_EVENT_BUS | FKI_EVENT_INPUT | FKI_EVENT_POWER | \
+			    FKI_EVENT_EXTDISK | FKI_EVENT_NET)
 unsigned int fki_events(void);
 /*
- * Zero-copy host framebuffer device (/dev/xnu-fb): register the physically contiguous VRAM range inside the foreign
- * kernel's carve-out so Linux DRM/KMS or viewer clients can mmap() it directly and wake on new frames.
+ * Unified shared-memory slots (fki_shm): register physically contiguous ranges inside the foreign kernel's carve-out
+ * for zero-copy host mmap + poll wakeup (exposed via /dev/fki-bus FKI_BUS_BIND_SHM and slot aliases).
+ *
+ * Slot metadata convention:
+ *   FKI_SHM_FB    (0): meta0 = ((u64)width << 32) | height,
+ *                      meta1 = ((u64)stride << 32) | ((u64)scale_hint << 16) | (refresh_hz & 0xffffU)
+ *   FKI_SHM_AUDIO (1): meta0 = 0, meta1 = 0
+ *   FKI_SHM_CLIP  (2): meta0 = 0, meta1 = 0
  */
-int fki_fb_register(fki_u64 pa, unsigned long size, unsigned int width, unsigned int height,
-		    unsigned int stride, unsigned int refresh_hz, unsigned int scale_hint);
-void fki_fb_unregister(void);
-void fki_fb_notify(unsigned int width, unsigned int height, unsigned int stride);
+enum fki_shm_slot {
+	FKI_SHM_FB    = 0,
+	FKI_SHM_AUDIO = 1,
+	FKI_SHM_CLIP  = 2,
+	FKI_SHM_SLOTS = 8,
+};
+int fki_shm_register(unsigned int slot, fki_u64 pa, unsigned long size, fki_u64 meta0, fki_u64 meta1);
+void fki_shm_unregister(unsigned int slot);
+void fki_shm_notify(unsigned int slot, fki_u64 arg0, fki_u64 arg1);
 /*
- * Zero-copy host audio ring device (/dev/xnu-audio): register the physically contiguous shared audio buffer inside
- * the foreign kernel's carve-out so the host audio daemon (xnu-audiod) can mmap() it read-write directly.
+ * Unified device bus (FKI-Bus, /dev/fki-bus): single plain-integer entry point for the device table, event-driven HID
+ * input, host-pushed power/backlight state, multi-slot hotplug external disks (0..7), and SHM notifications.
  */
-int fki_audio_register(fki_u64 pa, unsigned long size);
-void fki_audio_unregister(void);
-void fki_audio_notify(void);
-/* Host AC/battery telemetry (plain integers, no Linux structs). */
-struct fki_power_info {
-	unsigned int ac_online;
-	unsigned int battery_present;
-	unsigned int charging;
-	unsigned int charged;
-	unsigned int capacity_pct;
-	unsigned int current_mah;
-	unsigned int max_mah;
-	unsigned int voltage_mv;
-	int amperage_ma;
-	unsigned int cycle_count;
-	int time_remaining_min;
-	unsigned int adapter_watts;
+enum fki_dev_type {
+	FKI_DEV_NONE      = 0,
+	FKI_DEV_DISPLAY   = 1,
+	FKI_DEV_GPU       = 2,
+	FKI_DEV_INPUT     = 3,
+	FKI_DEV_AUDIO     = 4,
+	FKI_DEV_EXTDISK   = 5,
+	FKI_DEV_POWER     = 6,
+	FKI_DEV_HOSTCTL   = 7,
+	FKI_DEV_CONSOLE   = 8,
+	FKI_DEV_CLIPBOARD = 9,
 };
-int fki_power_read(struct fki_power_info *out);
-/* Zero-copy shared-memory clipboard device (/dev/xnu-clip). */
-int fki_clip_register(fki_u64 pa, unsigned long size);
-void fki_clip_unregister(void);
-void fki_clip_notify(void);
-/* Hotplug external block device (/dev/xnu-extdisk). */
-int fki_extdisk_state(fki_u64 *size_out, unsigned int *gen_out, unsigned int *ro_out);
-long fki_extdisk_rw(int write, void *buf, unsigned long len, fki_u64 off);
-int fki_extdisk_sync(void);
-int fki_extdisk_discard(fki_u64 off, fki_u64 len);
-void fki_extdisk_eject(void);
-/* Host laptop panel backlight control (/sys/class/backlight/ entries). */
-struct fki_backlight_info {
-	unsigned int present;
-	unsigned int current_val;
-	unsigned int max_val;
-	unsigned int reserved;
+#define FKI_DEV_FLAG_PRESENT  (1U << 0)
+#define FKI_DEV_FLAG_READONLY (1U << 1)
+#define FKI_DEV_FLAG_ACTIVE   (1U << 2)
+#define FKI_BUS_NONE          0xffffffffU
+#define FKI_BUS_MAX_DEVS      32
+#define FKI_EXTDISK_SLOTS     8
+
+struct fki_bus_dev {
+	fki_u32 type;
+	fki_u32 unit;
+	fki_u32 flags;
+	fki_u32 generation;
+	fki_u32 shm_slot;
+	fki_u32 chan;
+	fki_u64 arg0;
+	fki_u64 arg1;
 };
-int fki_backlight_get(struct fki_backlight_info *out);
-int fki_backlight_set(unsigned int val, unsigned int max_scale);
-/* Event-driven HID input (/dev/xnu-input) and bidirectional console (/dev/xnu-console) char devices. */
-long fki_input_read(void *buf, unsigned long len);
-void fki_input_reset(void);
+
+struct fki_bus_power {
+	fki_u32 ac_online;
+	fki_u32 battery_present;
+	fki_u32 charging;
+	fki_u32 charged;
+	fki_u32 capacity_pct;
+	fki_u32 current_mah;
+	fki_u32 max_mah;
+	fki_u32 voltage_mv;
+	fki_s32 amperage_ma;
+	fki_u32 cycle_count;
+	fki_s32 time_remaining_min;
+	fki_u32 adapter_watts;
+	fki_u32 lid_closed;
+	fki_u32 generation;
+};
+
+struct fki_bus_backlight {
+	fki_u32 present;
+	fki_u32 current_val;
+	fki_u32 max_val;
+	fki_u32 generation;
+};
+
+struct fki_bus_extdisk {
+	fki_u64 size;
+	fki_u32 present;
+	fki_u32 generation;
+	fki_u32 readonly;
+	fki_u32 reserved;
+};
+
+enum fki_bus_op_code {
+	FKI_BUS_OP_RESET           = 0,  /* guest boot/shutdown reset (clears input ring & transient requests) */
+	FKI_BUS_OP_TABLE_READ      = 1,  /* buf = fki_bus_dev[], len = bytes; arg0 out = table gen; ret = count */
+	FKI_BUS_OP_INPUT_READ      = 2,  /* buf = 8-byte evdev records, len = bytes; ret = bytes or -errno */
+	FKI_BUS_OP_POWER_READ      = 3,  /* buf = fki_bus_power, len = sizeof; ret = 0 or -errno */
+	FKI_BUS_OP_BACKLIGHT_GET   = 4,  /* buf = fki_bus_backlight, len = sizeof; ret = 0 */
+	FKI_BUS_OP_BACKLIGHT_SET   = 5,  /* arg0 = val, arg1 = max_scale; ret = 0 or -errno */
+	FKI_BUS_OP_EXTDISK_STATE   = 6,  /* unit = slot (0..7), buf = fki_bus_extdisk; ret = present (0/1) or -errno */
+	FKI_BUS_OP_EXTDISK_RW      = 7,  /* unit = slot, flags = write(0/1), arg0 = off, buf, len; ret = bytes or -errno */
+	FKI_BUS_OP_EXTDISK_SYNC    = 8,  /* unit = slot; ret = 0 or -errno */
+	FKI_BUS_OP_EXTDISK_EJECT   = 9,  /* unit = slot; ret = 0 or -errno */
+	FKI_BUS_OP_EXTDISK_DISCARD = 10, /* unit = slot, arg0 = off, arg1 = len; ret = 0 or -errno */
+	FKI_BUS_OP_SHM_NOTIFY      = 11, /* unit = shm_slot, arg0, arg1; ret = 0 or -errno */
+};
+
+struct fki_bus_req {
+	fki_u32 op;
+	fki_u32 unit;
+	fki_u32 flags;
+	fki_u32 reserved;
+	fki_u64 arg0;
+	fki_u64 arg1;
+	void *buf;
+	fki_u64 len;
+	fki_s64 result;
+};
+
+long fki_bus_op(struct fki_bus_req *req);
+/* Bidirectional console (/dev/xnu-console) char device. */
 long fki_console_read(void *buf, unsigned long len);
 void fki_console_write(const void *buf, unsigned long len);
 void fki_console_reset(void);

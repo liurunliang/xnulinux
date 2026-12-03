@@ -5,7 +5,7 @@
  *   - Linux host audio bridge daemon        (tools/hosted/xnu-audiod.c)
  *
  * Mapped zero-copy on the macOS side via kexts/XnuAudio (IOConnectMapMemory)
- * and on the Linux side via /dev/xnu-audio (fki-ko/fki_audio.c).
+ * and on the Linux side via /dev/fki-bus (FKI_BUS_BIND_SHM) or /dev/xnu-audio (fki-ko/fki_shm.c).
  */
 #ifndef XNU_AUDIO_SHM_H
 #define XNU_AUDIO_SHM_H

@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * xnud_power.c: Host power supply, panel backlight, and ACPI lid monitor for xnud.
+ * xnud_power.c: Event-driven host power supply, panel backlight, and ACPI lid
+ * monitor for xnud (FKI-Bus v6).
  *
- * Tracks /sys/class/power_supply, /sys/class/backlight, and
- * /proc/acpi/button/lid entries on startup and on NETLINK_KOBJECT_UEVENT
- * change events, exposing live host power telemetry via xnud ctl status and
- * preparing event-driven hooks for Phase 2B FKI-Bus push and Phase 3 S3 sleep.
+ * Scans /sys/class/power_supply, /sys/class/backlight, and /proc/acpi/button/lid
+ * on startup and on NETLINK_KOBJECT_UEVENT changes, pushing plain-integer state
+ * into /dev/fki-bus (FKI_BUS_POWER_SET / FKI_BUS_BACKLIGHT_SET) so macOS
+ * XnuPower and XnuFramebuffer receive instant updates with zero kernel sysfs I/O
+ * and zero polling. Also executes guest backlight brightness requests received
+ * via FKI_BUS_BACKLIGHT_TAKE_REQ.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -16,19 +20,31 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
+#include "../../fki-ko/fki_bus_uapi.h"
 #include "xnud.h"
 
 struct xnud_power {
+	char bus_dev[128];
 	int ac_online;           /* 1 = AC, 0 = battery */
 	bool has_battery;
 	int bat_capacity;        /* 0..100, -1 unknown */
 	char bat_status[32];     /* Charging / Discharging / Full / Not charging */
+	uint32_t current_mah;
+	uint32_t max_mah;
+	uint32_t voltage_mv;
+	int32_t amperage_ma;
+	uint32_t cycle_count;
+	int32_t time_remaining_min;
+	uint32_t adapter_watts;
+
 	bool has_backlight;
 	char bl_name[64];
 	uint32_t bl_cur;
 	uint32_t bl_max;
+
 	bool has_lid;
 	bool lid_closed;
 };
@@ -48,6 +64,22 @@ static bool read_attr(const char *path, char *buf, size_t cap)
 	return true;
 }
 
+static bool read_attr_ll(const char *dir, const char *entry, const char *attr, long long *out)
+{
+	char p[PATH_MAX], buf[64];
+	int pn = snprintf(p, sizeof(p), "%s/%s/%s", dir, entry, attr);
+	if (pn <= 0 || (size_t)pn >= sizeof(p))
+		return false;
+	if (!read_attr(p, buf, sizeof(buf)))
+		return false;
+	char *end = NULL;
+	long long v = strtoll(buf, &end, 10);
+	if (end == buf)
+		return false;
+	*out = v;
+	return true;
+}
+
 void xnud_power_scan_paths(struct xnud_power *pw, const char *ps_dir,
 			   const char *bl_dir, const char *lid_dir)
 {
@@ -58,6 +90,13 @@ void xnud_power_scan_paths(struct xnud_power *pw, const char *ps_dir,
 	pw->has_battery = false;
 	pw->bat_capacity = -1;
 	pw->bat_status[0] = '\0';
+	pw->current_mah = 0;
+	pw->max_mah = 0;
+	pw->voltage_mv = 0;
+	pw->amperage_ma = 0;
+	pw->cycle_count = 0;
+	pw->time_remaining_min = -1;
+	pw->adapter_watts = 85;
 	pw->has_backlight = false;
 	pw->bl_name[0] = '\0';
 	pw->bl_cur = pw->bl_max = 0;
@@ -67,30 +106,83 @@ void xnud_power_scan_paths(struct xnud_power *pw, const char *ps_dir,
 	if (ps_dir) {
 		DIR *d = opendir(ps_dir);
 		if (d) {
+			bool saw_mains = false;
+			int mains_online = 0;
 			struct dirent *de;
 			while ((de = readdir(d)) != NULL) {
 				if (de->d_name[0] == '.')
 					continue;
-				char p[PATH_MAX], type[32], val[64];
+				char p[PATH_MAX], type[32];
 				int pn = snprintf(p, sizeof(p), "%s/%s/type", ps_dir, de->d_name);
 				if (pn <= 0 || (size_t)pn >= sizeof(p))
 					continue;
 				if (!read_attr(p, type, sizeof(type)))
 					continue;
-				if (strcmp(type, "Mains") == 0) {
-					snprintf(p, sizeof(p), "%s/%s/online", ps_dir, de->d_name);
-					if (read_attr(p, val, sizeof(val)))
-						pw->ac_online = (atoi(val) != 0) ? 1 : 0;
-				} else if (strcmp(type, "Battery") == 0) {
+				if (strcmp(type, "Mains") == 0 || strcmp(type, "USB") == 0 ||
+				    strcmp(type, "USB_PD") == 0) {
+					long long v = 0;
+					if (read_attr_ll(ps_dir, de->d_name, "online", &v)) {
+						saw_mains = true;
+						if (v != 0)
+							mains_online = 1;
+					}
+				} else if (strcmp(type, "Battery") == 0 && !pw->has_battery) {
 					pw->has_battery = true;
-					snprintf(p, sizeof(p), "%s/%s/capacity", ps_dir, de->d_name);
-					if (read_attr(p, val, sizeof(val)))
-						pw->bat_capacity = atoi(val);
+					long long v = 0;
+					if (read_attr_ll(ps_dir, de->d_name, "capacity", &v))
+						pw->bat_capacity = (int)v;
 					snprintf(p, sizeof(p), "%s/%s/status", ps_dir, de->d_name);
 					(void)read_attr(p, pw->bat_status, sizeof(pw->bat_status));
+
+					long long volt_uv = 0;
+					if (read_attr_ll(ps_dir, de->d_name, "voltage_now", &volt_uv) && volt_uv > 0)
+						pw->voltage_mv = (uint32_t)(volt_uv / 1000LL);
+					else
+						pw->voltage_mv = 11400U;
+
+					long long chg_now = 0, chg_full = 0, en_now = 0, en_full = 0;
+					if (read_attr_ll(ps_dir, de->d_name, "charge_now", &chg_now) &&
+					    read_attr_ll(ps_dir, de->d_name, "charge_full", &chg_full) &&
+					    chg_full > 0) {
+						pw->current_mah = (uint32_t)(chg_now / 1000LL);
+						pw->max_mah = (uint32_t)(chg_full / 1000LL);
+					} else if (read_attr_ll(ps_dir, de->d_name, "energy_now", &en_now) &&
+						   read_attr_ll(ps_dir, de->d_name, "energy_full", &en_full) &&
+						   en_full > 0 && pw->voltage_mv > 0) {
+						pw->current_mah = (uint32_t)(en_now / pw->voltage_mv);
+						pw->max_mah = (uint32_t)(en_full / pw->voltage_mv);
+					}
+
+					long long cur_ua = 0, pwr_uw = 0;
+					int32_t ma = 0;
+					if (read_attr_ll(ps_dir, de->d_name, "current_now", &cur_ua))
+						ma = (int32_t)(cur_ua / 1000LL);
+					else if (read_attr_ll(ps_dir, de->d_name, "power_now", &pwr_uw) &&
+						 pw->voltage_mv > 0)
+						ma = (int32_t)(pwr_uw / pw->voltage_mv);
+					if (ma < 0)
+						ma = -ma;
+					if (strcmp(pw->bat_status, "Discharging") == 0)
+						pw->amperage_ma = -ma;
+					else if (strcmp(pw->bat_status, "Charging") == 0)
+						pw->amperage_ma = ma;
+
+					if (ma > 10 && pw->max_mah > 0) {
+						if (strcmp(pw->bat_status, "Discharging") == 0)
+							pw->time_remaining_min = (int32_t)(((uint64_t)pw->current_mah * 60ULL) / (uint64_t)ma);
+						else if (strcmp(pw->bat_status, "Charging") == 0 && pw->max_mah > pw->current_mah)
+							pw->time_remaining_min = (int32_t)(((uint64_t)(pw->max_mah - pw->current_mah) * 60ULL) / (uint64_t)ma);
+					}
+
+					if (read_attr_ll(ps_dir, de->d_name, "cycle_count", &v) && v >= 0)
+						pw->cycle_count = (uint32_t)v;
 				}
 			}
 			closedir(d);
+			if (saw_mains)
+				pw->ac_online = mains_online;
+			else if (pw->has_battery && strcmp(pw->bat_status, "Discharging") == 0)
+				pw->ac_online = 0;
 		}
 	}
 
@@ -144,13 +236,98 @@ void xnud_power_scan_paths(struct xnud_power *pw, const char *ps_dir,
 	}
 }
 
-struct xnud_power *xnud_power_create(void)
+void xnud_power_push_bus(struct xnud_power *pw)
+{
+	if (!pw || !pw->bus_dev[0])
+		return;
+	int fd = open(pw->bus_dev, O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return;
+
+	struct fki_bus_uapi_power p;
+	memset(&p, 0, sizeof(p));
+	p.ac_online = pw->ac_online ? 1U : 0U;
+	p.battery_present = pw->has_battery ? 1U : 0U;
+	p.charging = (pw->has_battery && strcmp(pw->bat_status, "Charging") == 0) ? 1U : 0U;
+	p.charged = (pw->has_battery && (strcmp(pw->bat_status, "Full") == 0 || pw->bat_capacity >= 100)) ? 1U : 0U;
+	p.capacity_pct = (pw->has_battery && pw->bat_capacity >= 0) ? (uint32_t)pw->bat_capacity : 0U;
+	p.current_mah = pw->current_mah;
+	p.max_mah = pw->max_mah;
+	p.voltage_mv = pw->voltage_mv;
+	p.amperage_ma = pw->amperage_ma;
+	p.cycle_count = pw->cycle_count;
+	p.time_remaining_min = pw->time_remaining_min;
+	p.adapter_watts = pw->adapter_watts;
+	p.lid_closed = pw->lid_closed ? 1U : 0U;
+	(void)ioctl(fd, FKI_BUS_POWER_SET, &p);
+
+	struct fki_bus_uapi_backlight bl;
+	memset(&bl, 0, sizeof(bl));
+	bl.present = pw->has_backlight ? 1U : 0U;
+	bl.current_val = pw->bl_cur;
+	bl.max_val = pw->bl_max;
+	(void)ioctl(fd, FKI_BUS_BACKLIGHT_SET, &bl);
+
+	close(fd);
+}
+
+bool xnud_power_apply_backlight_req_path(struct xnud_power *pw, const char *bl_dir,
+					 uint32_t val, uint32_t max_scale)
+{
+	if (!pw || !pw->has_backlight || !pw->bl_name[0] || !pw->bl_max || !max_scale || !bl_dir)
+		return false;
+	if (val > max_scale)
+		val = max_scale;
+	uint64_t scaled = ((uint64_t)val * (uint64_t)pw->bl_max + (max_scale / 2U)) / max_scale;
+	if (scaled > pw->bl_max)
+		scaled = pw->bl_max;
+
+	char p[PATH_MAX], buf[32];
+	int pn = snprintf(p, sizeof(p), "%s/%s/brightness", bl_dir, pw->bl_name);
+	if (pn <= 0 || (size_t)pn >= sizeof(p))
+		return false;
+	int fd = open(p, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	int blen = snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)scaled);
+	ssize_t w = (blen > 0) ? write(fd, buf, (size_t)blen) : -1;
+	close(fd);
+	if (w > 0) {
+		pw->bl_cur = (uint32_t)scaled;
+		return true;
+	}
+	return false;
+}
+
+void xnud_power_on_bus_event(struct xnud_power *pw)
+{
+	if (!pw || !pw->bus_dev[0])
+		return;
+	int fd = open(pw->bus_dev, O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	struct fki_bus_uapi_backlight_req req;
+	memset(&req, 0, sizeof(req));
+	if (ioctl(fd, FKI_BUS_BACKLIGHT_TAKE_REQ, &req) == 0 && req.pending && req.max_scale) {
+		if (xnud_power_apply_backlight_req_path(pw, "/sys/class/backlight",
+							req.val, req.max_scale)) {
+			xnud_log("power", "applied guest backlight %u/%u -> %s (%u/%u)",
+				 req.val, req.max_scale, pw->bl_name, pw->bl_cur, pw->bl_max);
+		}
+	}
+	close(fd);
+}
+
+struct xnud_power *xnud_power_create(const struct xnud_config *cfg)
 {
 	struct xnud_power *pw = calloc(1, sizeof(*pw));
 	if (!pw)
 		return NULL;
+	snprintf(pw->bus_dev, sizeof(pw->bus_dev), "%s",
+		 (cfg && cfg->bus_dev_path) ? cfg->bus_dev_path : FKI_BUS_DEV_PATH);
 	xnud_power_scan_paths(pw, "/sys/class/power_supply",
 			      "/sys/class/backlight", "/proc/acpi/button/lid");
+	xnud_power_push_bus(pw);
 	char status[256];
 	xnud_power_format_status(pw, status, sizeof(status));
 	xnud_log("power", "%s", status);
@@ -172,10 +349,14 @@ void xnud_power_on_uevent(struct xnud_power *pw, const struct xnud_uevent *ev)
 		return;
 
 	int old_ac = pw->ac_online;
+	int old_cap = pw->bat_capacity;
 	bool old_lid = pw->lid_closed;
+	uint32_t old_bl = pw->bl_cur;
 	xnud_power_scan_paths(pw, "/sys/class/power_supply",
 			      "/sys/class/backlight", "/proc/acpi/button/lid");
-	if (pw->ac_online != old_ac || pw->lid_closed != old_lid) {
+	xnud_power_push_bus(pw);
+	if (pw->ac_online != old_ac || pw->bat_capacity != old_cap ||
+	    pw->lid_closed != old_lid || pw->bl_cur != old_bl) {
 		char status[256];
 		xnud_power_format_status(pw, status, sizeof(status));
 		xnud_log("power", "state changed: %s", status);

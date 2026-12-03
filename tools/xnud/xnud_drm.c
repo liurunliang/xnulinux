@@ -23,9 +23,10 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
+#include "../../fki-ko/fki_bus_uapi.h"
 #include "xnud.h"
 
-/* Matches fki-ko/fki_fb.c ABI */
+/* Matches fki-ko/fki_shm.c /dev/xnu-fb compatibility ABI */
 struct xnu_fb_info {
 	uint32_t width;
 	uint32_t height;
@@ -71,6 +72,7 @@ struct xnud_drm {
 	const char *want_conn;
 	const char *want_mode;
 	const char *tty_path;
+	const char *bus_dev_path;
 	const char *fb_dev_path;
 	const char *fb_file_path;
 	uint32_t raw_w;
@@ -90,6 +92,7 @@ struct xnud_drm {
 	bool suspended;
 
 	bool use_dev;
+	bool use_bus;
 	int fb_fd;
 	uint8_t *fb_map;
 	size_t fb_map_size;
@@ -535,6 +538,30 @@ static void on_page_flip(int fd, unsigned int frame, unsigned int sec,
 	drm->flip_pending = false;
 }
 
+static bool read_fb_info_fd(int fd, bool use_bus, struct xnu_fb_info *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (use_bus) {
+		struct fki_bus_uapi_shm_info sh;
+		memset(&sh, 0, sizeof(sh));
+		sh.slot = FKI_BUS_SHM_FB;
+		if (ioctl(fd, FKI_BUS_SHM_INFO, &sh) < 0)
+			return false;
+		out->width = (uint32_t)(sh.meta0 >> 32);
+		out->height = (uint32_t)(sh.meta0 & 0xffffffffU);
+		out->stride = (uint32_t)(sh.meta1 >> 32);
+		out->scale_hint = (uint32_t)((sh.meta1 >> 16) & 0xffffU);
+		out->refresh_hz = (uint32_t)(sh.meta1 & 0xffffU);
+		out->native_width = (uint32_t)(sh.init_meta0 >> 32);
+		out->native_height = (uint32_t)(sh.init_meta0 & 0xffffffffU);
+		out->flags = sh.flags;
+		out->size = sh.size;
+		out->seq = sh.seq;
+		return true;
+	}
+	return ioctl(fd, XNU_FB_GET_INFO, out) == 0;
+}
+
 static bool present_now(struct xnud_drm *drm, uint64_t now, bool force_setcrtc)
 {
 	if (!drm->fb_map || !drm->display_ready || !drm->output_connected || drm->suspended)
@@ -545,8 +572,7 @@ static bool present_now(struct xnud_drm *drm, uint64_t now, bool force_setcrtc)
 	bool skip_blit = false;
 	if (drm->use_dev && !force_setcrtc) {
 		struct xnu_fb_info cur;
-		memset(&cur, 0, sizeof(cur));
-		if (ioctl(drm->fb_fd, XNU_FB_GET_INFO, &cur) == 0) {
+		if (read_fb_info_fd(drm->fb_fd, drm->use_bus, &cur)) {
 			if (!(cur.flags & XNU_FB_FLAG_ACTIVE))
 				return true; /* guest halted */
 			bool now_pipe = (cur.flags & XNU_FB_FLAG_PIPE) != 0;
@@ -610,6 +636,7 @@ struct xnud_drm *xnud_drm_create(int epfd, const struct xnud_config *cfg,
 	drm->want_conn = cfg->want_conn;
 	drm->want_mode = cfg->want_mode;
 	drm->tty_path = cfg->tty_path;
+	drm->bus_dev_path = cfg->bus_dev_path ? cfg->bus_dev_path : FKI_BUS_DEV_PATH;
 	drm->fb_dev_path = cfg->fb_dev_path ? cfg->fb_dev_path : "/dev/xnu-fb";
 	drm->fb_file_path = cfg->fb_file_path;
 	drm->raw_w = cfg->raw_w;
@@ -693,11 +720,36 @@ int xnud_drm_try_open_fb(struct xnud_drm *drm, uint64_t now)
 	if (!drm || drm->fb_map)
 		return 0;
 
+	/* Prefer unified /dev/fki-bus SHM binding unless user explicitly overrode --fb-dev. */
+	if (drm->bus_dev_path && strcmp(drm->fb_dev_path, "/dev/xnu-fb") == 0) {
+		int bfd = open(drm->bus_dev_path, O_RDONLY | O_CLOEXEC);
+		if (bfd >= 0) {
+			__u32 slot = FKI_BUS_SHM_FB;
+			struct xnu_fb_info info;
+			if (ioctl(bfd, FKI_BUS_BIND_SHM, &slot) == 0 &&
+			    read_fb_info_fd(bfd, true, &info) &&
+			    (info.flags & XNU_FB_FLAG_ACTIVE) && info.size > 0) {
+				uint8_t *p = mmap(NULL, (size_t)info.size, PROT_READ, MAP_SHARED, bfd, 0);
+				if (p != MAP_FAILED) {
+					drm->fb_fd = bfd;
+					drm->fb_map = p;
+					drm->fb_map_size = (size_t)info.size;
+					drm->fb_info = info;
+					drm->use_dev = true;
+					drm->use_bus = true;
+					if (drm->epfd >= 0)
+						(void)xnud_ep_add(drm->epfd, bfd, EPOLLIN, XNUD_EP_FB);
+					goto ready;
+				}
+			}
+			close(bfd);
+		}
+	}
+
 	int fd = open(drm->fb_dev_path, O_RDONLY | O_CLOEXEC);
 	if (fd >= 0) {
 		struct xnu_fb_info info;
-		memset(&info, 0, sizeof(info));
-		if (ioctl(fd, XNU_FB_GET_INFO, &info) == 0 &&
+		if (read_fb_info_fd(fd, false, &info) &&
 		    (info.flags & XNU_FB_FLAG_ACTIVE) && info.size > 0) {
 			uint8_t *p = mmap(NULL, (size_t)info.size, PROT_READ, MAP_SHARED, fd, 0);
 			if (p != MAP_FAILED) {
@@ -706,6 +758,7 @@ int xnud_drm_try_open_fb(struct xnud_drm *drm, uint64_t now)
 				drm->fb_map_size = (size_t)info.size;
 				drm->fb_info = info;
 				drm->use_dev = true;
+				drm->use_bus = false;
 				if (drm->epfd >= 0)
 					(void)xnud_ep_add(drm->epfd, fd, EPOLLIN, XNUD_EP_FB);
 				goto ready;

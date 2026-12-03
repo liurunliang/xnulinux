@@ -358,7 +358,7 @@ static netdev_tx_t fki_net_xmit(struct sk_buff *skb, struct net_device *dev)
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += skb->len;
 	skb_queue_tail(&fki_net_rxq, skb);
-	fki_kick_idle_cpu0();	/* the foreign kernel's first CPU is idle: let it see the frame now */
+	fki_event_raise(FKI_EVENT_NET);	/* wake XnuEthernet immediately (event-driven RX) */
 	return NETDEV_TX_OK;
 }
 
@@ -633,21 +633,12 @@ static int __init fki_init(void)
 	err = fki_hostcall_init();
 	if (err)
 		pr_warn("fki: no /dev/xnu-hostcall (%d)\n", err);
-	err = fki_fb_init();
+	err = fki_bus_init();
 	if (err)
-		pr_warn("fki: no /dev/xnu-fb (%d)\n", err);
-	err = fki_audio_init();
+		pr_warn("fki: no /dev/fki-bus (%d)\n", err);
+	err = fki_shm_init();
 	if (err)
-		pr_warn("fki: no /dev/xnu-audio (%d)\n", err);
-	err = fki_clip_init();
-	if (err)
-		pr_warn("fki: no /dev/xnu-clip (%d)\n", err);
-	err = fki_extdisk_init();
-	if (err)
-		pr_warn("fki: no /dev/xnu-extdisk (%d)\n", err);
-	err = fki_input_init();
-	if (err)
-		pr_warn("fki: no /dev/xnu-input (%d)\n", err);
+		pr_warn("fki: shm init failed (%d)\n", err);
 	err = fki_console_init();
 	if (err)
 		pr_warn("fki: no /dev/xnu-console (%d)\n", err);
@@ -672,11 +663,8 @@ static int __init fki_init(void)
 static void __exit fki_exit(void)
 {
 	fki_console_exit();
-	fki_input_exit();
-	fki_extdisk_exit();
-	fki_clip_exit();
-	fki_audio_exit();
-	fki_fb_exit();
+	fki_shm_exit();
+	fki_bus_exit();
 	fki_hostcall_exit();
 	fki_chan_exit();
 	if (fki_netdev) {
@@ -691,4 +679,4 @@ module_init(fki_init);
 module_exit(fki_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Foreign kernel interface v1");
+MODULE_DESCRIPTION("Foreign kernel interface v6");

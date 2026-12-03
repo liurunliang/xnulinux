@@ -14,8 +14,15 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <kern/thread.h>
+#include <linux64/linux64_abi.h>
 
-extern "C" long linux64_input_read(void *buffer, unsigned long size);
+extern "C" {
+long linux64_input_read(void *buffer, unsigned long size);
+int linux64_bus_present(void);
+typedef void (*linux64_event_handler_t)(unsigned int events, void *arg);
+int linux64_event_register(unsigned int bit, linux64_event_handler_t handler, void *arg);
+void linux64_event_unregister(unsigned int bit);
+}
 
 namespace {
 
@@ -227,6 +234,8 @@ class XnuInput : public IOService {
   Event fEvents[64];
 
   IOLock *fKeyLock = nullptr;
+  IOLock *fDrainLock = nullptr;
+  bool fEventDriven = false;
   static constexpr uint32_t kKeyRingSize = 128;
   uint64_t fKeyRing[kKeyRingSize] = {};
   uint32_t fKeyHead = 0, fKeyTail = 0;
@@ -235,10 +244,13 @@ class XnuInput : public IOService {
   void event(const Event &e);
   void report();
   void pushKey(uint16_t code, uint32_t value);
+  void drainEvents();
+  static void onInputEvent(unsigned int events, void *self);
   static void pollThread(void *self, wait_result_t);
 
 public:
   bool start(IOService *provider) override;
+  void stop(IOService *provider) override;
   void free() override;
   uint32_t popKeys(uint64_t *out, uint32_t maxCount);
 };
@@ -294,8 +306,25 @@ IOReturn XnuInputUserClient::externalMethod(uint32_t selector, IOExternalMethodA
   return kIOReturnSuccess;
 }
 
+void XnuInput::stop(IOService *provider)
+{
+  if (fEventDriven) {
+    linux64_event_unregister(LINUX64_EVENT_BIT_INPUT);
+    fEventDriven = false;
+  }
+  IOService::stop(provider);
+}
+
 void XnuInput::free()
 {
+  if (fEventDriven) {
+    linux64_event_unregister(LINUX64_EVENT_BIT_INPUT);
+    fEventDriven = false;
+  }
+  if (fDrainLock) {
+    IOLockFree(fDrainLock);
+    fDrainLock = nullptr;
+  }
   if (fKeyLock) {
     IOLockFree(fKeyLock);
     fKeyLock = nullptr;
@@ -356,22 +385,32 @@ bool XnuInput::start(IOService *provider)
     if (hidToLinux[usage] && !linuxToHid[hidToLinux[usage]])
       linuxToHid[hidToLinux[usage]] = static_cast<uint8_t>(usage);
   fKeyLock = IOLockAlloc();
+  fDrainLock = IOLockAlloc();
   fKeyboard = makeDevice(Kind::keyboard);
   fTablet = makeDevice(Kind::tablet);
   fMouse = makeDevice(Kind::mouse);
   fConsumer = makeDevice(Kind::consumer);
-  if (!fKeyboard || !fTablet || !fMouse || !fConsumer) {
+  if (!fKeyLock || !fDrainLock || !fKeyboard || !fTablet || !fMouse || !fConsumer) {
     IOLog("XnuInput: cannot start HID devices (kbd %p, tab %p, mouse %p, csmr %p)\n",
           fKeyboard, fTablet, fMouse, fConsumer);
     return false;
   }
   setProperty("IOUserClientClass", "XnuInputUserClient");
   registerService();
+
+  if (linux64_bus_present() &&
+      linux64_event_register(LINUX64_EVENT_BIT_INPUT, &XnuInput::onInputEvent, this) == 0) {
+    fEventDriven = true;
+    drainEvents();
+    IOLog("XnuInput: keyboard, tablet, relative mouse, and media keys ready (event-driven, zero polling)\n");
+    return true;
+  }
+
   thread_t thread;
   if (kernel_thread_start(pollThread, this, &thread) != KERN_SUCCESS)
     return false;
   thread_deallocate(thread);
-  IOLog("XnuInput: keyboard, tablet, relative mouse, and media keys ready\n");
+  IOLog("XnuInput: keyboard, tablet, relative mouse, and media keys ready (poll fallback)\n");
   return true;
 }
 
@@ -506,6 +545,29 @@ void XnuInput::report()
       }
     }
   }
+}
+
+void XnuInput::drainEvents()
+{
+  if (!fDrainLock)
+    return;
+  IOLockLock(fDrainLock);
+  for (unsigned iter = 0; iter < 64; iter++) {
+    long bytes = linux64_input_read(fEvents, sizeof(fEvents));
+    if (bytes < 8)
+      break;
+    for (long i = 0; i + 8 <= bytes; i += 8)
+      event(fEvents[i / 8]);
+    if (bytes < static_cast<long>(sizeof(fEvents)))
+      break;
+  }
+  IOLockUnlock(fDrainLock);
+}
+
+void XnuInput::onInputEvent(unsigned int /*events*/, void *self)
+{
+  if (auto *input = static_cast<XnuInput *>(self))
+    input->drainEvents();
 }
 
 void XnuInput::pollThread(void *self, wait_result_t)

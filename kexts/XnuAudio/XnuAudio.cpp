@@ -14,21 +14,16 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSData.h>
+#include <linux64/linux64_abi.h>
 #include <mach/kmod.h>
 
-extern "C" unsigned long linux64_hook;
+extern "C" void linux64_shm_notify(uint32_t slot, uint64_t arg0, uint64_t arg1);
 
 namespace {
 
-constexpr unsigned long kLinux64CallAudioWake = 832UL;
-
-__attribute__((noinline)) void wakeHostAudio()
+inline void wakeHostAudio()
 {
-  unsigned long hook = linux64_hook;
-  if (!hook)
-    return;
-  using HookFn = unsigned long (*)(unsigned long, unsigned long, unsigned long);
-  reinterpret_cast<HookFn>(hook)(kLinux64CallAudioWake, 0, 0);
+  linux64_shm_notify(LINUX64_SHM_AUDIO, 0, 0);
 }
 
 }  // namespace

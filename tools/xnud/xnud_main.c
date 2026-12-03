@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -30,6 +31,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "../../fki-ko/fki_bus_uapi.h"
 #include "xnud.h"
 
 #define DEFAULT_CTL_SOCK "/run/xnulinux-direct/xnud.sock"
@@ -46,7 +48,7 @@ static void usage(const char *prog)
 		"Usage:\n"
 		"  %s [daemon options]\n"
 		"  %s --probe [--card PATH] [--connector NAME] [--mode WxH[@HZ]]\n"
-		"  %s ctl [--sock PATH] <status|attach|detach|disk-attach [--ro] PATH|disk-detach|disk-status>\n"
+		"  %s ctl [--sock PATH] <status|attach|detach|disk-attach [--ro] PATH|disk-detach [SLOT]|disk-status>\n"
 		"\nDaemon options:\n"
 		"  --early-black              Take DRM master and scan out black while waiting for /dev/xnu-fb\n"
 		"  --tty PATH                 Console TTY for KD_GRAPHICS (default: stdin or /dev/tty0)\n"
@@ -75,7 +77,8 @@ static void usage(const char *prog)
 		"  --gpu-target TARGET        unix:PATH or HOST:PORT\n"
 		"  --gpu-log PATH             Redirect xm2v-server output to PATH\n"
 		"  --hostcall-dev PATH        FKI hostcall device (default: /dev/xnu-hostcall)\n"
-		"  --extdisk-dev PATH         FKI extdisk device (default: /dev/xnu-extdisk)\n"
+		"  --bus-dev PATH             FKI-Bus unified device (default: /dev/fki-bus)\n"
+		"  --extdisk-dev PATH         Legacy alias for --bus-dev\n"
 		"  --rootfs PATH              macOS rootfs image/disk path (excluded from USB hotplug)\n"
 		"  --no-auto-usb-disk         Disable automatic USB disk hotplug to XnuExtDisk\n"
 		"  --ctl-sock PATH            Unix control socket (default: %s, 'none' to disable)\n"
@@ -229,7 +232,7 @@ static void arm_timer(int tfd, uint64_t interval_ms)
 }
 
 static uint64_t desired_timer_ms(const struct xnud_drm *drm, const struct xnud_input *input,
-				 const struct xnud_gpu *gpu, const struct xnud_storage *storage)
+				 const struct xnud_gpu *gpu)
 {
 	if (input && xnud_input_has_pending_retries(input))
 		return 50;
@@ -239,8 +242,6 @@ static uint64_t desired_timer_ms(const struct xnud_drm *drm, const struct xnud_i
 		return xnud_drm_frame_interval_ms(drm);
 	if (gpu && xnud_gpu_needs_timer(gpu))
 		return 100;
-	if (storage && xnud_storage_has_active_usb(storage))
-		return 1000;
 	return 0; /* Zero idle wakeups once DisplayPipe is active and no periodic task is pending. */
 }
 
@@ -304,12 +305,24 @@ static void handle_ctl_connection(int listen_fd, struct xnud_drm *drm, struct xn
 			char s_st[512];
 			xnud_storage_format_status(storage, s_st, sizeof(s_st));
 			snprintf(resp, sizeof(resp), "%s\n", s_st);
-		} else if (strcmp(req, "disk-detach") == 0) {
+		} else if (strcmp(req, "disk-detach") == 0 || strncmp(req, "disk-detach ", 12) == 0) {
+			int slot = -1;
+			if (req[11] == ' ') {
+				const char *sp = req + 12;
+				while (*sp == ' ')
+					sp++;
+				if (*sp)
+					slot = atoi(sp);
+			}
 			char ebuf[256];
-			if (xnud_storage_detach_manual(storage, ebuf, sizeof(ebuf)) == 0)
-				snprintf(resp, sizeof(resp), "OK detached\n");
-			else
+			if (xnud_storage_detach_manual(storage, slot, ebuf, sizeof(ebuf)) == 0) {
+				if (slot >= 0)
+					snprintf(resp, sizeof(resp), "OK detached slot=%d\n", slot);
+				else
+					snprintf(resp, sizeof(resp), "OK detached\n");
+			} else {
 				snprintf(resp, sizeof(resp), "ERR %s\n", ebuf);
+			}
 		} else if (strncmp(req, "disk-attach ", 12) == 0) {
 			const char *p = req + 12;
 			bool ro = false;
@@ -319,9 +332,11 @@ static void handle_ctl_connection(int listen_fd, struct xnud_drm *drm, struct xn
 			}
 			while (*p == ' ')
 				p++;
+			uint32_t slot = 0;
 			char ebuf[256];
-			if (xnud_storage_attach_manual(storage, p, ro, ebuf, sizeof(ebuf)) == 0)
-				snprintf(resp, sizeof(resp), "OK attached %s%s\n", p, ro ? " (ro)" : "");
+			if (xnud_storage_attach_manual(storage, p, ro, &slot, ebuf, sizeof(ebuf)) == 0)
+				snprintf(resp, sizeof(resp), "OK attached slot=%u %s%s\n",
+					 slot, p, ro ? " (ro)" : "");
 			else
 				snprintf(resp, sizeof(resp), "ERR %s\n", ebuf);
 		} else {
@@ -352,7 +367,8 @@ int main(int argc, char **argv)
 	cfg.audio_backend = XNUD_AUDIO_ALSA;
 	cfg.gpu_mode = XNUD_GPU_OFF;
 	cfg.hostcall_dev = "/dev/xnu-hostcall";
-	cfg.extdisk_dev = "/dev/xnu-extdisk";
+	cfg.bus_dev_path = FKI_BUS_DEV_PATH;
+	cfg.extdisk_dev = FKI_BUS_DEV_PATH;
 	cfg.ctl_sock_path = DEFAULT_CTL_SOCK;
 
 	for (int i = 1; i < argc; i++) {
@@ -421,8 +437,10 @@ int main(int argc, char **argv)
 			cfg.gpu_log_path = argv[++i];
 		} else if (strcmp(argv[i], "--hostcall-dev") == 0 && i + 1 < argc) {
 			cfg.hostcall_dev = argv[++i];
-		} else if (strcmp(argv[i], "--extdisk-dev") == 0 && i + 1 < argc) {
-			cfg.extdisk_dev = argv[++i];
+		} else if ((strcmp(argv[i], "--bus-dev") == 0 || strcmp(argv[i], "--extdisk-dev") == 0) &&
+			   i + 1 < argc) {
+			cfg.bus_dev_path = argv[++i];
+			cfg.extdisk_dev = cfg.bus_dev_path;
 		} else if (strcmp(argv[i], "--rootfs") == 0 && i + 1 < argc) {
 			cfg.rootfs_path = argv[++i];
 		} else if (strcmp(argv[i], "--no-auto-usb-disk") == 0) {
@@ -467,7 +485,7 @@ int main(int argc, char **argv)
 	}
 
 	int exit_code = 0;
-	int epfd = -1, sigfd = -1, tfd = -1, nl_fd = -1, ctl_fd = -1;
+	int epfd = -1, sigfd = -1, tfd = -1, nl_fd = -1, ctl_fd = -1, bus_fd = -1;
 	struct xnud_gpu *gpu = NULL;
 	struct xnud_input *input = NULL;
 	struct xnud_drm *drm = NULL;
@@ -523,7 +541,15 @@ int main(int argc, char **argv)
 
 	audio = xnud_audio_start(&cfg);
 	storage = xnud_storage_create(&cfg);
-	power = xnud_power_create();
+	power = xnud_power_create(&cfg);
+
+	bus_fd = open(cfg.bus_dev_path, O_RDWR | O_CLOEXEC);
+	if (bus_fd >= 0) {
+		struct fki_bus_uapi_info binfo;
+		memset(&binfo, 0, sizeof(binfo));
+		(void)ioctl(bus_fd, FKI_BUS_GET_INFO, &binfo);
+		(void)xnud_ep_add(epfd, bus_fd, EPOLLIN, XNUD_EP_BUS);
+	}
 
 	ctl_fd = bind_ctl_socket(cfg.ctl_sock_path);
 	if (ctl_fd >= 0)
@@ -545,12 +571,13 @@ int main(int argc, char **argv)
 			if (!cfg.early_black)
 				xnud_input_scan(input);
 		}
+		xnud_power_push_bus(power);
 		xnud_storage_initial_scan(storage);
 	}
 
 	uint64_t cur_timer_ms = (uint64_t)-1;
 	while (!stop) {
-		uint64_t want_ms = desired_timer_ms(drm, input, gpu, storage);
+		uint64_t want_ms = desired_timer_ms(drm, input, gpu);
 		if (want_ms != cur_timer_ms) {
 			arm_timer(tfd, want_ms);
 			cur_timer_ms = want_ms;
@@ -623,6 +650,17 @@ int main(int argc, char **argv)
 			case XNUD_EP_CTL:
 				handle_ctl_connection(ctl_fd, drm, input, audio, gpu, storage, power);
 				break;
+			case XNUD_EP_BUS: {
+				struct fki_bus_uapi_info binfo;
+				memset(&binfo, 0, sizeof(binfo));
+				if (ioctl(bus_fd, FKI_BUS_GET_INFO, &binfo) == 0) {
+					if (binfo.host_events & FKI_BUS_HOST_EV_BACKLIGHT)
+						xnud_power_on_bus_event(power);
+					if (binfo.host_events & FKI_BUS_HOST_EV_EXTDISK)
+						xnud_storage_on_bus_event(storage);
+				}
+				break;
+			}
 			case XNUD_EP_TIMER: {
 				uint64_t exp = 0;
 				while (read(tfd, &exp, sizeof(exp)) > 0)
@@ -641,6 +679,7 @@ int main(int argc, char **argv)
 							if (!cfg.early_black)
 								xnud_input_scan(input);
 						}
+						xnud_power_push_bus(power);
 						xnud_storage_initial_scan(storage);
 					}
 				} else {
@@ -651,7 +690,6 @@ int main(int argc, char **argv)
 				}
 				xnud_input_on_timer(input);
 				xnud_gpu_on_timer(gpu, now);
-				xnud_storage_on_timer(storage);
 				break;
 			}
 			}
@@ -666,6 +704,8 @@ cleanup:
 		if (cfg.ctl_sock_path && cfg.ctl_sock_path[0] && strcmp(cfg.ctl_sock_path, "none") != 0)
 			unlink(cfg.ctl_sock_path);
 	}
+	if (bus_fd >= 0)
+		close(bus_fd);
 	xnud_audio_stop(audio);
 	xnud_gpu_stop(gpu);
 	xnud_storage_destroy(storage);

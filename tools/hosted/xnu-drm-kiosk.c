@@ -44,7 +44,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
-/* Matches fki-ko/fki_fb.c ABI */
+/* Matches fki-ko/fki_shm.c /dev/xnu-fb compatibility ABI */
 struct xnu_fb_info {
 	uint32_t width;
 	uint32_t height;

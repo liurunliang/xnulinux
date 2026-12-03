@@ -997,7 +997,11 @@ stop_guest() {
 
 start_xnud() {
   local eff_input="$INPUT_IN"
-  [ -e "$DEV_ROOT/xnu-input" ] && eff_input="$DEV_ROOT/xnu-input"
+  if [ -e "$DEV_ROOT/fki-bus" ]; then
+    eff_input="$DEV_ROOT/fki-bus"
+  elif [ -e "$DEV_ROOT/xnu-input" ]; then
+    eff_input="$DEV_ROOT/xnu-input"
+  fi
   local ready_file="$RUN_DIR/xnud.ready"
   rm -f "$ready_file" 2>/dev/null || true
 
@@ -1011,6 +1015,7 @@ start_xnud() {
     --hotkey-pid "$$"
     --rootfs "$ROOTFS"
   )
+  [ -e "$DEV_ROOT/fki-bus" ] && args+=(--bus-dev "$DEV_ROOT/fki-bus")
   [ -n "$DRM_CARD" ] && args+=(--card "$DRM_CARD")
   [ -n "$DRM_CONNECTOR" ] && args+=(--connector "$DRM_CONNECTOR")
   [ -n "$DRM_MODE" ] && args+=(--mode "$DRM_MODE")

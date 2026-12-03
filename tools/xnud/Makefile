@@ -30,11 +30,11 @@ TEST_SRCS := test_xnud.c xnud_udev.c xnud_audio.c xnud_storage.c xnud_gpu.c xnud
 
 all: $(OUT)
 
-$(OUT): $(SRCS) xnud.h ../hosted/xnu_audio_shm.h ../../gpu/xnu-drm/xnudrm_proto.h
+$(OUT): $(SRCS) xnud.h ../../fki-ko/fki_bus_uapi.h ../hosted/xnu_audio_shm.h ../../gpu/xnu-drm/xnudrm_proto.h
 	@mkdir -p "$(dir $(OUT))"
 	$(CC) $(ALL_CFLAGS) $(SRCS) -o $@ $(ALL_LDFLAGS)
 
-test_xnud: $(TEST_SRCS) xnud.h ../hosted/xnu_audio_shm.h ../../gpu/xnu-drm/xnudrm_proto.h
+test_xnud: $(TEST_SRCS) xnud.h ../../fki-ko/fki_bus_uapi.h ../hosted/xnu_audio_shm.h ../../gpu/xnu-drm/xnudrm_proto.h
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer $(CPPFLAGS) $(ALSA_CFLAGS) $(PULSE_CFLAGS) -pthread $(TEST_SRCS) -o $@ $(ALSA_LIBS) $(PULSE_LIBS) -pthread
 
 test: test_xnud

@@ -17,11 +17,18 @@
 #include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputSuccess, kIOReturnOutputDropped
 #pragma clang diagnostic pop
 #include <kern/thread.h>
+#include <linux64/linux64_abi.h>
 #include <net/ethernet.h>
 
 // bsd/kern/linux64_host.c (the xnulinux kernel patch): one frame to the host, the next frame from it (bytes, 0 when none waits).
-extern "C" long linux64_net_send(const void *frame, unsigned long length);
-extern "C" long linux64_net_recv(void *buffer, unsigned long size);
+extern "C" {
+long linux64_net_send(const void *frame, unsigned long length);
+long linux64_net_recv(void *buffer, unsigned long size);
+int linux64_bus_present(void);
+typedef void (*linux64_event_handler_t)(unsigned int events, void *arg);
+int linux64_event_register(unsigned int bit, linux64_event_handler_t handler, void *arg);
+void linux64_event_unregister(unsigned int bit);
+}
 
 namespace {
 constexpr unsigned frameBytes = 1514;       // a full ethernet frame without the FCS
@@ -38,10 +45,13 @@ class XnuEthernet : public IOEthernetController {
     IOLock *fTxLock = nullptr;
     IOLock *fRxLock = nullptr;
     bool fRxWake = false;
+    bool fEventDriven = false;
     uint8_t fTx[frameBytes + 64], fRx[frameBytes + 64];
     volatile bool fEnabled = false, fActive = false, fStopping = false;
     UInt64 fRxPackets = 0, fTxPackets = 0, fRxDrops = 0, fTxDrops = 0;
 
+    void wakeRx();
+    static void onNetRxEvent(unsigned int events, void *self);
     void pollReceive();
     static void pollThread(void *self, wait_result_t);
 
@@ -93,17 +103,41 @@ bool XnuEthernet::start(IOService *provider)
     fInterface->setProperty(kIOBuiltin, true);
     fInterface->registerService(kIOServiceSynchronous);
     publishResource("XnuEthernet");
+    if (linux64_bus_present() &&
+        linux64_event_register(LINUX64_EVENT_BIT_NET, &XnuEthernet::onNetRxEvent, this) == 0)
+        fEventDriven = true;
     thread_t thread;
     if (kernel_thread_start(pollThread, this, &thread) == KERN_SUCCESS)
         thread_deallocate(thread);
     const uint8_t *m = fAddress.bytes;
-    IOLog("XnuEthernet: en0 through the host's xnu0, MAC %02x:%02x:%02x:%02x:%02x:%02x\n", m[0], m[1], m[2], m[3], m[4], m[5]);
+    IOLog("XnuEthernet: en0 through the host's xnu0, MAC %02x:%02x:%02x:%02x:%02x:%02x (%s)\n",
+          m[0], m[1], m[2], m[3], m[4], m[5], fEventDriven ? "event-driven" : "poll");
     return true;
+}
+
+void XnuEthernet::wakeRx()
+{
+    if (!fRxLock)
+        return;
+    IOLockLock(fRxLock);
+    fRxWake = true;
+    IOLockWakeup(fRxLock, &fRxWake, true);
+    IOLockUnlock(fRxLock);
+}
+
+void XnuEthernet::onNetRxEvent(unsigned int /*events*/, void *self)
+{
+    if (auto *eth = static_cast<XnuEthernet *>(self))
+        eth->wakeRx();
 }
 
 void XnuEthernet::stop(IOService *provider)
 {
     fStopping = true;
+    if (fEventDriven) {
+        linux64_event_unregister(LINUX64_EVENT_BIT_NET);
+        fEventDriven = false;
+    }
     if (fRxLock) {
         IOLockLock(fRxLock);
         fRxWake = true;
@@ -204,11 +238,16 @@ void XnuEthernet::pollReceive()
     }
 }
 
-// 1 ms polls for a second after traffic, 10 ms otherwise; wakes immediately when TX runs.
+// Event-driven on FKI-Bus hosts (zero idle polling); falls back to 1ms/10ms poll on legacy hosts.
 void XnuEthernet::pollThread(void *self, wait_result_t)
 {
     XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
     for (unsigned quiet = fastPollTicks; !ethernet->fStopping;) {
+        if (ethernet->fEventDriven) {
+            IOLockLock(ethernet->fRxLock);
+            ethernet->fRxWake = false;
+            IOLockUnlock(ethernet->fRxLock);
+        }
         ethernet->pollReceive();
         if (ethernet->fActive) {
             ethernet->fActive = false;
@@ -216,12 +255,16 @@ void XnuEthernet::pollThread(void *self, wait_result_t)
         } else if (quiet < fastPollTicks) {
             ++quiet;
         }
-        unsigned sleepMs = (quiet < fastPollTicks) ? fastPollMs : idlePollMs;
         IOLockLock(ethernet->fRxLock);
         if (!ethernet->fStopping && !ethernet->fRxWake) {
-            AbsoluteTime deadline;
-            clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
-            IOLockSleepDeadline(ethernet->fRxLock, &ethernet->fRxWake, deadline, THREAD_UNINT);
+            if (ethernet->fEventDriven) {
+                IOLockSleep(ethernet->fRxLock, &ethernet->fRxWake, THREAD_UNINT);
+            } else {
+                unsigned sleepMs = (quiet < fastPollTicks) ? fastPollMs : idlePollMs;
+                AbsoluteTime deadline;
+                clock_interval_to_deadline(sleepMs, kMillisecondScale, &deadline);
+                IOLockSleepDeadline(ethernet->fRxLock, &ethernet->fRxWake, deadline, THREAD_UNINT);
+            }
         }
         ethernet->fRxWake = false;
         IOLockUnlock(ethernet->fRxLock);

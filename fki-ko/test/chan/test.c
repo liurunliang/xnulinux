@@ -18,7 +18,7 @@ static void (*host_copying)(void);		/* what happens while the device copies a wr
 static int runs;				/* wakeups made on a stack of Linux's: fki_linux_runs_ext's calls */
 static unsigned int events;			/* host events raised and not looked at yet */
 static int raised;				/* fki_event_raise's calls */
-static struct miscdevice *registered[8];
+static struct miscdevice *registered[32];
 static int nregistered;
 
 unsigned long copy_to_user(void *to, const void *from, unsigned long n)

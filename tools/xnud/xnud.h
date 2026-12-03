@@ -22,6 +22,7 @@ enum xnud_ep_tag {
 	XNUD_EP_CTL    = 5,
 	XNUD_EP_TIMER  = 6,
 	XNUD_EP_EVDEV  = 7,
+	XNUD_EP_BUS    = 8,
 };
 
 enum xnud_audio_backend {
@@ -83,6 +84,7 @@ struct xnud_config {
 	const char *gpu_log_path;
 	const char *hostcall_dev;
 
+	const char *bus_dev_path;
 	const char *extdisk_dev;
 	const char *rootfs_path;
 
@@ -189,11 +191,10 @@ struct xnud_storage *xnud_storage_create(const struct xnud_config *cfg);
 void xnud_storage_destroy(struct xnud_storage *st);
 void xnud_storage_initial_scan(struct xnud_storage *st);
 void xnud_storage_on_uevent(struct xnud_storage *st, const struct xnud_uevent *ev);
-void xnud_storage_on_timer(struct xnud_storage *st);
-bool xnud_storage_has_active_usb(const struct xnud_storage *st);
+void xnud_storage_on_bus_event(struct xnud_storage *st);
 int xnud_storage_attach_manual(struct xnud_storage *st, const char *path, bool ro,
-			       char *errbuf, size_t errcap);
-int xnud_storage_detach_manual(struct xnud_storage *st, char *errbuf, size_t errcap);
+			       uint32_t *slot_out, char *errbuf, size_t errcap);
+int xnud_storage_detach_manual(struct xnud_storage *st, int slot, char *errbuf, size_t errcap);
 void xnud_storage_format_status(struct xnud_storage *st, char *buf, size_t cap);
 /* Testable USB block safety filter. */
 bool xnud_storage_is_safe_usb_disk_paths(const char *devname, const char *sys_block_dir,
@@ -222,11 +223,15 @@ size_t xnud_relay_client_qlen(struct xnud_relay *r, uint32_t cid);
 /* ---- xnud_power.c ---- */
 struct xnud_power;
 
-struct xnud_power *xnud_power_create(void);
+struct xnud_power *xnud_power_create(const struct xnud_config *cfg);
 void xnud_power_destroy(struct xnud_power *pw);
+void xnud_power_push_bus(struct xnud_power *pw);
 void xnud_power_on_uevent(struct xnud_power *pw, const struct xnud_uevent *ev);
+void xnud_power_on_bus_event(struct xnud_power *pw);
 void xnud_power_format_status(const struct xnud_power *pw, char *buf, size_t cap);
 void xnud_power_scan_paths(struct xnud_power *pw, const char *ps_dir,
 			   const char *bl_dir, const char *lid_dir);
+bool xnud_power_apply_backlight_req_path(struct xnud_power *pw, const char *bl_dir,
+					 uint32_t val, uint32_t max_scale);
 
 #endif /* XNUD_H */
