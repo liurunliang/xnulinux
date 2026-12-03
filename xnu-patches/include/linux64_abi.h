@@ -255,14 +255,17 @@ struct linux64_chan_req {
 #define LINUX64_EVENT_BIT_EXTDISK 19U
 #define LINUX64_EVENT_BIT_NET     20U
 #define LINUX64_EVENT_BIT_DISPLAY 21U
+#define LINUX64_EVENT_BIT_AUDIO   22U
 #define LINUX64_EVENT_BUS         (1U << LINUX64_EVENT_BIT_BUS)
 #define LINUX64_EVENT_INPUT       (1U << LINUX64_EVENT_BIT_INPUT)
 #define LINUX64_EVENT_POWER       (1U << LINUX64_EVENT_BIT_POWER)
 #define LINUX64_EVENT_EXTDISK     (1U << LINUX64_EVENT_BIT_EXTDISK)
 #define LINUX64_EVENT_NET         (1U << LINUX64_EVENT_BIT_NET)
 #define LINUX64_EVENT_DISPLAY     (1U << LINUX64_EVENT_BIT_DISPLAY)
+#define LINUX64_EVENT_AUDIO       (1U << LINUX64_EVENT_BIT_AUDIO)
 #define LINUX64_EVENT_BUS_MASK    (LINUX64_EVENT_BUS | LINUX64_EVENT_INPUT | LINUX64_EVENT_POWER | \
-				   LINUX64_EVENT_EXTDISK | LINUX64_EVENT_NET | LINUX64_EVENT_DISPLAY)
+				   LINUX64_EVENT_EXTDISK | LINUX64_EVENT_NET | LINUX64_EVENT_DISPLAY | \
+				   LINUX64_EVENT_AUDIO)
 
 /* Unified SHM slot indices (LINUX64_BUS_OP_SHM_NOTIFY / SHM_REGISTER). */
 enum linux64_shm_slot {
@@ -340,6 +343,27 @@ struct linux64_bus_extdisk {
 	__UINT32_TYPE__ generation;
 	__UINT32_TYPE__ readonly;
 	__UINT32_TYPE__ reserved;
+	char vendor[16];
+	char model[32];
+};
+
+#define LINUX64_TELEM_VALID_CPU_TEMP (1U << 0)
+#define LINUX64_TELEM_VALID_GPU_TEMP (1U << 1)
+#define LINUX64_TELEM_VALID_AMB_TEMP (1U << 2)
+#define LINUX64_TELEM_VALID_FAN0     (1U << 3)
+#define LINUX64_TELEM_VALID_FAN1     (1U << 4)
+
+struct linux64_bus_telemetry {
+	__UINT32_TYPE__ valid_mask;
+	__INT32_TYPE__  cpu_temp_mc;
+	__INT32_TYPE__  gpu_temp_mc;
+	__INT32_TYPE__  amb_temp_mc;
+	__UINT32_TYPE__ fan_count;
+	__UINT32_TYPE__ fan0_rpm;
+	__UINT32_TYPE__ fan0_min_rpm;
+	__UINT32_TYPE__ fan0_max_rpm;
+	__UINT32_TYPE__ fan1_rpm;
+	__UINT32_TYPE__ generation;
 };
 
 #define LINUX64_DISPLAY_FLAG_BUILTIN (1U << 0)
@@ -376,6 +400,7 @@ enum linux64_bus_op_code {
 	LINUX64_BUS_OP_DISPLAY_PRESENT = 13,
 	LINUX64_BUS_OP_SHM_REGISTER    = 14,
 	LINUX64_BUS_OP_SHM_UNREGISTER  = 15,
+	LINUX64_BUS_OP_TELEM_READ      = 16,
 };
 
 struct linux64_bus_req {

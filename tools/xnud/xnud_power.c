@@ -238,6 +238,104 @@ void xnud_power_scan_paths(struct xnud_power *pw, const char *ps_dir,
 	}
 }
 
+void xnud_power_scan_telemetry_path(const char *sys_hwmon_dir,
+				    struct fki_bus_uapi_telemetry *out)
+{
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	if (!sys_hwmon_dir)
+		return;
+
+	DIR *d = opendir(sys_hwmon_dir);
+	if (!d)
+		return;
+
+	int cpu_prio = 0;
+	int amb_prio = 0;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (strncmp(de->d_name, "hwmon", 5) != 0)
+			continue;
+		char p[PATH_MAX], name[64];
+		int pn = snprintf(p, sizeof(p), "%s/%s/name", sys_hwmon_dir, de->d_name);
+		if (pn <= 0 || (size_t)pn >= sizeof(p) || !read_attr(p, name, sizeof(name)))
+			continue;
+
+		long long mc = 0;
+		if (read_attr_ll(sys_hwmon_dir, de->d_name, "temp1_input", &mc) &&
+		    mc > 0 && mc < 150000) {
+			if (strcmp(name, "coretemp") == 0 || strcmp(name, "k10temp") == 0 ||
+			    strcmp(name, "zenpower") == 0 || strcmp(name, "cpu_thermal") == 0) {
+				if (cpu_prio < 2) {
+					out->cpu_temp_mc = (int32_t)mc;
+					out->valid_mask |= FKI_BUS_TELEM_VALID_CPU_TEMP;
+					cpu_prio = 2;
+				}
+			} else if (strcmp(name, "acpitz") == 0) {
+				if (cpu_prio < 1) {
+					out->cpu_temp_mc = (int32_t)mc;
+					out->valid_mask |= FKI_BUS_TELEM_VALID_CPU_TEMP;
+					cpu_prio = 1;
+				}
+				if (amb_prio < 1) {
+					out->amb_temp_mc = (int32_t)mc;
+					out->valid_mask |= FKI_BUS_TELEM_VALID_AMB_TEMP;
+					amb_prio = 1;
+				}
+			} else if (strncmp(name, "pch_", 4) == 0 || strcmp(name, "thinkpad") == 0 ||
+				   strcmp(name, "dell_smm") == 0 || strncmp(name, "iwlwifi", 7) == 0) {
+				int pr = (strncmp(name, "pch_", 4) == 0 || strcmp(name, "thinkpad") == 0) ? 2 : 1;
+				if (amb_prio < pr) {
+					out->amb_temp_mc = (int32_t)mc;
+					out->valid_mask |= FKI_BUS_TELEM_VALID_AMB_TEMP;
+					amb_prio = pr;
+				}
+			} else if (strcmp(name, "amdgpu") == 0 || strcmp(name, "i915") == 0 ||
+				   strcmp(name, "xe") == 0 || strcmp(name, "nouveau") == 0 ||
+				   strcmp(name, "nvidia") == 0) {
+				if (!(out->valid_mask & FKI_BUS_TELEM_VALID_GPU_TEMP)) {
+					out->gpu_temp_mc = (int32_t)mc;
+					out->valid_mask |= FKI_BUS_TELEM_VALID_GPU_TEMP;
+				}
+			}
+		}
+
+		long long rpm = 0;
+		if (!(out->valid_mask & FKI_BUS_TELEM_VALID_FAN0) &&
+		    read_attr_ll(sys_hwmon_dir, de->d_name, "fan1_input", &rpm) &&
+		    rpm >= 0 && rpm < 30000) {
+			out->fan0_rpm = (uint32_t)rpm;
+			out->valid_mask |= FKI_BUS_TELEM_VALID_FAN0;
+			out->fan_count = 1;
+			long long lim = 0;
+			if (read_attr_ll(sys_hwmon_dir, de->d_name, "fan1_min", &lim) && lim > 0 && lim < 30000)
+				out->fan0_min_rpm = (uint32_t)lim;
+			if (read_attr_ll(sys_hwmon_dir, de->d_name, "fan1_max", &lim) && lim > 0 && lim < 30000)
+				out->fan0_max_rpm = (uint32_t)lim;
+			if (read_attr_ll(sys_hwmon_dir, de->d_name, "fan2_input", &lim) && lim >= 0 && lim < 30000) {
+				out->fan1_rpm = (uint32_t)lim;
+				out->valid_mask |= FKI_BUS_TELEM_VALID_FAN1;
+				out->fan_count = 2;
+			}
+		}
+	}
+	closedir(d);
+}
+
+void xnud_power_push_telemetry(struct xnud_power *pw)
+{
+	if (!pw || !pw->bus_dev[0])
+		return;
+	struct fki_bus_uapi_telemetry t;
+	xnud_power_scan_telemetry_path("/sys/class/hwmon", &t);
+	int fd = open(pw->bus_dev, O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	(void)ioctl(fd, FKI_BUS_TELEM_SET, &t);
+	close(fd);
+}
+
 void xnud_power_push_bus(struct xnud_power *pw)
 {
 	if (!pw || !pw->bus_dev[0])
@@ -269,6 +367,10 @@ void xnud_power_push_bus(struct xnud_power *pw)
 	bl.current_val = pw->bl_cur;
 	bl.max_val = pw->bl_max;
 	(void)ioctl(fd, FKI_BUS_BACKLIGHT_SET, &bl);
+
+	struct fki_bus_uapi_telemetry t;
+	xnud_power_scan_telemetry_path("/sys/class/hwmon", &t);
+	(void)ioctl(fd, FKI_BUS_TELEM_SET, &t);
 
 	close(fd);
 }

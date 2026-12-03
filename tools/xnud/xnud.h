@@ -200,6 +200,8 @@ struct xnud_audio_device {
 	bool is_usb;
 };
 
+struct xnu_audio_dev_entry;
+
 struct xnud_audio *xnud_audio_start(const struct xnud_config *cfg);
 void xnud_audio_stop(struct xnud_audio *aud);
 void xnud_audio_on_uevent(struct xnud_audio *aud, const struct xnud_uevent *ev);
@@ -207,6 +209,11 @@ void xnud_audio_format_status(const struct xnud_audio *aud, char *buf, size_t ca
 int xnud_audio_list_outputs_from_paths(const char *proc_asound_pcm, const char *sys_sound_dir,
 				       struct xnud_audio_device *out, size_t max_out);
 int xnud_audio_list_outputs(const struct xnud_audio *aud, struct xnud_audio_device *out, size_t max_out);
+void xnud_audio_build_catalog_from_paths(const char *proc_asound_pcm, const char *sys_sound_dir,
+					 enum xnud_audio_backend backend, const char *fixed_dev,
+					 struct xnu_audio_dev_entry *out_devs, size_t max_out,
+					 struct xnu_audio_dev_entry *in_devs, size_t max_in,
+					 uint32_t *out_count, uint32_t *in_count);
 void xnud_audio_get_state(const struct xnud_audio *aud, char *selected, size_t sel_cap,
 			  char *active, size_t act_cap);
 int xnud_audio_set_output(struct xnud_audio *aud, const char *dev_id, char *errbuf, size_t errcap);
@@ -222,6 +229,8 @@ struct xnud_disk_info {
 	uint64_t size_mb;
 	bool readonly;
 	char path[256];
+	char vendor[16];
+	char model[32];
 };
 
 struct xnud_storage *xnud_storage_create(const struct xnud_config *cfg);
@@ -234,10 +243,12 @@ int xnud_storage_attach_manual(struct xnud_storage *st, const char *path, bool r
 int xnud_storage_detach_manual(struct xnud_storage *st, int slot, char *errbuf, size_t errcap);
 int xnud_storage_list_attached(struct xnud_storage *st, struct xnud_disk_info *out, size_t max_out);
 void xnud_storage_format_status(struct xnud_storage *st, char *buf, size_t cap);
-/* Testable USB block safety filter. */
+/* Testable USB block safety filter & sysfs vendor/model probe. */
 bool xnud_storage_is_safe_usb_disk_paths(const char *devname, const char *sys_block_dir,
 					 const char *proc_mounts, const char *proc_swaps,
 					 dev_t excl_root, dev_t excl_boot, dev_t excl_rootfs);
+void xnud_storage_probe_name_paths(const char *sys_block_dir, const char *devname,
+				   char *vendor, size_t vcap, char *model, size_t mcap);
 
 /* ---- xnud_gpu.c ---- */
 struct xnud_gpu;
@@ -270,9 +281,14 @@ struct xnud_power_snapshot {
 	char bat_status[32];
 };
 
+struct fki_bus_uapi_telemetry;
+
 struct xnud_power *xnud_power_create(const struct xnud_config *cfg);
 void xnud_power_destroy(struct xnud_power *pw);
 void xnud_power_push_bus(struct xnud_power *pw);
+void xnud_power_push_telemetry(struct xnud_power *pw);
+void xnud_power_scan_telemetry_path(const char *sys_hwmon_dir,
+				    struct fki_bus_uapi_telemetry *out);
 void xnud_power_on_uevent(struct xnud_power *pw, const struct xnud_uevent *ev);
 void xnud_power_on_bus_event(struct xnud_power *pw);
 void xnud_power_get_snapshot(const struct xnud_power *pw, struct xnud_power_snapshot *out);

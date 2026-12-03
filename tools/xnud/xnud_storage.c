@@ -215,6 +215,56 @@ static int bus_extdisk_status(const struct xnud_storage *st, uint32_t slot,
 	return r;
 }
 
+static void normalize_sysfs_string(char *s)
+{
+	size_t r = 0, w = 0;
+	bool prev_sp = true;
+	while (s[r]) {
+		unsigned char c = (unsigned char)s[r++];
+		if (c < 0x20 || c == 0x7f)
+			c = ' ';
+		if (c == ' ') {
+			if (!prev_sp) {
+				s[w++] = ' ';
+				prev_sp = true;
+			}
+		} else {
+			s[w++] = (char)c;
+			prev_sp = false;
+		}
+	}
+	if (w > 0 && s[w - 1] == ' ')
+		w--;
+	s[w] = '\0';
+}
+
+void xnud_storage_probe_name_paths(const char *sys_block_dir, const char *devname,
+				   char *vendor, size_t vcap, char *model, size_t mcap)
+{
+	if (vendor && vcap)
+		vendor[0] = '\0';
+	if (model && mcap)
+		model[0] = '\0';
+	if (!sys_block_dir || !devname || !devname[0] || strchr(devname, '/') || strstr(devname, ".."))
+		return;
+
+	char p[PATH_MAX], tmp[64];
+	if (vendor && vcap) {
+		int pn = snprintf(p, sizeof(p), "%s/%s/device/vendor", sys_block_dir, devname);
+		if (pn > 0 && (size_t)pn < sizeof(p) && read_line_file(p, tmp, sizeof(tmp))) {
+			normalize_sysfs_string(tmp);
+			snprintf(vendor, vcap, "%.*s", (int)(vcap - 1), tmp);
+		}
+	}
+	if (model && mcap) {
+		int pn = snprintf(p, sizeof(p), "%s/%s/device/model", sys_block_dir, devname);
+		if (pn > 0 && (size_t)pn < sizeof(p) && read_line_file(p, tmp, sizeof(tmp))) {
+			normalize_sysfs_string(tmp);
+			snprintf(model, mcap, "%.*s", (int)(mcap - 1), tmp);
+		}
+	}
+}
+
 static int bus_extdisk_attach(const struct xnud_storage *st, uint32_t want_slot,
 			      const char *path, bool ro, uint32_t *slot_out)
 {
@@ -225,6 +275,11 @@ static int bus_extdisk_attach(const struct xnud_storage *st, uint32_t want_slot,
 	req.slot = want_slot;
 	req.readonly = ro ? 1U : 0U;
 	strcpy(req.path, path);
+	if (strncmp(path, "/dev/", 5) == 0 && !strchr(path + 5, '/')) {
+		xnud_storage_probe_name_paths("/sys/block", path + 5,
+					      req.vendor, sizeof(req.vendor),
+					      req.model, sizeof(req.model));
+	}
 
 	int fd = open(st->bus_dev, O_RDWR | O_CLOEXEC);
 	if (fd < 0)
@@ -500,6 +555,10 @@ int xnud_storage_list_attached(struct xnud_storage *st, struct xnud_disk_info *o
 			d->readonly = cur.readonly != 0;
 			snprintf(d->path, sizeof(d->path), "%.*s",
 				 (int)(sizeof(d->path) - 1), cur.path);
+			snprintf(d->vendor, sizeof(d->vendor), "%.*s",
+				 (int)(sizeof(d->vendor) - 1), cur.vendor);
+			snprintf(d->model, sizeof(d->model), "%.*s",
+				 (int)(sizeof(d->model) - 1), cur.model);
 		}
 	}
 	pthread_mutex_unlock(&st->mu);

@@ -6,6 +6,7 @@
 #include "host.h"
 
 int host_irqs_off;
+u64 host_mono_ns = 10000000000ULL;
 static unsigned int host_events;
 static int host_event_raises;
 static int host_runs_ext;
@@ -503,6 +504,99 @@ static void t_multidisplay_and_dmabuf(void)
 	bus_fops.release(&dummy_ino, &bf);
 }
 
+static void t_audio_telem_and_disk_names(void)
+{
+	struct file bf = {};
+	struct inode dummy_ino = {};
+	CK(bus_fops.open(&dummy_ino, &bf) == 0, "open bus");
+	take_events();
+
+	/* 1. FKI_BUS_AUDIO_NOTIFY raises FKI_EVENT_AUDIO */
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_AUDIO_NOTIFY, 0) == 0, "audio notify ioctl");
+	CK((take_events() & FKI_EVENT_AUDIO) == FKI_EVENT_AUDIO, "FKI_EVENT_AUDIO raised");
+
+	/* 2. On-demand telemetry refresh & 2-second throttle */
+	host_mono_ns = 10000000000ULL;
+	struct fki_bus_telemetry gt = {};
+	struct fki_bus_req tr = { .op = FKI_BUS_OP_TELEM_READ, .buf = &gt, .len = sizeof(gt) };
+	CK(fki_bus_op(&tr) == 0 && gt.generation == 0, "initial empty telem read");
+	struct fki_bus_uapi_info bi = {};
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_GET_INFO, (unsigned long)&bi) == 0 &&
+	   (bi.host_events & FKI_BUS_HOST_EV_TELEM) != 0,
+	   "stale telem read must raise FKI_BUS_HOST_EV_TELEM");
+
+	/* Host pushes telemetry -> clears FKI_BUS_HOST_EV_TELEM */
+	struct fki_bus_uapi_telemetry ut = {
+		.valid_mask = FKI_BUS_TELEM_VALID_CPU_TEMP | FKI_BUS_TELEM_VALID_GPU_TEMP | FKI_BUS_TELEM_VALID_FAN0,
+		.cpu_temp_mc = 61500,
+		.gpu_temp_mc = 54000,
+		.amb_temp_mc = 38250,
+		.fan_count = 1,
+		.fan0_rpm = 2450,
+		.fan0_min_rpm = 1200,
+		.fan0_max_rpm = 5400,
+	};
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_TELEM_SET, (unsigned long)&ut) == 0, "telem set");
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_GET_INFO, (unsigned long)&bi) == 0 &&
+	   (bi.host_events & FKI_BUS_HOST_EV_TELEM) == 0,
+	   "telem set must clear FKI_BUS_HOST_EV_TELEM");
+
+	/* Read within 2s returns fresh values WITHOUT re-waking host */
+	host_mono_ns += 500000000ULL;
+	CK(fki_bus_op(&tr) == 0 && gt.generation == 1 && gt.cpu_temp_mc == 61500 &&
+	   gt.fan_count == 1 && gt.fan0_rpm == 2450, "fresh telem values");
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_GET_INFO, (unsigned long)&bi) == 0 &&
+	   (bi.host_events & FKI_BUS_HOST_EV_TELEM) == 0,
+	   "fresh telem read must not wake host");
+
+	/* Advance 2.5s -> read wakes host once */
+	host_mono_ns += 2500000000ULL;
+	CK(fki_bus_op(&tr) == 0, "stale telem read after 2.5s");
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_GET_INFO, (unsigned long)&bi) == 0 &&
+	   (bi.host_events & FKI_BUS_HOST_EV_TELEM) != 0,
+	   "stale telem read after 2.5s must wake host");
+
+	/* 3. Extdisk vendor/model roundtrip + 24-byte legacy compat */
+	char img[] = "/tmp/fki-bus-name-XXXXXX";
+	int fd = mkstemp(img);
+	CK(fd >= 0 && ftruncate(fd, 16384) == 0, "create temp disk");
+	close(fd);
+	struct fki_bus_uapi_extdisk_attach att = { .slot = 2, .readonly = 0 };
+	snprintf(att.path, sizeof(att.path), "%s", img);
+	snprintf(att.vendor, sizeof(att.vendor), "SanDisk");
+	snprintf(att.model, sizeof(att.model), "Extreme Portable SSD");
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_EXTDISK_ATTACH, (unsigned long)&att) == 0, "attach named disk");
+
+	/* Legacy 24-byte caller succeeds */
+	struct fki_bus_extdisk ed_short = {};
+	struct fki_bus_req rs = {
+		.op = FKI_BUS_OP_EXTDISK_STATE, .unit = 2,
+		.buf = &ed_short, .len = offsetof(struct fki_bus_extdisk, vendor),
+	};
+	CK(fki_bus_op(&rs) == 1 && ed_short.present == 1 && ed_short.size == 16384ULL, "legacy 24-byte extdisk state");
+
+	/* Full 72-byte caller receives vendor and model */
+	struct fki_bus_extdisk ed_full = {};
+	struct fki_bus_req rf = {
+		.op = FKI_BUS_OP_EXTDISK_STATE, .unit = 2,
+		.buf = &ed_full, .len = sizeof(ed_full),
+	};
+	CK(fki_bus_op(&rf) == 1 && strcmp(ed_full.vendor, "SanDisk") == 0 &&
+	   strcmp(ed_full.model, "Extreme Portable SSD") == 0,
+	   "full extdisk state vendor='%s' model='%s'", ed_full.vendor, ed_full.model);
+
+	/* UAPI status also reports vendor/model */
+	struct fki_bus_uapi_extdisk_status st = { .slot = 2 };
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_EXTDISK_STATUS, (unsigned long)&st) == 0 &&
+	   strcmp(st.vendor, "SanDisk") == 0 && strcmp(st.model, "Extreme Portable SSD") == 0,
+	   "uapi extdisk status vendor/model");
+
+	__u32 dslot = 2;
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_EXTDISK_DETACH, (unsigned long)&dslot) == 0, "detach named disk");
+	unlink(img);
+	bus_fops.release(&dummy_ino, &bf);
+}
+
 int main(void)
 {
 	static const struct { const char *name; void (*fn)(void); } cases[] = {
@@ -512,6 +606,7 @@ int main(void)
 		{ "power & backlight push", t_power_and_backlight_push },
 		{ "extdisk multi-slot 0..7", t_extdisk_multislot },
 		{ "multi-display & dmabuf direct present", t_multidisplay_and_dmabuf },
+		{ "audio notify, telemetry & disk names", t_audio_telem_and_disk_names },
 	};
 	int passed = 0;
 

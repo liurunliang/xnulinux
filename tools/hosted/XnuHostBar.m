@@ -327,7 +327,6 @@ static NSString *signalBars(NSInteger sig) {
 	if (_status) {
 		NSDictionary *net = _status[@"net"];
 		NSDictionary *host = _status[@"host"];
-		NSDictionary *audio = _status[@"audio"];
 		NSDictionary *power = _status[@"power"];
 		NSArray *disks = [_status[@"disks"] isKindOfClass:[NSArray class]] ? _status[@"disks"] : @[];
 
@@ -428,45 +427,24 @@ static NSString *signalBars(NSInteger sig) {
 			[_menu addItem:[self infoItem:@"Wi-Fi: unavailable on host"]];
 		}
 
-		/* --- Host Audio Output --- */
-		[_menu addItem:[NSMenuItem separatorItem]];
-		[_menu addItem:[self headerItem:@"Host Audio Output"]];
-		NSString *audSel = [audio[@"selected"] isKindOfClass:[NSString class]] ? audio[@"selected"] : @"auto";
-		NSString *audAct = [audio[@"active"] isKindOfClass:[NSString class]] ? audio[@"active"] : @"idle";
-		NSArray *audDevs = [audio[@"devices"] isKindOfClass:[NSArray class]] ? audio[@"devices"] : @[];
-		for (NSDictionary *d in audDevs) {
-			NSString *did = d[@"id"];
-			NSString *dname = d[@"name"];
-			if (![did isKindOfClass:[NSString class]] || ![dname isKindOfClass:[NSString class]])
-				continue;
-			NSString *label = dname;
-			if ([did isEqualToString:@"auto"] && audAct.length > 0 &&
-			    ![audAct isEqualToString:@"idle"] && ![audAct isEqualToString:@"disabled"]) {
-				label = [NSString stringWithFormat:@"%@ [%@]", dname, audAct];
-			}
-			NSMenuItem *ai = [[NSMenuItem alloc] initWithTitle:label
-								    action:@selector(onSelectAudio:)
-							     keyEquivalent:@""];
-			ai.target = self;
-			ai.representedObject = did;
-			ai.state = [did isEqualToString:audSel] ? NSControlStateValueOn : NSControlStateValueOff;
-			ai.enabled = !_busy;
-			[_menu addItem:ai];
-		}
-
-		/* --- External USB Disks --- */
-		[_menu addItem:[NSMenuItem separatorItem]];
-		[_menu addItem:[self headerItem:@"External Disks"]];
-		if (disks.count == 0) {
-			[_menu addItem:[self infoItem:@"No external disks attached"]];
-		} else {
+		/* --- Attached External USB Disks (only shown when present; also native in Finder) --- */
+		if (disks.count > 0) {
+			[_menu addItem:[NSMenuItem separatorItem]];
+			[_menu addItem:[self headerItem:@"External Disks"]];
 			for (NSDictionary *dk in disks) {
 				NSNumber *slot = dk[@"slot"];
-				NSString *path = dk[@"path"] ?: @"disk";
+				NSString *path = [dk[@"path"] isKindOfClass:[NSString class]] ? dk[@"path"] : @"disk";
+				NSString *vendor = [dk[@"vendor"] isKindOfClass:[NSString class]] ? dk[@"vendor"] : @"";
+				NSString *model = [dk[@"model"] isKindOfClass:[NSString class]] ? dk[@"model"] : @"";
+				NSString *label = path;
+				if (vendor.length > 0 && model.length > 0)
+					label = [NSString stringWithFormat:@"%@ %@", vendor, model];
+				else if (model.length > 0)
+					label = model;
 				double gb = [dk[@"size_mb"] doubleValue] / 1024.0;
 				BOOL ro = [dk[@"ro"] boolValue];
-				NSString *t = [NSString stringWithFormat:@"Eject [%@] %@ (%.1f GB, %s)",
-					       slot, path, gb, ro ? "RO" : "RW"];
+				NSString *t = [NSString stringWithFormat:@"Eject %@ (%.1f GB, %s)",
+					       label, gb, ro ? "RO" : "RW"];
 				NSMenuItem *di = [[NSMenuItem alloc] initWithTitle:t
 									    action:@selector(onEjectDisk:)
 								     keyEquivalent:@""];
@@ -477,40 +455,50 @@ static NSString *signalBars(NSInteger sig) {
 			}
 		}
 
-		/* --- Host Hardware Telemetry --- */
+		/* --- Native macOS System Settings shortcuts (Audio & Network are natively integrated) --- */
 		[_menu addItem:[NSMenuItem separatorItem]];
-		[_menu addItem:[self headerItem:@"Host Hardware"]];
+		NSMenuItem *sndPref = [[NSMenuItem alloc] initWithTitle:@"Sound Settings…"
+								 action:@selector(onOpenSoundSettings:)
+							  keyEquivalent:@""];
+		sndPref.target = self;
+		[_menu addItem:sndPref];
+
+		NSMenuItem *netPref = [[NSMenuItem alloc] initWithTitle:@"Network Settings…"
+								 action:@selector(onOpenNetworkSettings:)
+							  keyEquivalent:@""];
+		netPref.target = self;
+		[_menu addItem:netPref];
+
+		/* --- Compact Host Telemetry (temperatures & fan also exposed natively via AppleSMC) --- */
+		[_menu addItem:[NSMenuItem separatorItem]];
+		[_menu addItem:[self headerItem:@"Host Status"]];
 		NSInteger cpuPct = [host[@"cpu_pct"] integerValue];
 		double load1 = [host[@"load1"] doubleValue];
-		NSString *cpuLine = (cpuPct >= 0)
-			? [NSString stringWithFormat:@"CPU: %ld%%   Load: %.2f", (long)cpuPct, load1]
-			: [NSString stringWithFormat:@"Load: %.2f", load1];
-		[_menu addItem:[self infoItem:cpuLine]];
-
 		double memUsed = [host[@"mem_used_mb"] doubleValue] / 1024.0;
 		double memTot = [host[@"mem_total_mb"] doubleValue] / 1024.0;
-		if (memTot > 0.0) {
-			[_menu addItem:[self infoItem:[NSString stringWithFormat:@"Host RAM: %.1f / %.1f GB",
-						       memUsed, memTot]]];
-		}
+		NSMutableString *hwLine = [NSMutableString string];
+		if (cpuPct >= 0)
+			[hwLine appendFormat:@"CPU %ld%%", (long)cpuPct];
+		else
+			[hwLine appendFormat:@"Load %.2f", load1];
+		if (memTot > 0.0)
+			[hwLine appendFormat:@"   RAM %.1f/%.1f GB", memUsed, memTot];
+		[_menu addItem:[self infoItem:hwLine]];
+
 		double cpuT = [host[@"cpu_temp_c"] doubleValue];
 		double gpuT = [host[@"gpu_temp_c"] doubleValue];
-		if (cpuT >= 0.0 || gpuT >= 0.0) {
-			NSMutableString *ts = [NSMutableString stringWithString:@"Temp:"];
-			if (cpuT >= 0.0) [ts appendFormat:@"  CPU %.1f°C", cpuT];
-			if (gpuT >= 0.0) [ts appendFormat:@"  GPU %.1f°C", gpuT];
+		NSInteger fan = [host[@"fan_rpm"] integerValue];
+		if (cpuT >= 0.0 || gpuT >= 0.0 || fan >= 0) {
+			NSMutableString *ts = [NSMutableString string];
+			if (cpuT >= 0.0) [ts appendFormat:@"CPU %.1f°C", cpuT];
+			if (gpuT >= 0.0) [ts appendFormat:@"%@GPU %.1f°C", ts.length ? @"   " : @"", gpuT];
+			if (fan >= 0) [ts appendFormat:@"%@Fan %ld RPM", ts.length ? @"   " : @"", (long)fan];
 			[_menu addItem:[self infoItem:ts]];
 		}
-		NSInteger fan = [host[@"fan_rpm"] integerValue];
-		if (fan >= 0) {
-			[_menu addItem:[self infoItem:[NSString stringWithFormat:@"Fan: %ld RPM", (long)fan]]];
-		}
 		if ([power[@"battery"] boolValue]) {
-			[_menu addItem:[self infoItem:[NSString stringWithFormat:@"Battery: %@%% (%s)",
+			[_menu addItem:[self infoItem:[NSString stringWithFormat:@"Battery %@%% (%s)",
 						       power[@"pct"],
 						       [power[@"charging"] boolValue] ? "Charging" : "Discharging"]]];
-		} else {
-			[_menu addItem:[self infoItem:[power[@"ac"] boolValue] ? @"Power: AC Adapter" : @"Power: Battery"]];
 		}
 
 		/* --- Host Actions --- */
@@ -732,25 +720,18 @@ static NSString *signalBars(NSInteger sig) {
 	});
 }
 
-- (void)onSelectAudio:(NSMenuItem *)sender {
-	NSString *devId = sender.representedObject;
-	if (![devId isKindOfClass:[NSString class]])
-		return;
-	_busy = YES;
-	_busyMessage = @"Switching host audio output…";
-	[self rebuildMenu];
-	dispatch_async(_rpcQueue, ^{
-		NSString *err = nil;
-		NSDictionary *rep = [self->_client callOp:@"audio_set"
-						   params:@{ @"device": devId }
-						timeoutMs:5000
-						    error:&err];
-		dispatch_async(dispatch_get_main_queue(), ^{
-			if (!rep && err)
-				[self showAlertTitle:@"Audio Switch Failed" message:err];
-			[self refreshStatusAndWifiRescan:NO];
-		});
-	});
+- (void)onOpenSoundSettings:(id)sender {
+	(void)sender;
+	NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Sound-Settings.extension"];
+	if (url)
+		[[NSWorkspace sharedWorkspace] openURL:url];
+}
+
+- (void)onOpenNetworkSettings:(id)sender {
+	(void)sender;
+	NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Network-Settings.extension"];
+	if (url)
+		[[NSWorkspace sharedWorkspace] openURL:url];
 }
 
 - (void)onEjectDisk:(NSMenuItem *)sender {

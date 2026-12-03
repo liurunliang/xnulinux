@@ -196,6 +196,8 @@ unsigned long copy_to_user(void *to, const void *from, unsigned long n);
 unsigned long copy_from_user(void *to, const void *from, unsigned long n);
 
 extern int host_irqs_off;
+extern u64 host_mono_ns;
+static inline u64 ktime_get_mono_fast_ns(void) { return host_mono_ns; }
 #define irqs_disabled() host_irqs_off
 static inline void local_irq_enable(void) { host_irqs_off = 0; }
 static inline void local_irq_disable(void) { host_irqs_off = 1; }

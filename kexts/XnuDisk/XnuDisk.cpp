@@ -29,6 +29,7 @@ uint64_t linux64_disk_size(void);
 long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
 long linux64_disk_sync(void);
 void linux64_disk_discard(uint64_t off, uint64_t len);
+long linux64_bus_op(struct linux64_bus_req *q);
 int linux64_bus_extdisk_state(uint32_t slot, struct linux64_bus_extdisk *out);
 long linux64_bus_extdisk_rw(uint32_t slot, int write, void *buf, unsigned long len, uint64_t off);
 long linux64_bus_extdisk_sync(uint32_t slot);
@@ -252,7 +253,7 @@ class XnuExtDisk : public IOBlockStorageDevice {
     bool fPresent = false;
     bool fReadOnly = false;
     uint32_t fGen = 0;
-    char fVendor[8] = "Apple", fProduct[32] = "xnulinux USB Disk", fRevision[8] = "1.0", fInfo[4] = "";
+    char fVendor[20] = "Apple", fProduct[36] = "xnulinux USB Disk", fRevision[8] = "1.0", fInfo[4] = "";
 
 public:
     bool start(IOService *provider) override;
@@ -350,7 +351,13 @@ bool XnuExtDisk::start(IOService *provider)
 
     struct linux64_bus_extdisk st;
     memset(&st, 0, sizeof(st));
-    if (linux64_bus_extdisk_state(fSlot, &st) <= 0 || !st.present || st.size < 8192)
+    struct linux64_bus_req req;
+    memset(&req, 0, sizeof(req));
+    req.op = LINUX64_BUS_OP_EXTDISK_STATE;
+    req.unit = fSlot;
+    req.buf = &st;
+    req.len = sizeof(st);
+    if (linux64_bus_op(&req) <= 0 || !st.present || st.size < 8192)
         return false;
 
     fLock = IOLockAlloc();
@@ -371,7 +378,16 @@ bool XnuExtDisk::start(IOService *provider)
     if (!fPresent)
         return false;
 
-    snprintf(fProduct, sizeof(fProduct), "xnulinux USB Disk %u", fSlot);
+    st.vendor[sizeof(st.vendor) - 1] = '\0';
+    st.model[sizeof(st.model) - 1] = '\0';
+    if (st.vendor[0])
+        snprintf(fVendor, sizeof(fVendor), "%s", st.vendor);
+    else
+        snprintf(fVendor, sizeof(fVendor), "Apple");
+    if (st.model[0])
+        snprintf(fProduct, sizeof(fProduct), "%s", st.model);
+    else
+        snprintf(fProduct, sizeof(fProduct), "xnulinux USB Disk %u", fSlot);
 
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);

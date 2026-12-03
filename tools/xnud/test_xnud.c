@@ -26,6 +26,8 @@
 #include <unistd.h>
 
 #include <drm/drm_mode.h>
+#include "../../fki-ko/fki_bus_uapi.h"
+#include "../hosted/xnu_audio_shm.h"
 #include "dmabuf_proto.h"
 #include "xnud.h"
 
@@ -641,6 +643,119 @@ static void test_hostctl_bridge(const char *root)
 	      strstr(resp, "\"disks\":[") != NULL);
 }
 
+static void test_system_integration(const char *tmp)
+{
+	printf("=== [8] Phase 3.1B Native System Integration (CoreAudio Catalog / SMC / Disk Names) ===\n");
+	char root[1024], p[1024];
+	fmt_path(root, sizeof(root), tmp, "sysint");
+	mkdir_p(root);
+
+	/* 8a. Multi-device CoreAudio catalog builder (Built-in + HDMI + USB headset + inputs) */
+	char pcm[1024], snd[1024], usb_target[1024], usb_link[1024];
+	fmt_path(pcm, sizeof(pcm), root, "asound_pcm");
+	fmt_path(snd, sizeof(snd), root, "sys_sound");
+	fmt_path(usb_target, sizeof(usb_target), root, "devices/pci0/usb1/1-2");
+	mkdir_p(usb_target);
+	fmt_path(p, sizeof(p), snd, "card0"); mkdir_p(p);
+	fmt_path(p, sizeof(p), snd, "card0/id"); write_file(p, "PCH\n");
+	fmt_path(p, sizeof(p), snd, "card2"); mkdir_p(p);
+	fmt_path(p, sizeof(p), snd, "card2/id"); write_file(p, "Headset\n");
+	fmt_path(usb_link, sizeof(usb_link), snd, "card2/device");
+	assert(symlink(usb_target, usb_link) == 0);
+
+	write_file(pcm,
+		   "00-00: ALC233 Analog : ALC233 Analog : playback 1 : capture 1\n"
+		   "00-03: HDMI 0 : HDMI 0 : playback 1\n"
+		   "00-07: DisplayPort 1 : DisplayPort 1 : playback 1\n"
+		   "02-00: USB Audio : USB Audio : playback 1 : capture 1\n");
+
+	struct xnu_audio_dev_entry outs[XNU_AUDIO_MAX_OUT_DEVS];
+	struct xnu_audio_dev_entry ins[XNU_AUDIO_MAX_IN_DEVS];
+	uint32_t nout = 0, nin = 0;
+	xnud_audio_build_catalog_from_paths(pcm, snd, XNUD_AUDIO_ALSA, "",
+					    outs, XNU_AUDIO_MAX_OUT_DEVS,
+					    ins, XNU_AUDIO_MAX_IN_DEVS,
+					    &nout, &nin);
+	CHECK("catalog enumerates 4 playback outputs and 2 capture inputs",
+	      nout == 4 && nin == 2);
+	CHECK("catalog classifies Built-in, HDMI, DisplayPort, and USB transports",
+	      outs[0].transport == XNU_AUDIO_TRANSPORT_BUILTIN &&
+	      outs[1].transport == XNU_AUDIO_TRANSPORT_HDMI &&
+	      outs[2].transport == XNU_AUDIO_TRANSPORT_DP &&
+	      outs[3].transport == XNU_AUDIO_TRANSPORT_USB);
+	CHECK("catalog marks USB headset as default output and default input",
+	      (outs[3].flags & XNU_AUDIO_DEV_FLAG_DEFAULT) != 0 &&
+	      (outs[0].flags & XNU_AUDIO_DEV_FLAG_DEFAULT) == 0 &&
+	      (ins[1].flags & XNU_AUDIO_DEV_FLAG_DEFAULT) != 0);
+	CHECK("catalog builds clean native display names",
+	      strcmp(outs[0].name, "ALC233 Analog") == 0 &&
+	      strcmp(outs[1].name, "HDMI 0") == 0 &&
+	      strstr(outs[3].name, "Headset") != NULL);
+
+	/* Explicit fixed_dev override moves DEFAULT flag to HDMI 0 */
+	xnud_audio_build_catalog_from_paths(pcm, snd, XNUD_AUDIO_ALSA, "plughw:0,3",
+					    outs, XNU_AUDIO_MAX_OUT_DEVS,
+					    ins, XNU_AUDIO_MAX_IN_DEVS,
+					    &nout, &nin);
+	CHECK("catalog honors explicit fixed_dev as default output",
+	      (outs[1].flags & XNU_AUDIO_DEV_FLAG_DEFAULT) != 0 &&
+	      (outs[3].flags & XNU_AUDIO_DEV_FLAG_DEFAULT) == 0);
+
+	/* Pulse backend exposes single output + input pair */
+	xnud_audio_build_catalog_from_paths(pcm, snd, XNUD_AUDIO_PULSE, "",
+					    outs, XNU_AUDIO_MAX_OUT_DEVS,
+					    ins, XNU_AUDIO_MAX_IN_DEVS,
+					    &nout, &nin);
+	CHECK("pulse backend catalog publishes 1 output + 1 input",
+	      nout == 1 && nin == 1 && strcmp(outs[0].id, "pulse") == 0 &&
+	      strcmp(ins[0].id, "pulse") == 0);
+
+	/* 8b. AppleSMC hwmon telemetry scanner */
+	char hw[1024];
+	fmt_path(hw, sizeof(hw), root, "hwmon");
+	mkdir_p(hw);
+	fmt_path(p, sizeof(p), hw, "hwmon0"); mkdir_p(p);
+	fmt_path(p, sizeof(p), hw, "hwmon0/name"); write_file(p, "acpitz\n");
+	fmt_path(p, sizeof(p), hw, "hwmon0/temp1_input"); write_file(p, "37000\n");
+	fmt_path(p, sizeof(p), hw, "hwmon1"); mkdir_p(p);
+	fmt_path(p, sizeof(p), hw, "hwmon1/name"); write_file(p, "pch_cannonlake\n");
+	fmt_path(p, sizeof(p), hw, "hwmon1/temp1_input"); write_file(p, "44500\n");
+	fmt_path(p, sizeof(p), hw, "hwmon2"); mkdir_p(p);
+	fmt_path(p, sizeof(p), hw, "hwmon2/name"); write_file(p, "coretemp\n");
+	fmt_path(p, sizeof(p), hw, "hwmon2/temp1_input"); write_file(p, "63250\n");
+	fmt_path(p, sizeof(p), hw, "hwmon3"); mkdir_p(p);
+	fmt_path(p, sizeof(p), hw, "hwmon3/name"); write_file(p, "amdgpu\n");
+	fmt_path(p, sizeof(p), hw, "hwmon3/temp1_input"); write_file(p, "55000\n");
+	fmt_path(p, sizeof(p), hw, "hwmon3/fan1_input"); write_file(p, "2300\n");
+	fmt_path(p, sizeof(p), hw, "hwmon3/fan1_min"); write_file(p, "900\n");
+	fmt_path(p, sizeof(p), hw, "hwmon3/fan1_max"); write_file(p, "4800\n");
+
+	struct fki_bus_uapi_telemetry smc_t;
+	xnud_power_scan_telemetry_path(hw, &smc_t);
+	CHECK("SMC telemetry picks coretemp CPU, pch ambient, amdgpu GPU, and fan RPM/range",
+	      (smc_t.valid_mask & (FKI_BUS_TELEM_VALID_CPU_TEMP | FKI_BUS_TELEM_VALID_GPU_TEMP |
+				   FKI_BUS_TELEM_VALID_AMB_TEMP | FKI_BUS_TELEM_VALID_FAN0)) ==
+	      (FKI_BUS_TELEM_VALID_CPU_TEMP | FKI_BUS_TELEM_VALID_GPU_TEMP |
+	       FKI_BUS_TELEM_VALID_AMB_TEMP | FKI_BUS_TELEM_VALID_FAN0) &&
+	      smc_t.cpu_temp_mc == 63250 && smc_t.gpu_temp_mc == 55000 &&
+	      smc_t.amb_temp_mc == 44500 && smc_t.fan_count == 1 &&
+	      smc_t.fan0_rpm == 2300 && smc_t.fan0_min_rpm == 900 && smc_t.fan0_max_rpm == 4800);
+
+	/* 8c. External USB disk sysfs vendor/model probe */
+	char blk[1024];
+	fmt_path(blk, sizeof(blk), root, "sys_block");
+	fmt_path(p, sizeof(p), blk, "sdc/device"); mkdir_p(p);
+	fmt_path(p, sizeof(p), blk, "sdc/device/vendor"); write_file(p, "  SanDisk   \n");
+	fmt_path(p, sizeof(p), blk, "sdc/device/model"); write_file(p, " Extreme   Pro  SSD \n");
+	char dv[16], dm[32];
+	xnud_storage_probe_name_paths(blk, "sdc", dv, sizeof(dv), dm, sizeof(dm));
+	CHECK("disk probe trims and collapses vendor/model whitespace",
+	      strcmp(dv, "SanDisk") == 0 && strcmp(dm, "Extreme Pro SSD") == 0);
+	xnud_storage_probe_name_paths(blk, "../etc", dv, sizeof(dv), dm, sizeof(dm));
+	CHECK("disk probe rejects path traversal devnames",
+	      dv[0] == '\0' && dm[0] == '\0');
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/test-xnud-XXXXXX";
@@ -654,6 +769,7 @@ int main(void)
 	test_power_scanner(tmp);
 	test_drm_dmabuf_and_multidisplay();
 	test_hostctl_bridge(tmp);
+	test_system_integration(tmp);
 
 	rm_rf(tmp);
 

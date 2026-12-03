@@ -28,9 +28,12 @@
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
+#include <linux64/linux64_abi.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+
+extern "C" long linux64_bus_op(struct linux64_bus_req *q);
 
 union IOACPIAddress {
   UInt64 addr64;
@@ -225,7 +228,7 @@ static XnuSmcKey gXnuSmcKeys[] = {
     {"OSK0", "ch8*", 32, kSmcKeyAttrRead, {0}},
     {"OSK1", "ch8*", 32, kSmcKeyAttrRead, {0}},
     {"LDKN", "ui8 ", 1, kSmcKeyAttrRead, {1}},
-    {"REV", "{rev", 2, kSmcKeyAttrRead, {0x01, 0x30}},
+    {"REV ", "{rev", 6, kSmcKeyAttrRead, {0x02, 0x41, 0x0f, 0x00, 0x00, 0x01}},
     {"RPlt", "ch8*", 8, kSmcKeyAttrRead, {'j', '2', '9', '3', 't', '6', '7', 'f'}},
     {"NATJ", "ui8 ", 1, kSmcKeyAttrRead | kSmcKeyAttrWrite, {0}},
     {"NATi", "ui8 ", 1, kSmcKeyAttrRead | kSmcKeyAttrWrite, {0}},
@@ -235,10 +238,125 @@ static XnuSmcKey gXnuSmcKeys[] = {
     {"MSSW", "ui8 ", 1, kSmcKeyAttrRead | kSmcKeyAttrWrite, {0}},
     {"FS! ", "ui16", 2, kSmcKeyAttrRead | kSmcKeyAttrWrite, {0}},
     {"FNum", "ui8 ", 1, kSmcKeyAttrRead, {0}},
+    {"F0Ac", "fpe2", 2, kSmcKeyAttrRead, {0x00, 0x00}},
+    {"F0Mn", "fpe2", 2, kSmcKeyAttrRead, {0x0f, 0xa0}},
+    {"F0Mx", "fpe2", 2, kSmcKeyAttrRead, {0x4e, 0x20}},
+    {"F0ID", "{fds", 16, kSmcKeyAttrRead, {0, 0, 0, 0, 'E', 'x', 'h', 'a', 'u', 's', 't', ' ', ' ', ' ', ' ', ' '}},
     {"TC0P", "sp78", 2, kSmcKeyAttrRead, {0x28, 0x00}},
+    {"TC0D", "sp78", 2, kSmcKeyAttrRead, {0x28, 0x00}},
+    {"TC0E", "sp78", 2, kSmcKeyAttrRead, {0x28, 0x00}},
+    {"TC0F", "sp78", 2, kSmcKeyAttrRead, {0x28, 0x00}},
+    {"TCXC", "sp78", 2, kSmcKeyAttrRead, {0x28, 0x00}},
     {"TG0P", "sp78", 2, kSmcKeyAttrRead, {0x28, 0x00}},
+    {"TG0D", "sp78", 2, kSmcKeyAttrRead, {0x28, 0x00}},
+    {"TG0F", "sp78", 2, kSmcKeyAttrRead, {0x28, 0x00}},
     {"TB0T", "sp78", 2, kSmcKeyAttrRead, {0x1e, 0x00}},
+    {"Ts0P", "sp78", 2, kSmcKeyAttrRead, {0x1e, 0x00}},
 };
+
+static inline void xnuSmcEncodeSp78(int32_t tempMc, uint8_t out[2])
+{
+  if (tempMc < -127000)
+    tempMc = -127000;
+  else if (tempMc > 127000)
+    tempMc = 127000;
+  int32_t fixed = (tempMc * 256) / 1000;
+  out[0] = static_cast<uint8_t>((fixed >> 8) & 0xff);
+  out[1] = static_cast<uint8_t>(fixed & 0xff);
+}
+
+static inline void xnuSmcEncodeFpe2(uint32_t rpm, uint8_t out[2])
+{
+  if (rpm > 16383U)
+    rpm = 16383U;
+  uint16_t raw = static_cast<uint16_t>(rpm << 2);
+  out[0] = static_cast<uint8_t>(raw >> 8);
+  out[1] = static_cast<uint8_t>(raw & 0xff);
+}
+
+static bool xnuSmcIsTelemetryKey(uint32_t key)
+{
+  switch (key) {
+    case 0x464e756dU:  // 'FNum'
+    case 0x46304163U:  // 'F0Ac'
+    case 0x46304d6eU:  // 'F0Mn'
+    case 0x46304d78U:  // 'F0Mx'
+    case 0x54433050U:  // 'TC0P'
+    case 0x54433044U:  // 'TC0D'
+    case 0x54433045U:  // 'TC0E'
+    case 0x54433046U:  // 'TC0F'
+    case 0x54435843U:  // 'TCXC'
+    case 0x54473050U:  // 'TG0P'
+    case 0x54473044U:  // 'TG0D'
+    case 0x54473046U:  // 'TG0F'
+    case 0x54423054U:  // 'TB0T'
+    case 0x54733050U:  // 'Ts0P'
+      return true;
+    default:
+      return false;
+  }
+}
+
+static void xnuSmcRefreshTelemetryKey(uint32_t key, uint8_t *dst, uint8_t size)
+{
+  struct linux64_bus_telemetry t;
+  memset(&t, 0, sizeof(t));
+  struct linux64_bus_req q;
+  memset(&q, 0, sizeof(q));
+  q.op = LINUX64_BUS_OP_TELEM_READ;
+  q.buf = &t;
+  q.len = sizeof(t);
+  if (linux64_bus_op(&q) != 0 || t.generation == 0)
+    return;
+
+  switch (key) {
+    case 0x464e756dU:  // 'FNum'
+      if (size >= 1)
+        dst[0] = static_cast<uint8_t>(t.fan_count > 2U ? 2U : t.fan_count);
+      break;
+    case 0x46304163U:  // 'F0Ac'
+      if (size >= 2 && (t.valid_mask & LINUX64_TELEM_VALID_FAN0))
+        xnuSmcEncodeFpe2(t.fan0_rpm, dst);
+      break;
+    case 0x46304d6eU:  // 'F0Mn'
+      if (size >= 2 && (t.valid_mask & LINUX64_TELEM_VALID_FAN0))
+        xnuSmcEncodeFpe2(t.fan0_min_rpm ? t.fan0_min_rpm : 1000U, dst);
+      break;
+    case 0x46304d78U:  // 'F0Mx'
+      if (size >= 2 && (t.valid_mask & LINUX64_TELEM_VALID_FAN0))
+        xnuSmcEncodeFpe2(t.fan0_max_rpm ? t.fan0_max_rpm : 5000U, dst);
+      break;
+    case 0x54433050U:  // 'TC0P'
+    case 0x54433044U:  // 'TC0D'
+    case 0x54433045U:  // 'TC0E'
+    case 0x54433046U:  // 'TC0F'
+    case 0x54435843U:  // 'TCXC'
+      if (size >= 2 && (t.valid_mask & LINUX64_TELEM_VALID_CPU_TEMP))
+        xnuSmcEncodeSp78(t.cpu_temp_mc, dst);
+      break;
+    case 0x54473050U:  // 'TG0P'
+    case 0x54473044U:  // 'TG0D'
+    case 0x54473046U:  // 'TG0F'
+      if (size >= 2) {
+        if (t.valid_mask & LINUX64_TELEM_VALID_GPU_TEMP)
+          xnuSmcEncodeSp78(t.gpu_temp_mc, dst);
+        else if (t.valid_mask & LINUX64_TELEM_VALID_CPU_TEMP)
+          xnuSmcEncodeSp78(t.cpu_temp_mc, dst);
+      }
+      break;
+    case 0x54423054U:  // 'TB0T'
+    case 0x54733050U:  // 'Ts0P'
+      if (size >= 2) {
+        if (t.valid_mask & LINUX64_TELEM_VALID_AMB_TEMP)
+          xnuSmcEncodeSp78(t.amb_temp_mc, dst);
+        else if (t.valid_mask & LINUX64_TELEM_VALID_CPU_TEMP)
+          xnuSmcEncodeSp78(t.cpu_temp_mc, dst);
+      }
+      break;
+    default:
+      break;
+  }
+}
 
 static const size_t kXnuSmcKeyCount = sizeof(gXnuSmcKeys) / sizeof(gXnuSmcKeys[0]);
 
@@ -538,6 +656,8 @@ void XnuSmcDevice::smcLoadValue()
     fResult = kSmcResultSizeMismatch;
   } else {
     memcpy(fOut, gXnuSmcKeys[index].value, fSize);
+    if (fEmulated && xnuSmcIsTelemetryKey(fKey))
+      xnuSmcRefreshTelemetryKey(fKey, fOut, fSize);
     fOutLen = fSize;
     fResult = kSmcResultSuccess;
   }
@@ -571,8 +691,9 @@ void XnuSmcDevice::smcLoadKeyInfo()
     fResult = kSmcResultNotFound;
     return;
   }
-  memcpy(fOut, gXnuSmcKeys[index].type, 4);
-  fOut[4] = gXnuSmcKeys[index].size;
+  // AppleSMC v1 PMIO GetKeyInfo (0x13) wire layout: [size, type[0..3], attr].
+  fOut[0] = gXnuSmcKeys[index].size;
+  memcpy(fOut + 1, gXnuSmcKeys[index].type, 4);
   fOut[5] = gXnuSmcKeys[index].attr;
   fResult = kSmcResultSuccess;
 }

@@ -27,6 +27,7 @@
 #define FKI_BUS_HOST_EV_BACKLIGHT (1U << 0)
 #define FKI_BUS_HOST_EV_EXTDISK   (1U << 1)
 #define FKI_BUS_HOST_EV_DISPLAY   (1U << 2)
+#define FKI_BUS_HOST_EV_TELEM     (1U << 3)
 
 /* SHM slot flags. */
 #define FKI_SHM_FLAG_ACTIVE       (1U << 0)
@@ -114,6 +115,8 @@ struct fki_bus_uapi_extdisk_attach {
 	__u32 reserved;
 	__u64 size;      /* out */
 	char path[FKI_BUS_PATH_MAX];
+	char vendor[16]; /* optional host-probed vendor string */
+	char model[32];  /* optional host-probed product/model string */
 };
 
 struct fki_bus_uapi_extdisk_status {
@@ -125,6 +128,8 @@ struct fki_bus_uapi_extdisk_status {
 	__u32 reserved;
 	__u64 size;      /* out */
 	char path[FKI_BUS_PATH_MAX];
+	char vendor[16]; /* out */
+	char model[32];  /* out */
 };
 
 struct fki_bus_uapi_shm_info {
@@ -172,6 +177,25 @@ struct fki_bus_uapi_display_present {
 	__u64 seq[FKI_BUS_UAPI_DISPLAYS];
 };
 
+#define FKI_BUS_TELEM_VALID_CPU_TEMP (1U << 0)
+#define FKI_BUS_TELEM_VALID_GPU_TEMP (1U << 1)
+#define FKI_BUS_TELEM_VALID_AMB_TEMP (1U << 2)
+#define FKI_BUS_TELEM_VALID_FAN0     (1U << 3)
+#define FKI_BUS_TELEM_VALID_FAN1     (1U << 4)
+
+struct fki_bus_uapi_telemetry {
+	__u32 valid_mask;
+	__s32 cpu_temp_mc;
+	__s32 gpu_temp_mc;
+	__s32 amb_temp_mc;
+	__u32 fan_count;
+	__u32 fan0_rpm;
+	__u32 fan0_min_rpm;
+	__u32 fan0_max_rpm;
+	__u32 fan1_rpm;
+	__u32 generation;
+};
+
 #define FKI_BUS_GET_INFO             _IOR('B', 1, struct fki_bus_uapi_info)
 #define FKI_BUS_DEV_LIST             _IOWR('B', 2, struct fki_bus_uapi_dev_list)
 #define FKI_BUS_DEV_SET              _IOW('B', 3, struct fki_bus_uapi_dev)
@@ -187,5 +211,7 @@ struct fki_bus_uapi_display_present {
 #define FKI_BUS_DISPLAY_SET          _IOW('B', 13, struct fki_bus_uapi_display)
 #define FKI_BUS_DMABUF_STATE         _IOW('B', 14, struct fki_bus_uapi_dmabuf_state)
 #define FKI_BUS_DISPLAY_TAKE_PRESENT _IOR('B', 15, struct fki_bus_uapi_display_present)
+#define FKI_BUS_AUDIO_NOTIFY         _IO('B', 16)
+#define FKI_BUS_TELEM_SET            _IOW('B', 17, struct fki_bus_uapi_telemetry)
 
 #endif /* _FKI_BUS_UAPI_H */

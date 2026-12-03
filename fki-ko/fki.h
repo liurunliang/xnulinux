@@ -310,8 +310,10 @@ unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long 
 #define FKI_EVENT_EXTDISK  (1U << 19)
 #define FKI_EVENT_NET      (1U << 20)
 #define FKI_EVENT_DISPLAY  (1U << 21)
+#define FKI_EVENT_AUDIO    (1U << 22)
 #define FKI_EVENT_BUS_MASK (FKI_EVENT_BUS | FKI_EVENT_INPUT | FKI_EVENT_POWER | \
-			    FKI_EVENT_EXTDISK | FKI_EVENT_NET | FKI_EVENT_DISPLAY)
+			    FKI_EVENT_EXTDISK | FKI_EVENT_NET | FKI_EVENT_DISPLAY | \
+			    FKI_EVENT_AUDIO)
 unsigned int fki_events(void);
 /*
  * Unified shared-memory slots (fki_shm): register physically contiguous ranges inside the foreign kernel's carve-out
@@ -402,6 +404,27 @@ struct fki_bus_extdisk {
 	fki_u32 generation;
 	fki_u32 readonly;
 	fki_u32 reserved;
+	char vendor[16];
+	char model[32];
+};
+
+#define FKI_TELEM_VALID_CPU_TEMP (1U << 0)
+#define FKI_TELEM_VALID_GPU_TEMP (1U << 1)
+#define FKI_TELEM_VALID_AMB_TEMP (1U << 2)
+#define FKI_TELEM_VALID_FAN0     (1U << 3)
+#define FKI_TELEM_VALID_FAN1     (1U << 4)
+
+struct fki_bus_telemetry {
+	fki_u32 valid_mask;
+	fki_s32 cpu_temp_mc;
+	fki_s32 gpu_temp_mc;
+	fki_s32 amb_temp_mc;
+	fki_u32 fan_count;
+	fki_u32 fan0_rpm;
+	fki_u32 fan0_min_rpm;
+	fki_u32 fan0_max_rpm;
+	fki_u32 fan1_rpm;
+	fki_u32 generation;
 };
 
 #define FKI_DISPLAY_FLAG_BUILTIN (1U << 0)
@@ -438,6 +461,7 @@ enum fki_bus_op_code {
 	FKI_BUS_OP_DISPLAY_PRESENT = 13, /* unit = 0..3, arg0 = (w<<32)|h, arg1 = ((u64)surf_id<<32)|stride; ret = 1(dmabuf)/0(shm)/-errno */
 	FKI_BUS_OP_SHM_REGISTER    = 14, /* handled by xnu.ko: unit = FB1..3, arg0 = gpa, arg1 = size, buf = u64 meta[2] */
 	FKI_BUS_OP_SHM_UNREGISTER  = 15, /* handled by xnu.ko: unit = FB1..3 */
+	FKI_BUS_OP_TELEM_READ      = 16, /* buf = fki_bus_telemetry, len = sizeof; ret = 0 or -errno */
 };
 
 struct fki_bus_req {

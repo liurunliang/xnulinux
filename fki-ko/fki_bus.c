@@ -26,6 +26,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
@@ -37,6 +38,10 @@ static u32 bus_table_gen = 1;
 
 static struct fki_bus_power bus_power;
 static struct fki_bus_backlight bus_backlight;
+static struct fki_bus_telemetry bus_telem;
+static u64 bus_telem_last_ns;
+static u64 bus_telem_req_ns;
+#define BUS_TELEM_STALE_NS 2000000000ULL /* on-demand refresh throttle: 2 seconds */
 static u32 bus_bl_req_pending;
 static u32 bus_bl_req_val;
 static u32 bus_bl_req_max;
@@ -275,6 +280,8 @@ struct bus_extdisk_slot {
 	u32 ejected;
 	int active_io;
 	char path[FKI_BUS_PATH_MAX];
+	char vendor[16];
+	char model[32];
 };
 
 static DEFINE_MUTEX(extdisk_op_mtx);
@@ -318,6 +325,8 @@ static int extdisk_detach_slot_locked(u32 slot, int by_guest)
 	s->generation++;
 	gen = s->generation;
 	s->path[0] = '\0';
+	s->vendor[0] = '\0';
+	s->model[0] = '\0';
 	spin_unlock_irqrestore(&extdisk_lock, flags);
 
 	wait_event(extdisk_io_wq, READ_ONCE(s->active_io) == 0);
@@ -397,6 +406,10 @@ static int extdisk_attach_slot(struct fki_bus_uapi_extdisk_attach *req)
 	extdisks[slot].generation++;
 	gen = extdisks[slot].generation;
 	strscpy(extdisks[slot].path, req->path, sizeof(extdisks[slot].path));
+	req->vendor[sizeof(req->vendor) - 1] = '\0';
+	req->model[sizeof(req->model) - 1] = '\0';
+	strscpy(extdisks[slot].vendor, req->vendor, sizeof(extdisks[slot].vendor));
+	strscpy(extdisks[slot].model, req->model, sizeof(extdisks[slot].model));
 	spin_unlock_irqrestore(&extdisk_lock, flags);
 
 	extdisk_publish_slot(slot, 1U, ro, sz, gen);
@@ -604,6 +617,7 @@ long fki_bus_op(struct fki_bus_req *req)
 		bus_bl_req_pending = 0;
 		bus_host_events = 0;
 		bus_disp_present_mask = 0;
+		bus_telem_req_ns = 0;
 		memset(bus_dmabufs, 0, sizeof(bus_dmabufs));
 		memset(bus_disp_present, 0, sizeof(bus_disp_present));
 		raw_spin_unlock_irqrestore(&bus_lock, flags);
@@ -694,7 +708,9 @@ long fki_bus_op(struct fki_bus_req *req)
 		struct fki_bus_extdisk *dst = req->buf;
 		struct bus_extdisk_slot *s;
 
-		if (req->unit >= FKI_EXTDISK_SLOTS || !dst || req->len < sizeof(*dst)) {
+		/* Accept both legacy 24-byte callers and full 72-byte callers with vendor/model. */
+		if (req->unit >= FKI_EXTDISK_SLOTS || !dst ||
+		    req->len < offsetof(struct fki_bus_extdisk, vendor)) {
 			req->result = -EINVAL;
 			return -EINVAL;
 		}
@@ -705,6 +721,14 @@ long fki_bus_op(struct fki_bus_req *req)
 		dst->generation = s->generation;
 		dst->readonly = s->readonly;
 		dst->reserved = 0;
+		if (req->len >= sizeof(*dst)) {
+			memset(dst->vendor, 0, sizeof(dst->vendor));
+			memset(dst->model, 0, sizeof(dst->model));
+			if (s->present) {
+				strscpy(dst->vendor, s->vendor, sizeof(dst->vendor));
+				strscpy(dst->model, s->model, sizeof(dst->model));
+			}
+		}
 		spin_unlock_irqrestore(&extdisk_lock, flags);
 		req->result = dst->present ? 1 : 0;
 		return (long)req->result;
@@ -834,6 +858,30 @@ long fki_bus_op(struct fki_bus_req *req)
 			bus_wake_host(FKI_BUS_HOST_EV_DISPLAY);
 		req->result = direct;
 		return direct;
+	}
+
+	case FKI_BUS_OP_TELEM_READ: {
+		struct fki_bus_telemetry *dst = req->buf;
+		u64 now_ns;
+		int need_refresh = 0;
+
+		if (!dst || req->len < sizeof(*dst)) {
+			req->result = -EINVAL;
+			return -EINVAL;
+		}
+		now_ns = ktime_get_mono_fast_ns();
+		raw_spin_lock_irqsave(&bus_lock, flags);
+		*dst = bus_telem;
+		if ((!bus_telem.generation || (now_ns - bus_telem_last_ns) >= BUS_TELEM_STALE_NS) &&
+		    (!bus_telem_req_ns || (now_ns - bus_telem_req_ns) >= BUS_TELEM_STALE_NS)) {
+			bus_telem_req_ns = now_ns ? now_ns : 1ULL;
+			need_refresh = 1;
+		}
+		raw_spin_unlock_irqrestore(&bus_lock, flags);
+		if (need_refresh)
+			bus_wake_host(FKI_BUS_HOST_EV_TELEM);
+		req->result = 0;
+		return 0;
 	}
 
 	default:
@@ -1114,6 +1162,8 @@ static long bus_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		st->ejected = s->ejected;
 		st->size = s->size;
 		strscpy(st->path, s->path, sizeof(st->path));
+		strscpy(st->vendor, s->vendor, sizeof(st->vendor));
+		strscpy(st->model, s->model, sizeof(st->model));
 		spin_unlock_irqrestore(&extdisk_lock, flags);
 		ret = copy_to_user((void __user *)arg, st, sizeof(*st)) ? -EFAULT : 0;
 		kfree(st);
@@ -1268,6 +1318,35 @@ static long bus_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		bus_host_events &= ~FKI_BUS_HOST_EV_DISPLAY;
 		raw_spin_unlock_irqrestore(&bus_lock, flags);
 		return copy_to_user((void __user *)arg, &out, sizeof(out)) ? -EFAULT : 0;
+	}
+
+	case FKI_BUS_AUDIO_NOTIFY:
+		fki_event_raise(FKI_EVENT_AUDIO);
+		return 0;
+
+	case FKI_BUS_TELEM_SET: {
+		struct fki_bus_uapi_telemetry t;
+		u64 now_ns;
+
+		if (copy_from_user(&t, (void __user *)arg, sizeof(t)))
+			return -EFAULT;
+		now_ns = ktime_get_mono_fast_ns();
+		raw_spin_lock_irqsave(&bus_lock, flags);
+		bus_telem.valid_mask = t.valid_mask;
+		bus_telem.cpu_temp_mc = t.cpu_temp_mc;
+		bus_telem.gpu_temp_mc = t.gpu_temp_mc;
+		bus_telem.amb_temp_mc = t.amb_temp_mc;
+		bus_telem.fan_count = t.fan_count;
+		bus_telem.fan0_rpm = t.fan0_rpm;
+		bus_telem.fan0_min_rpm = t.fan0_min_rpm;
+		bus_telem.fan0_max_rpm = t.fan0_max_rpm;
+		bus_telem.fan1_rpm = t.fan1_rpm;
+		bus_telem.generation++;
+		bus_telem_last_ns = now_ns ? now_ns : 1ULL;
+		bus_telem_req_ns = 0;
+		bus_host_events &= ~FKI_BUS_HOST_EV_TELEM;
+		raw_spin_unlock_irqrestore(&bus_lock, flags);
+		return 0;
 	}
 
 	default:

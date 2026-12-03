@@ -720,6 +720,8 @@ int main(int argc, char **argv)
 						xnud_storage_on_bus_event(storage);
 					if (binfo.host_events & FKI_BUS_HOST_EV_DISPLAY)
 						xnud_drm_on_bus_event(drm);
+					if (binfo.host_events & FKI_BUS_HOST_EV_TELEM)
+						xnud_power_push_telemetry(power);
 				}
 				break;
 			}

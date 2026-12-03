@@ -1112,6 +1112,8 @@ void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
 
 		struct xnud_power_snapshot pwr;
 		xnud_power_get_snapshot(hc ? hc->power : NULL, &pwr);
+		if (hc && hc->power)
+			xnud_power_push_telemetry(hc->power);
 
 		bool can_grub = has_executable("grub-reboot");
 		bool can_rescue = hc ? hc->can_rescue : false;
@@ -1157,6 +1159,10 @@ void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
 			       (unsigned long long)disks[i].size_mb,
 			       disks[i].readonly ? "true" : "false");
 			jb_str(&jb, disks[i].path);
+			jb_raw(&jb, ",\"vendor\":");
+			jb_str(&jb, disks[i].vendor);
+			jb_raw(&jb, ",\"model\":");
+			jb_str(&jb, disks[i].model);
 			jb_ch(&jb, '}');
 		}
 		jb_fmt(&jb, "],\"power\":{\"ac\":%s,\"battery\":%s,\"pct\":%d,\"charging\":%s},"

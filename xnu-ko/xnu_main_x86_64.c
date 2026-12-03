@@ -148,12 +148,13 @@ _Static_assert(sizeof(struct fki_bus_req) == sizeof(struct linux64_bus_req) &&
 	       sizeof(struct fki_bus_power) == sizeof(struct linux64_bus_power) &&
 	       sizeof(struct fki_bus_backlight) == sizeof(struct linux64_bus_backlight) &&
 	       sizeof(struct fki_bus_extdisk) == sizeof(struct linux64_bus_extdisk) &&
+	       sizeof(struct fki_bus_telemetry) == sizeof(struct linux64_bus_telemetry) &&
 	       sizeof(struct fki_bus_display) == sizeof(struct linux64_bus_display) &&
-	       (int)FKI_BUS_OP_SHM_UNREGISTER == (int)LINUX64_BUS_OP_SHM_UNREGISTER,
+	       (int)FKI_BUS_OP_TELEM_READ == (int)LINUX64_BUS_OP_TELEM_READ,
 	       "fki bus ABI must match linux64_abi.h");
 
 #define ACCT_N 64
-#define ACCT_BUS_OPS 16
+#define ACCT_BUS_OPS 17
 static unsigned long acct_ticks_slot[LINUX64_CPU_SLOTS][ACCT_N];
 static unsigned long acct_calls_slot[LINUX64_CPU_SLOTS][ACCT_N];
 static unsigned long acct_bus_slot[LINUX64_CPU_SLOTS][ACCT_BUS_OPS];
@@ -667,7 +668,7 @@ static int perf_fn(void *arg)
 			static const char *const bnames[ACCT_BUS_OPS] = {
 				"rst", "tbl", "in", "pwr", "blg", "bls",
 				"xst", "xrw", "xsy", "xej", "xds", "shm",
-				"b12", "b13", "b14", "b15"
+				"dgt", "dpr", "srg", "sun", "tlm"
 			};
 			unsigned long bdelta[ACCT_BUS_OPS];
 			for (unsigned op = 0; op < ACCT_BUS_OPS; op++) {
