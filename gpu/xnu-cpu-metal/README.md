@@ -55,3 +55,6 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler
   addresses read at a run-time index. `patches/metal2vulkan/0008` keeps the two members' addresses apart there (each
   access is at its member's offset modulo the element's size), so a texture is still one of the textures.
+- Mesa ANV's native `ShaderFloat16` path on Intel Gen9/Gen9.5 iGPUs (Skylake through Comet Lake, e.g. UHD 620) and
+  pre-Mesa-26 ANV produces NaN/saturated pixel speckles in macOS 26 Tahoe Liquid Glass and IconServices shaders;
+  `patches/metal2vulkan/0009` withholds `ShaderFloat16`/`ShaderFmaFloat16` there so `half` math lowers via `f32`.

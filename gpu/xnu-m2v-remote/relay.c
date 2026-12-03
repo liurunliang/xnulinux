@@ -15,6 +15,8 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,15 +27,207 @@
 #include <unistd.h>
 #include "xnudrm_proto.h"
 #define MAX_CLIENTS 1024
-static int clients[MAX_CLIENTS];	// socket + 1
+enum { CONNECT_MS = 1000, RETRY_MS = 3000, MAX_WAIT_US = 250 };
+enum { MAX_TX_QUEUE = 256 << 20, TX_PACE_BYTES = 16 << 20, TX_PACE_MS = 20, TX_SHRINK_CAP = 4 << 20 };
+
+struct client {
+    int fd;
+    bool active;
+    bool closing;
+    bool dead;
+    uint8_t *q;
+    size_t q_head;
+    size_t q_len;
+    size_t q_cap;
+};
+
+static struct client clients[MAX_CLIENTS];
+static pthread_mutex_t tx_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tx_cv;
+static int tx_wake[2] = { -1, -1 };
 static const char *host, *port, *unix_path;
 static char target_desc[256];
 static int verbose;
 // A connection to the renderer, or -errno. The hosted CPU that opens a Metal device waits in its host call for this, and
 // every other host call behind it: at most CONNECT_MS, and after a failure the next tries within RETRY_MS fail at once.
-enum { CONNECT_MS = 1000, RETRY_MS = 3000, MAX_WAIT_US = 250 };
 static struct addrinfo *renderer;
 static struct sockaddr_un unix_addr;
+
+static void wake_tx(void) {
+    uint8_t b = 1;
+    ssize_t r = write(tx_wake[1], &b, 1);
+    (void)r;
+}
+
+static void client_reap_locked(struct client *c) {
+    if (c->fd >= 0) close(c->fd);
+    free(c->q);
+    c->fd = -1;
+    c->q = NULL;
+    c->q_head = c->q_len = c->q_cap = 0;
+    c->active = false;
+    c->closing = false;
+    c->dead = false;
+}
+
+/*
+ * Drain queued outbound bytes asynchronously so /dev/xnu-hostcall never blocks
+ * an XNU CPU on a full renderer socket buffer (which would starve XNU IPIs and
+ * trigger a pmap TLB flush timeout panic when a Vulkan driver compiles a slow
+ * shader). Only this thread closes reaped client fds, so the hostcall thread
+ * can safely recv()/ppoll() on active non-closing fds without races.
+ */
+static void *tx_pump(void *unused) {
+    (void)unused;
+    struct pollfd pfds[1 + MAX_CLIENTS];
+    int slot_map[1 + MAX_CLIENTS];
+    for (;;) {
+        nfds_t nfds = 0;
+        pfds[nfds++] = (struct pollfd){ .fd = tx_wake[0], .events = POLLIN };
+        pthread_mutex_lock(&tx_mu);
+        for (int i = 1; i < MAX_CLIENTS; i++) {
+            struct client *c = &clients[i];
+            if (!c->active) continue;
+            if (c->closing) {
+                client_reap_locked(c);
+                continue;
+            }
+            if (c->q_len > 0 && !c->dead && c->fd >= 0) {
+                slot_map[nfds] = i;
+                pfds[nfds++] = (struct pollfd){ .fd = c->fd, .events = POLLOUT };
+            }
+        }
+        pthread_mutex_unlock(&tx_mu);
+
+        int pr = poll(pfds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfds[0].revents & POLLIN) {
+            uint8_t drain[64];
+            while (read(tx_wake[0], drain, sizeof drain) > 0) {}
+        }
+        pthread_mutex_lock(&tx_mu);
+        bool drained_any = false;
+        for (nfds_t k = 1; k < nfds; k++) {
+            if (!pfds[k].revents) continue;
+            struct client *c = &clients[slot_map[k]];
+            if (!c->active) continue;
+            if (c->closing) {
+                client_reap_locked(c);
+                continue;
+            }
+            if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                c->dead = true;
+                free(c->q); c->q = NULL; c->q_head = c->q_len = c->q_cap = 0;
+                drained_any = true;
+                continue;
+            }
+            while (c->q_len > 0) {
+                ssize_t w = send(c->fd, c->q + c->q_head, c->q_len, MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (w > 0) {
+                    c->q_head += (size_t)w;
+                    c->q_len -= (size_t)w;
+                    drained_any = true;
+                } else if (w < 0 && errno == EINTR) {
+                    continue;
+                } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                } else {
+                    c->dead = true;
+                    free(c->q); c->q = NULL; c->q_head = c->q_len = c->q_cap = 0;
+                    drained_any = true;
+                    break;
+                }
+            }
+            if (c->q_len == 0) {
+                c->q_head = 0;
+                if (c->q_cap > TX_SHRINK_CAP) {
+                    free(c->q); c->q = NULL; c->q_cap = 0;
+                }
+            }
+        }
+        if (drained_any) pthread_cond_broadcast(&tx_cv);
+        pthread_mutex_unlock(&tx_mu);
+    }
+    return NULL;
+}
+
+static int client_send(uint32_t cid, const uint8_t *p, size_t left) {
+    int st = 0;
+    bool need_wake = false;
+    pthread_mutex_lock(&tx_mu);
+    struct client *c = (cid > 0 && cid < MAX_CLIENTS) ? &clients[cid] : NULL;
+    if (!c || !c->active || c->closing || c->fd < 0) {
+        st = -EBADF;
+    } else if (c->dead) {
+        st = -EPIPE;
+    } else {
+        if (c->q_len == 0) {
+            while (left > 0) {
+                ssize_t w = send(c->fd, p, left, MSG_DONTWAIT | MSG_NOSIGNAL);
+                if (w > 0) { p += w; left -= (size_t)w; continue; }
+                if (w < 0 && errno == EINTR) continue;
+                if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                c->dead = true;
+                st = -EPIPE;
+                break;
+            }
+        }
+        if (!st && left > 0) {
+            /* Gentle bounded backpressure (at most TX_PACE_MS = 20 ms, ~800x below
+             * XNU's TLB flush IPI timeout) so a fast producer on a slow link paces
+             * itself without ever stalling the calling XNU CPU. */
+            if (c->q_len >= TX_PACE_BYTES) {
+                struct timespec dl;
+                clock_gettime(CLOCK_MONOTONIC, &dl);
+                dl.tv_nsec += (long)TX_PACE_MS * 1000000L;
+                if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+                while (c->active && !c->closing && !c->dead && c->q_len >= TX_PACE_BYTES) {
+                    if (pthread_cond_timedwait(&tx_cv, &tx_mu, &dl) == ETIMEDOUT) break;
+                }
+            }
+            if (!c->active || c->closing) {
+                st = -EBADF;
+            } else if (c->dead) {
+                st = -EPIPE;
+            } else if (left > MAX_TX_QUEUE || c->q_len > MAX_TX_QUEUE - left) {
+                fprintf(stderr, "xm2v-relay: client %u outbound queue exceeded %u MiB; disconnecting\n",
+                        cid, (unsigned)(MAX_TX_QUEUE >> 20));
+                c->dead = true;
+                free(c->q); c->q = NULL; c->q_head = c->q_len = c->q_cap = 0;
+                st = -EPIPE;
+            } else {
+                if (c->q_head > 0 && c->q_head + c->q_len + left > c->q_cap) {
+                    if (c->q_len > 0) memmove(c->q, c->q + c->q_head, c->q_len);
+                    c->q_head = 0;
+                }
+                if (c->q_head + c->q_len + left > c->q_cap) {
+                    size_t ncap = c->q_cap ? c->q_cap : (256 << 10);
+                    while (ncap < c->q_head + c->q_len + left) ncap *= 2;
+                    uint8_t *nq = realloc(c->q, ncap);
+                    if (!nq) {
+                        c->dead = true;
+                        st = -ENOMEM;
+                    } else {
+                        c->q = nq;
+                        c->q_cap = ncap;
+                    }
+                }
+                if (!st) {
+                    memcpy(c->q + c->q_head + c->q_len, p, left);
+                    c->q_len += left;
+                    need_wake = true;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&tx_mu);
+    if (need_wake) wake_tx();
+    return st;
+}
+
 static int dial(void) {
     static struct timespec failed; static int failure;
     struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
@@ -51,12 +245,12 @@ static int dial(void) {
     }
     if (e) { close(fd); failure = -e; failed = now; return -e; }
     failure = 0;
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
     if (!unix_path) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
     return fd;
 }
 int main(int argc, char **argv) {
+    for (int i = 0; i < MAX_CLIENTS; i++) clients[i].fd = -1;
     if (argc >= 2 && strncmp(argv[1], "unix:", 5) == 0) {
         unix_path = argv[1] + 5;
         verbose = argc > 2 && strcmp(argv[2], "-v") == 0;
@@ -80,6 +274,15 @@ int main(int argc, char **argv) {
     int probe = dial();	// before any hosted system waits on it
     if (probe < 0) { fprintf(stderr, "xm2v-relay: renderer %s: %s\n", target_desc, strerror(-probe)); return 1; }
     close(probe);
+    if (pipe2(tx_wake, O_NONBLOCK | O_CLOEXEC) < 0) { perror("pipe2"); return 1; }
+    pthread_condattr_t cva;
+    pthread_condattr_init(&cva);
+    pthread_condattr_setclock(&cva, CLOCK_MONOTONIC);
+    pthread_cond_init(&tx_cv, &cva);
+    pthread_condattr_destroy(&cva);
+    pthread_t tx_thr;
+    if (pthread_create(&tx_thr, NULL, tx_pump, NULL) != 0) { perror("pthread_create"); return 1; }
+    pthread_detach(tx_thr);
     int hc = open("/dev/xnu-hostcall", O_RDWR | O_CLOEXEC);
     if (hc < 0) { perror("/dev/xnu-hostcall"); return 1; }
     size_t cap = 8 + XNUDRM_MAX_MSG + sizeof(struct xnudrm_hdr);
@@ -99,34 +302,57 @@ int main(int argc, char **argv) {
             continue;
         }
         *rh = *h; rh->payload_len = 0;
-        int fd = h->client && h->client < MAX_CLIENTS ? clients[h->client] - 1 : -1;
         switch (h->op) {
         case XNUDRM_OPEN: {
-            int c;
             if (h->arg0 != XNUDRM_VERSION) { st = -EPROTO; break; }
-            for (c = 1; c < MAX_CLIENTS && clients[c]; c++) ;
-            if (c == MAX_CLIENTS) { st = -EMFILE; break; }
             int s = dial();
             if (s < 0) { st = s; fprintf(stderr, "xm2v-relay: renderer %s: %s\n", target_desc, strerror(-s)); break; }
-            clients[c] = s + 1; rh->client = c;
+            int c;
+            pthread_mutex_lock(&tx_mu);
+            for (c = 1; c < MAX_CLIENTS && clients[c].active; c++) ;
+            if (c == MAX_CLIENTS) {
+                pthread_mutex_unlock(&tx_mu);
+                close(s);
+                st = -EMFILE;
+                break;
+            }
+            clients[c] = (struct client){ .fd = s, .active = true };
+            pthread_mutex_unlock(&tx_mu);
+            rh->client = c;
             if (verbose) fprintf(stderr, "open: client %d\n", c);
             break; }
-        case XNUDRM_CLOSE:
-            if (fd < 0) { st = -EBADF; break; }
-            close(fd); clients[h->client] = 0;
-            if (verbose) fprintf(stderr, "close: client %u\n", h->client);
-            break;
+        case XNUDRM_CLOSE: {
+            bool wake = false;
+            pthread_mutex_lock(&tx_mu);
+            struct client *c = (h->client > 0 && h->client < MAX_CLIENTS) ? &clients[h->client] : NULL;
+            if (!c || !c->active || c->closing) {
+                st = -EBADF;
+            } else {
+                c->closing = true;
+                free(c->q); c->q = NULL; c->q_head = c->q_len = c->q_cap = 0;
+                if (c->fd >= 0) shutdown(c->fd, SHUT_RDWR);
+                wake = true;
+            }
+            pthread_mutex_unlock(&tx_mu);
+            if (wake) wake_tx();
+            if (verbose && !st) fprintf(stderr, "close: client %u\n", h->client);
+            break; }
         case XNUDRM_IOCTL:
-            if (fd < 0) { st = -EBADF; break; }
             if (h->arg0 == 1) {
-                const uint8_t *p = payload; size_t left = h->payload_len;
-                while (left) { ssize_t w = send(fd, p, left, MSG_NOSIGNAL); if (w < 0 && errno == EINTR) continue; if (w <= 0) { st = -EPIPE; break; } p += w; left -= w; }
-                sent += h->payload_len;
+                st = client_send(h->client, payload, h->payload_len);
+                if (!st) sent += h->payload_len;
             } else if (h->arg0 == 2 || h->arg0 == 3) {
+                int fd = -1;
+                bool was_dead = false;
+                pthread_mutex_lock(&tx_mu);
+                struct client *c = (h->client > 0 && h->client < MAX_CLIENTS) ? &clients[h->client] : NULL;
+                if (c && c->active && !c->closing) { fd = c->fd; was_dead = c->dead; }
+                pthread_mutex_unlock(&tx_mu);
+                if (fd < 0) { st = -EBADF; break; }
                 uint64_t raw_max = h->arg0 == 3 ? (h->arg1 & 0xffffffffull) : h->arg1;
                 size_t max = raw_max < XNUDRM_MAX_MSG - 4096 ? (size_t)raw_max : XNUDRM_MAX_MSG - 4096;
                 ssize_t r = recv(fd, rpayload, max, MSG_DONTWAIT);
-                if (h->arg0 == 3 && r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (h->arg0 == 3 && r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !was_dead) {
                     uint32_t wait_us = (uint32_t)(h->arg1 >> 32);
                     if (!wait_us) wait_us = 150;
                     if (wait_us > MAX_WAIT_US) wait_us = MAX_WAIT_US;
@@ -138,6 +364,7 @@ int main(int argc, char **argv) {
                 if (r > 0) { rlen = (uint32_t)r; got += (unsigned long)r; }
                 else if (r == 0) st = -EPIPE;
                 else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) st = -EPIPE;
+                else if (was_dead) st = -EPIPE;
                 else empty++;
             } else st = -ENOSYS;
             break;

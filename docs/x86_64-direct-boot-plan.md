@@ -211,23 +211,27 @@ macOS 26.7.3 x86_64（XNU + XnuBus + 精简薄壳 kexts + 原生 Aqua Userspace�
      - `tools/direct/xnulinux-direct.service`：使用 `StandardInput=null` + `StandardOutput=journal`（避免 `systemd` 257 的 `TTYReset=yes` 在 `KD_GRAPHICS` VT 上阻塞 `n_tty_read`/`flock`），由监管器按需通过 `KDSETMODE(KD_TEXT)` + `chvt 1` 接管 `/dev/tty1`。
      - 安装 `/etc/NetworkManager/conf.d/99-xnulinux-unmanaged.conf` 禁止 NetworkManager 抢占 `xnu0`。
   3. **独立 GRUB2 启动项与自动静态连续内存切分**：
-     - `/etc/grub.d/43_xnulinux_direct` 保留原 Linux 默认启动项，注入 `systemd.unit=xnulinux-direct.target no5lvl quiet loglevel=2 vt.global_cursor_default=0`；默认 `CARVE_MB=auto` 区分独显（给无桌面 Linux 留 `1.5–2.5 GiB`）与核显（留 `2–4 GiB` 共享显存）最大化切分给 XNU，且在已带 `memmap=` 的直启环境中重装时自动回收当前切分段重新计算（也可 `--carve-mb 0` 切回动态分配）。
+     - `/etc/grub.d/43_xnulinux_direct` 保留原 Linux 默认启动项，注入 `systemd.unit=xnulinux-direct.target no5lvl quiet loglevel=2 vt.global_cursor_default=0`；默认 `CARVE_MB=auto` 区分独显（给无桌面 Linux 留 `1.5–2.5 GiB`）与核显（留 `3–4.5 GiB` 给 i915/AMDGPU GEM 与 Vulkan 编译堆，使 Intel ANV 的 50% `MemTotal` 堆满足显存需求且不触发 swap 抖动），且在已带 `memmap=` 的直启环境中重装时自动回收当前切分段重新计算（也可 `--carve-mb 0` 切回动态分配）。
      - 支持 `boot-once` 一键试启，下次重启自动回退原默认 Linux。
-  4. **直启监管器与全链路闭环（`tools/direct/xnu-direct-boot.sh` & `tools/hosted/xnu-drm-kiosk.c`）**：
+  4. **直启监管器、GPU 桥加固与全链路闭环（`tools/direct/xnu-direct-boot.sh`、`tools/hosted/xnu-drm-kiosk.c`、`gpu/xnu-m2v-remote/relay.c`、`patches/metal2vulkan/0009`）**：
      - 自动分配 CPU（3–7 核留 1 核、≥8 核留 2 核给 Linux 硬件驱动与 IRQ）、RAM、SMBIOS（电池判别 `MacBookPro16,1` / `iMac20,1` 或真 Intel Mac DMI）、AppleSMC、APFS UUID、DRM 分辨率/刷新率/HiDPI、ALSA 音频与延迟联网兜底 NAT（`! -o xnu0` MASQUERADE）。
-     - 双显卡自动优先选择独显 Vulkan ICD（AMD/NVIDIA/Intel Arc，不受接屏核显限制）并自动上报 AMD/NVIDIA/Intel 显存（`gpu_vram_mb`）。
+     - 双显卡自动优先选择独显 Vulkan ICD（AMD/NVIDIA/Intel Arc，不受接屏核显限制）并自动上报 AMD/NVIDIA/Intel 显存（Intel 核显按 Linux 剩余内存的 50% 对齐上限，匹配 ANV 真实堆大小）。
      - 启用 Metal GPU 时 `SIP=auto` 自动使用 `lp-sip0=2050`（`0x802`，使 Apple `Metal.framework` 信任 `/Library/GPUBundles/XnuCpuMetal.bundle`，同时保持严格 AMFI + Static TrustCache + Split APFS 只读系统卷）。
-     - `xnu-drm-kiosk` 支持 `--early-black`、`--tty`、无 `SA_RESTART` 信号处理及退出码 `42`（`Ctrl+Alt+F12` / `Ctrl+Alt+Backspace` 逃生热键）；`xnu-direct-boot.sh` 使用 `exec` 直拉子进程无残余 wrapper，事件驱动监听退出：macOS 关机 → 物理 `poweroff`、macOS 重启 → 物理 `reboot`、热键/超时/Panic → `/dev/tty1` 急救菜单。
+     - `gpu/xnu-m2v-remote/relay.c` 改为全非阻塞 socket + 异步发送泵线程 + 20 ms 温和背压限速，彻底杜绝渲染器编译着色器或链路拥塞时阻塞 `/dev/xnu-hostcall` 引发的 XNU `pmap_flush_tlbs` IPI 超时 panic。
+     - `gpu/xnu-cpu-metal/patches/metal2vulkan/0009-anv-gen9-withhold-float16.patch` 在 Intel Gen9/Gen9.5 及 Mesa < 26 ANV 上自动禁用 `ShaderFloat16`/`ShaderFmaFloat16`（改走 `f32`），根治 macOS 26 Tahoe Liquid Glass 小组件/Dock/图标中的 FP16 NaN 噪点。
+     - `xnu-drm-kiosk` 支持 `--early-black`、`--tty`、启动 3s DRM 连接器重训重试、无 `SA_RESTART` 信号处理及退出码 `42`（`Ctrl+Alt+F12` / `Ctrl+Alt+Backspace` 逃生热键）；`xnu-direct-boot.sh` 使用 `exec` 直拉子进程、完整回收 `xm2v-server` 派生子进程并支持 `SIGTERM` 秒退急救菜单：macOS 关机 → 物理 `poweroff`、macOS 重启 → 物理 `reboot`、热键/超时/Panic → `/dev/tty1` 急救菜单。
   5. **自动化单测与真机验证**：
-     - `tests/scripts/x86-direct-boot.test.sh`（48 项确定性 stand-in 测试）全绿；
-     - 在 4 核 8 GiB Intel UHD 620 x86_64 实机上实测验证：无桌面 `xnulinux-direct.target` 启动、5632 MiB 静态连续内存、3+1 核隔离、1920×1080@60Hz DRM/KMS 零拷贝事件驱动直出、Intel ANV Vulkan Metal 加速（`XnuMetalCaps` + `DisplayPipe`）、原生 `gui/501` Aqua 登录桌面（`WindowServer` / `loginwindow` / `Dock` / `Finder` / `ControlCenter` / `SystemUIServer`）、`xnulinux Audio`（2ch 输入/输出）、`en0` DHCP + 外部 NAT 转发、macOS `shutdown -r now` 触发物理重启，以及 1.4 秒干净 `systemctl restart` 无残留进程。
+     - `tests/scripts/x86-direct-boot.test.sh`（49 项确定性 stand-in 测试）全绿；
+     - 在 4 核 8 GiB Intel UHD 620 x86_64 实机上实测验证：无桌面 `xnulinux-direct.target` 启动、4608 MiB 静态连续内存（Linux 留 ~3.1 GiB、ANV 堆 ~1.58 GiB）、3+1 核隔离、1920×1080@60Hz DRM/KMS 零拷贝事件驱动直出、Intel ANV Vulkan Metal 加速（`XnuMetalCaps` + `DisplayPipe` + 零噪点 Lake Tahoe 壁纸/小组件/18 图标原生 Dock）、原生 `gui/501` Aqua 登录桌面（`WindowServer` / `loginwindow` / `Dock` / `Finder` / `ControlCenter` / `SystemUIServer`）、`xnulinux Audio`（2ch 输入/输出）、`en0` DHCP + 外部 NAT 转发、macOS `shutdown -r now` 触发物理重启，以及 1.4 秒干净 `systemctl restart` 无残留进程。
 - **涉及新增/修改文件**：
   - `scripts/x86-direct-install.sh`（安装/卸载/状态/`boot-once`，预编译/DKMS、NetworkManager 排除 `xnu0` 与独立 GRUB 项）
   - `tools/direct/xnu-direct-boot.sh`（直启监管器、硬件自动分配、电源与 `tty1` 急救菜单；Phase 2A 并入 `xnud`）
   - `tools/direct/xnulinux-direct.target`, `tools/direct/xnulinux-direct.service`
-  - `tools/hosted/xnu-drm-kiosk.c`（`--early-black`、`--tty`、无 `SA_RESTART` 信号处理、热键退出码 `42`）
+  - `tools/hosted/xnu-drm-kiosk.c`（`--early-black`、`--tty`、3s DRM 重试、无 `SA_RESTART` 信号处理、热键退出码 `42`）
+  - `gpu/xnu-m2v-remote/relay.c`, `gpu/xnu-m2v-remote/build.sh`（全非阻塞 hostcall 中继 + 异步 TX 队列与 20 ms 背压限速）
+  - `gpu/xnu-cpu-metal/patches/metal2vulkan/0009-anv-gen9-withhold-float16.patch`（Intel Gen9/pre-Mesa-26 ANV 自动禁用 `ShaderFloat16`）
   - `scripts/x86-boot.sh`（同步修复 Split APFS 下 Metal GPU 的 `SIP=auto` 默认值 `lp-sip0=2050`）
-  - `tests/scripts/x86-direct-boot.test.sh`（48 项单测）
+  - `tests/scripts/x86-direct-boot.test.sh`（49 项单测）
 
 ---
 

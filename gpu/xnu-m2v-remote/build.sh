@@ -16,6 +16,6 @@ client)
   gcc $W t2.c -L. -lxnu_m2v_remote -Wl,-rpath,'$ORIGIN' -o t2-remote
   gcc $W t3.c -L. -lxnu_m2v_remote -Wl,-rpath,'$ORIGIN' -o t3-remote ;;
 relay)
-  gcc $W relay.c -o xm2v-relay ;;
+  gcc $W relay.c -lpthread -o xm2v-relay ;;
 *) echo "usage: $0 server|client|relay" >&2; exit 2 ;;
 esac

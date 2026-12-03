@@ -176,12 +176,13 @@ else:
 low_ram_mb = sum((min(hi, 4 << 30) - lo) for lo, hi in ram if lo < (4 << 30)) >> 20
 has_dgpu = detect_dgpu(sysfs_root)
 # Desktopless Linux host (no X11/Wayland/DE) needs less RAM than a full desktop:
-# keep 1.5-2.5 GiB when a discrete GPU has its own VRAM, or 2-4 GiB when an iGPU
-# shares system RAM for Vulkan textures and buffers.
+# keep 1.5-2.5 GiB when a discrete GPU has its own VRAM, or 3-4.5 GiB when an iGPU
+# shares system RAM for i915/AMDGPU GEM buffers and Vulkan shader compilation
+# (Intel ANV also caps its Vulkan heap to 50% of Linux MemTotal).
 if has_dgpu:
     host_res = max(1536, min(2560, (total_mb * 12) // 100))
 else:
-    host_res = max(2048, min(4096, (total_mb * 18) // 100))
+    host_res = max(3072, min(4608, (total_mb * 28) // 100))
 target_mb = max(0, total_mb - host_res)
 head_pad = (64 << 20) if low_ram_mb >= 1024 else (512 << 20)
 tail_pad = 64 << 20

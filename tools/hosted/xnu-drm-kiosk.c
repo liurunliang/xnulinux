@@ -1024,8 +1024,25 @@ int main(int argc, char **argv)
 		}
 	}
 
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_signal;
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGHUP, &sa, NULL);
+
 	struct drm_pick drm;
-	if (!probe_drm(want_card, want_conn, want_mode, &drm)) {
+	bool found_drm = false;
+	int max_tries = do_probe ? 1 : 15; /* up to 3s for DP link retraining after restart */
+	for (int t = 0; t < max_tries && !g_stop; t++) {
+		if (probe_drm(want_card, want_conn, want_mode, &drm)) {
+			found_drm = true;
+			break;
+		}
+		if (t + 1 < max_tries)
+			usleep(200000);
+	}
+	if (!found_drm) {
 		fprintf(stderr, "xnu-drm-kiosk: no connected DRM KMS display found\n");
 		return 1;
 	}
@@ -1049,13 +1066,6 @@ int main(int argc, char **argv)
 		close(drm.fd);
 		return 0;
 	}
-
-	struct sigaction sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = on_signal;
-	sigaction(SIGINT, &sa, NULL);
-	sigaction(SIGTERM, &sa, NULL);
-	sigaction(SIGHUP, &sa, NULL);
 
 	int exit_code = 0;
 	bool use_dev = false;

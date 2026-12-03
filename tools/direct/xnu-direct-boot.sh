@@ -762,8 +762,10 @@ for dev_path in sorted(glob.glob(os.path.join(sysfs, "class/drm/renderD*/device"
         if vram_mb >= 1024 or (bdf and bdf != "0000:00:02.0" and ":" in bdf):
             is_discrete = True
         else:
-            # Intel integrated GPU shares host RAM; report realistic unified VRAM budget
-            vram_mb = 2048 if total_host_mb > 12288 else 1536
+            # Intel integrated GPU shares host RAM and Mesa ANV caps its Vulkan
+            # heap to 50% of Linux MemTotal; report a matching 256 MiB-aligned budget.
+            anv_heap_mb = ((total_host_mb // 2) // 256) * 256 if total_host_mb > 0 else 1536
+            vram_mb = max(1024, min(2048, anv_heap_mb))
     key = (0 if is_discrete else 1, -vram_mb, bdf)
     if best is None or key < best[0]:
         best = (key, v, bdf, vram_mb)
@@ -947,7 +949,14 @@ stop_helpers() {
   kill_pid "$KIOSK_PID"; KIOSK_PID=""
   kill_pid "$AUDIOD_PID"; AUDIOD_PID=""
   kill_pid "$RELAY_PID"; RELAY_PID=""
-  kill_pid "$SERVER_PID"; SERVER_PID=""
+  if [ -n "$SERVER_PID" ] && command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -P "$SERVER_PID" 2>/dev/null || true
+  fi
+  kill_pid "$SERVER_PID"
+  if [ -n "$SERVER_PID" ] && command -v pkill >/dev/null 2>&1; then
+    pkill -KILL -P "$SERVER_PID" 2>/dev/null || true
+  fi
+  SERVER_PID=""
   if [ "$PROC_ROOT" = "/proc" ] && [ -r /run/dnsmasq-xnu0.pid ]; then
     local dpid=""
     dpid=$(cat /run/dnsmasq-xnu0.pid 2>/dev/null || true)
@@ -1137,6 +1146,7 @@ rescue_menu() {
   local reason="$1" log_file="${2:-}" guest_alive="${3:-0}"
   local choice=""
 
+  trap 'exit 0' TERM INT
   log "entering rescue console (guest_alive=$guest_alive): $reason"
   tty_ensure_text
 
@@ -1163,7 +1173,18 @@ rescue_menu() {
     tty_print "============================================================\n"
     tty_print "Select action: "
 
-    if [ -r "$DIRECT_TTY" ] && [ "$DIRECT_TTY" != "/dev/null" ]; then
+    if [ -c "$DIRECT_TTY" ] && [ -r "$DIRECT_TTY" ] && [ "$DIRECT_TTY" != "/dev/null" ]; then
+      local rrc=0
+      while true; do
+        rrc=0
+        IFS= read -r -t 2 -n 1 choice < "$DIRECT_TTY" || rrc=$?
+        [ "$rrc" -eq 0 ] && break
+        # read timeout (>128) keeps looping so SIGTERM interrupts promptly
+        [ "$rrc" -gt 128 ] && continue
+        echo "eof"
+        return 1
+      done
+    elif [ -r "$DIRECT_TTY" ] && [ "$DIRECT_TTY" != "/dev/null" ]; then
       IFS= read -r -n 1 choice < "$DIRECT_TTY" || { echo "eof"; return 1; }
     else
       IFS= read -r -n 1 choice || { echo "eof"; return 1; }

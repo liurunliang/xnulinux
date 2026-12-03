@@ -210,7 +210,11 @@ check "split APFS with Metal GPU sets SIP 2050 (allows /Library/GPUBundles) and 
 plan_nogpu=$(GPU=off run_direct "$T/env" plan)
 check "split APFS with GPU=off uses strict SIP 2048" grep -q "lp-sip0=2048" <<< "$plan_nogpu"
 check "Intel DRM card selects intel_icd.json" grep -q 'intel_icd\.json$' <<< "$plan"
-check "Intel iGPU on 8 GiB host reports 1536 MiB shared VRAM" grep -qx 'GPU_VRAM_MB=1536' <<< "$plan"
+check "Intel iGPU on 7.6 GiB host caps shared VRAM at 2048 MiB" grep -qx 'GPU_VRAM_MB=2048' <<< "$plan"
+printf 'MemTotal:        3200000 kB\n' > "$T/env/proc/meminfo"
+plan_igpu_carved=$(run_direct "$T/env" plan)
+check "Intel iGPU on 3.1 GiB post-carve host aligns shared VRAM to 1536 MiB (ANV 50% heap)" grep -qx 'GPU_VRAM_MB=1536' <<< "$plan_igpu_carved"
+printf 'MemTotal:        7895040 kB\n' > "$T/env/proc/meminfo"
 check "direct boot defaults audio backend to ALSA" grep -qx 'AUDIO_BACKEND=alsa' <<< "$plan"
 
 # Hybrid GPU (Intel iGPU driving display + NVIDIA dGPU) prefers discrete GPU
@@ -420,19 +424,19 @@ check "generated GRUB entry boots xnulinux-direct.target with no5lvl" bash -c '
   grep -qF "systemd.unit=xnulinux-direct.target" "$T/inst/boot/grub/grub.cfg" &&
   grep -qF "no5lvl" "$T/inst/boot/grub/grub.cfg"
 '
-check "CARVE_MB=auto on 8 GiB iGPU embeds literal \$ 5632M static carve-out" grep -qF "'memmap=5632M\$0x104000000'" "$T/inst/boot/grub/grub.cfg"
+check "CARVE_MB=auto on 8 GiB iGPU embeds literal \$ 4608M static carve-out (leaves ~3.1 GiB for iGPU/ANV)" grep -qF "'memmap=4608M\$0x140000000'" "$T/inst/boot/grub/grub.cfg"
 
 # Re-running install while booted inside an active memmap= carve-out reclaims it
-printf 'BOOT_IMAGE=/vmlinuz quiet no5lvl memmap=5120M$0x120000000\n' > "$T/inst/proc/cmdline"
-printf 'MemTotal:        2846376 kB\n' > "$T/inst/proc/meminfo"
+printf 'BOOT_IMAGE=/vmlinuz quiet no5lvl memmap=5632M$0x104000000\n' > "$T/inst/proc/cmdline"
+printf 'MemTotal:        2322088 kB\n' > "$T/inst/proc/meminfo"
 cat > "$T/inst/proc/iomem" <<'IOMEM'
 00100000-79aaffff : System RAM
-100000000-11fffffff : System RAM
-120000000-25fffffff : Reserved
-260000000-27dffffff : System RAM
+100000000-103ffffff : System RAM
+104000000-263ffffff : Reserved
+264000000-27dffffff : System RAM
 IOMEM
 run_install install >/dev/null
-check "CARVE_MB=auto while booted with active memmap= reclaims and picks 5632M" grep -qF "'memmap=5632M\$0x104000000'" "$T/inst/boot/grub/grub.cfg"
+check "CARVE_MB=auto while booted with active memmap= reclaims and picks 4608M" grep -qF "'memmap=4608M\$0x140000000'" "$T/inst/boot/grub/grub.cfg"
 rm -f "$T/inst/proc/cmdline"
 
 # 32 GiB + discrete GPU reserves <= 2.5 GiB for desktopless Linux (~29 GiB for XNU)

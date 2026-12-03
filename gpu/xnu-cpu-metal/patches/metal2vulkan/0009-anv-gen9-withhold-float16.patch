@@ -1,0 +1,46 @@
+Upstream: steelbrain/metal2vulkan (d9236a8a11d3b90a1aa27b54e2d74d3891c4d2e5)
+Upstream-License: GPL-2.0-or-later OR LGPL-3.0-or-later
+Patch-License: GPL-2.0-or-later OR LGPL-3.0-or-later (provided under the same license as upstream)
+Subject: Withhold ShaderFloat16 on Intel Gen9/Gen9.5 and pre-Mesa-26 ANV
+
+diff --git a/crates/metal2vulkan-runtime/src/device/create.rs b/crates/metal2vulkan-runtime/src/device/create.rs
+--- a/crates/metal2vulkan-runtime/src/device/create.rs
++++ b/crates/metal2vulkan-runtime/src/device/create.rs
+@@ -1804,12 +1804,36 @@ pub(crate) fn withhold_attachments(
+     }
+ }
+ 
++fn is_intel_gen9(device_id: u32) -> bool {
++    matches!(
++        device_id,
++        0x1900..=0x19ff
++            | 0x3180..=0x31ff
++            | 0x3e00..=0x3eff
++            | 0x5900..=0x59ff
++            | 0x5a80..=0x5aff
++            | 0x87c0..=0x87ff
++            | 0x9b00..=0x9bff
++    )
++}
++
+ /// What a device of `description` the runtime creates under `options` enables: the
+ /// description's recommended enables for the options' policy and `VK_EXT_external_memory_host`
+ /// where listed (the runtime's own need: buffers over host memory without a copy), less
+ /// the withheld features and extensions. `DeviceDescription::with_enabled` checks it is a valid
+ /// set.
+ pub(crate) fn enable_set(description: &DeviceDescription, options: &DeviceOptions) -> EnableSet {
+     let mut set = description.recommended_enables(&options.policy);
++    if description.underlying_driver_id()
++        == Some(metal2vulkan::vk::DriverId::INTEL_OPEN_SOURCE_MESA)
++        && (is_intel_gen9(description.device_id)
++            || (description.driver_version != 0 && (description.driver_version >> 22) < 26))
++    {
++        // Mesa ANV's native FP16 path on Intel Gen9/Gen9.5 (and pre-Mesa-26 ANV)
++        // produces NaN/saturated pixel speckles in macOS 26 Tahoe Liquid Glass and
++        // IconServices shaders; withhold ShaderFloat16 so half math lowers via f32.
++        set.features.remove(&VkFeature::ShaderFloat16);
++        set.features.remove(&VkFeature::ShaderFmaFloat16);
++    }
+     set.features
+         .retain(|feature| !options.withheld_features.contains(feature));
+     let host_memory = VkExtension::ExtExternalMemoryHost;
