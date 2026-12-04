@@ -205,10 +205,13 @@ def build_desktop_overlay(
         path = share_dir / name
         return plistlib.loads(path.read_bytes()) if path.exists() else {}
 
+    audio_driver = bundle_dir.parent / "XnuAudio.driver"
     disabled = read_plist("disabled.plist")
     for label in ENABLED_DESKTOP_DAEMONS:
         disabled.pop(label, None)
     disabled.update({label: True for label in DISABLED_DESKTOP_DAEMONS})
+    if audio_driver.is_dir():
+        disabled.pop("com.apple.audio.coreaudiod", None)
     for label in ("com.apple.metadata.mds", "com.apple.Spotlight"):
         disabled[label] = False if enable_spotlight else disabled.get(label, True)
     disabled_bytes = plistlib.dumps(disabled)
@@ -318,6 +321,21 @@ def build_desktop_overlay(
                     add_tar_bytes(tf, arc, p.read_bytes(), mode)
             print(f"  Staged Metal bundle: {bundle_dir} -> /Library/GPUBundles/XnuCpuMetal.bundle")
 
+        # Stage XnuAudio.driver HAL plugin into /Library/Audio/Plug-Ins/HAL/XnuAudio.driver
+        if audio_driver.is_dir():
+            for d in ("Library/Audio", "Library/Audio/Plug-Ins", "Library/Audio/Plug-Ins/HAL"):
+                add_tar_dir(tf, d, 0o755)
+            for p in sorted(audio_driver.rglob("*")):
+                rel = p.relative_to(audio_driver.parent)
+                arc = f"Library/Audio/Plug-Ins/HAL/{rel.as_posix()}"
+                if p.is_dir():
+                    add_tar_dir(tf, arc, 0o755)
+                elif p.is_file():
+                    mode = 0o755 if os.access(p, os.X_OK) else 0o644
+                    add_tar_bytes(tf, arc, p.read_bytes(), mode)
+            add_tar_bytes(tf, "private/etc/xnu-audio.conf", b"192.168.77.1:4713\n", 0o644)
+            print(f"  Staged audio driver: {audio_driver} -> /Library/Audio/Plug-Ins/HAL/XnuAudio.driver (coreaudiod enabled)")
+
         # Stage native xnu-desktop shell + prelogin helper + LaunchDaemon if built alongside bundle
         desktop_bin = bundle_dir.parent / "xnu-desktop"
         prelogin_dylib = bundle_dir.parent / "libxnu_prelogin_win.dylib"
@@ -385,7 +403,7 @@ if [ ! -d /mnt/Users/{args.user} ]; then
 fi
 chown -R {args.uid}:20 /mnt/Users/{args.user}
 chmod 0755 /mnt/Users/{args.user}
-rm -rf /mnt/Library/GPUBundles/XnuCpuMetal.bundle
+rm -rf /mnt/Library/GPUBundles/XnuCpuMetal.bundle /mnt/Library/Audio/Plug-Ins/HAL/XnuAudio.driver
 rm -f /mnt/Library/LaunchDaemons/xnulinux.awake.plist /mnt/Library/LaunchDaemons/xnulinux.desktop.plist /mnt/Library/LaunchDaemons/xnulinux.pboard.plist /mnt/Library/LaunchDaemons/xnulinux.thumbnails.plist /mnt/Library/LaunchDaemons/xnulinux.quicklook.plist /mnt/Library/LaunchDaemons/xnulinux.windowmanager.plist
 """)
 
