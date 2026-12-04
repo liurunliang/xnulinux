@@ -60,6 +60,7 @@ static struct cma **p_cma_area;
 static struct page *(*p_cma_alloc)(struct cma *, unsigned long, unsigned int, bool);
 static bool (*p_cma_release)(struct cma *, const struct page *, unsigned long);
 static set_memory_fn p_set_memory_x, p_set_memory_nx;
+static void (*p_flush_tlb_all)(void);
 static unsigned long p_stext, p_end;
 static int (*p_efi_mem_type)(unsigned long);
 
@@ -78,6 +79,7 @@ static int fki_resolve(void)
 	}
 	p_set_memory_x = (set_memory_fn)lookup("set_memory_x");
 	p_set_memory_nx = (set_memory_fn)lookup("set_memory_nx");
+	p_flush_tlb_all = (void (*)(void))lookup("__flush_tlb_all");
 	p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages_noprof");
 	if (!p_alloc_contig)
 		p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages");
@@ -489,17 +491,41 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 }
 EXPORT_SYMBOL(fki_window_l1);
 
+/*
+ * Linux 7.x restricts __flush_tlb_all() to the kvm module namespace.
+ * Prefer the kallsyms-resolved __flush_tlb_all() when available, and fall
+ * back to toggling CR4.PGE (or reloading CR3) on kernels where it is inlined.
+ */
+static void fki_tlb_flush_local(void)
+{
+	if (p_flush_tlb_all) {
+		p_flush_tlb_all();
+		return;
+	}
+	if (boot_cpu_has(X86_FEATURE_PGE)) {
+		unsigned long flags, cr4;
+
+		local_irq_save(flags);
+		cr4 = __read_cr4();
+		__write_cr4(cr4 ^ X86_CR4_PGE);
+		__write_cr4(cr4);
+		local_irq_restore(flags);
+	} else {
+		write_cr3(__read_cr3());
+	}
+}
+
 static void fki_tlb_flush_cpu(void *unused)
 {
 	(void)unused;
-	__flush_tlb_all();
+	fki_tlb_flush_local();
 }
 
 void fki_window_set(unsigned long long *slot, fki_u64 desc)
 {
 	WRITE_ONCE(*slot, desc);
 	wmb();
-	__flush_tlb_all();
+	fki_tlb_flush_local();
 	if (!irqs_disabled() && num_online_cpus() > 1)
 		smp_call_function(fki_tlb_flush_cpu, NULL, 1);
 }
@@ -693,6 +719,11 @@ static void fki_x86_init_user_idt(void)
 	fki_x86_user_idtr.address = (unsigned long)fki_x86_user_idt;
 }
 
+/* Linux 6.16+ replaced rdmsrl() with rdmsrq(). */
+#ifndef rdmsrq
+#define rdmsrq(msr, val) rdmsrl((msr), (val))
+#endif
+
 int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *stop)
 {
 	struct fki_x86_user_ctx *ctx;
@@ -765,8 +796,8 @@ int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *s
 	ctx->linux_cr3 = __read_cr3();
 	ctx->linux_gsbase = rdgsbase();
 	ctx->linux_fsbase = rdfsbase();
-	rdmsrl(MSR_KERNEL_GS_BASE, ctx->linux_kgsbase);
-	rdmsrl(MSR_LSTAR, ctx->linux_lstar);
+	rdmsrq(MSR_KERNEL_GS_BASE, ctx->linux_kgsbase);
+	rdmsrq(MSR_LSTAR, ctx->linux_lstar);
 	ctx->sp0_ptr = (u64)&this_cpu_ptr(&cpu_tss_rw)->x86_tss.sp0;
 	ctx->linux_sp0 = *(u64 *)ctx->sp0_ptr;
 	store_idt(&ctx->linux_idtr);
@@ -892,6 +923,7 @@ int fki_arch_init(void)
 	if (static_cpu_has(X86_FEATURE_PTI))
 		pr_warn("fki: Linux PTI (KPTI) is enabled; M2/M3 hosted XNU recommends booting with pti=off\n");
 #endif
+	(void)fki_resolve();
 	fki_x86_init_user_idt();
 	for_each_possible_cpu(cpu) {
 		struct page *pg = alloc_pages(GFP_KERNEL, FKI_ALT_STACK_ORDER);
