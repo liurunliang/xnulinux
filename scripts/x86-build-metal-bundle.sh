@@ -58,3 +58,16 @@ if [ -f "$ROOT/tools/hosted/xnu-desktop.m" ] && [ -f "$ROOT/tools/hosted/xnu-pre
   echo "=== Built x86_64 macOS desktop shell: $OUT_DIR/xnu-desktop ==="
   ls -lh "$OUT_DIR/xnu-desktop" "$OUT_DIR/libxnu_prelogin_win.dylib"
 fi
+
+# 4. Build x86_64 CoreAudio HAL plugin (XnuAudio.driver) if source is present
+if [ -f "$ROOT/tools/hosted/xnu-audio.c" ] && [ -f "$ROOT/tools/hosted/xnu-audio-Info.plist" ]; then
+  AUDIO_OUT="$OUT_DIR/XnuAudio.driver"
+  rm -rf "$AUDIO_OUT"
+  mkdir -p "$AUDIO_OUT/Contents/MacOS"
+  cp -f "$ROOT/tools/hosted/xnu-audio-Info.plist" "$AUDIO_OUT/Contents/Info.plist"
+  clang -target x86_64-apple-macos15 -fuse-ld=lld -bundle -O2 -Wall -Wextra -Werror \
+    -isysroot "$SDK" -framework CoreFoundation -framework CoreAudio \
+    "$ROOT/tools/hosted/xnu-audio.c" -o "$AUDIO_OUT/Contents/MacOS/XnuAudio"
+  echo "=== Built x86_64 CoreAudio HAL driver: $AUDIO_OUT ==="
+  ls -lh "$AUDIO_OUT/Contents/MacOS/XnuAudio"
+fi

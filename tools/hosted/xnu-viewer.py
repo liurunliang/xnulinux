@@ -44,6 +44,8 @@ class XnuViewer(Gtk.Window):
         self.fb_h = height
         self.fb_bytes = width * height * 4
         self.frame_buf = bytearray(self.fb_bytes)
+        self.prev_frame = bytearray(self.fb_bytes)
+        self.have_frame = False
         self.rgb_buf = None if HAVE_GI_CAIRO else bytearray(width * height * 3)
         self.last_raw = None
         self.surface = (
@@ -151,6 +153,10 @@ class XnuViewer(Gtk.Window):
         return True
 
     def present_frame(self):
+        if self.have_frame and self.frame_buf == self.prev_frame:
+            return
+        self.prev_frame[:] = self.frame_buf
+        self.have_frame = True
         if HAVE_GI_CAIRO:
             self.surface.mark_dirty()
             self.area.queue_draw()
@@ -210,9 +216,14 @@ class XnuViewer(Gtk.Window):
     def on_draw(self, widget, cr):
         alloc = widget.get_allocation()
         cr.save()
-        cr.scale(alloc.width / float(self.fb_w), alloc.height / float(self.fb_h))
-        cr.set_source_surface(self.surface, 0, 0)
-        cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        if alloc.width != self.fb_w or alloc.height != self.fb_h:
+            cr.scale(alloc.width / float(self.fb_w), alloc.height / float(self.fb_h))
+            cr.set_source_surface(self.surface, 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+        else:
+            cr.set_source_surface(self.surface, 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_NEAREST)
         cr.paint()
         cr.restore()
         return False
@@ -272,10 +283,13 @@ def main():
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=800)
     ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--fullscreen", action="store_true", help="start viewer fullscreen (ideal for Sunshine/Moonlight streaming)")
     args = ap.parse_args()
 
     win = XnuViewer(args.fb, args.input, args.width, args.height, args.fps)
     win.show_all()
+    if args.fullscreen:
+        win.fullscreen()
     Gtk.main()
 
 

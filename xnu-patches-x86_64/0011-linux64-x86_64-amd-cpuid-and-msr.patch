@@ -1,0 +1,95 @@
+x86_64 LINUX64 AMD CPUID cache topology and Intel-only MSR guards:
+
+- osfmk/i386/commpage/commpage.c: skip Intel-only MSR_IA32_MISC_ENABLE (0x1A0)
+  on non-Intel CPUs advertising ERMS (e.g. AMD Zen 3/4/5) to prevent #GP(0).
+- osfmk/i386/cpuid.c: fall back from Intel CPUID leaf 4 to AMD extended cache
+  topology leaf 0x8000001D when leaf 4 returns empty, keep a 64-byte linesize
+  fallback instead of panicking, and return CWA_OFF from cpuid_wa_required()
+  under linux64_hook so Intel-only MSR_IA32_ARCH_CAPABILITIES is never read.
+
+diff --git a/osfmk/i386/commpage/commpage.c b/osfmk/i386/commpage/commpage.c
+index 5386f2b..da9cebe 100644
+--- a/osfmk/i386/commpage/commpage.c
++++ b/osfmk/i386/commpage/commpage.c
+@@ -51,6 +51,7 @@
+ #include <mach/mach_vm.h>
+ #include <mach/machine.h>
+ #include <i386/cpuid.h>
++#include <linux64/linux64.h>
+ #include <i386/tsc.h>
+ #include <i386/rtclock_protos.h>
+ #include <i386/cpu_data.h>
+@@ -391,8 +392,14 @@ commpage_init_cpu_capabilities( void )
+ 	}
+ 
+ 	if (cpuid_leaf7_features() & CPUID_LEAF7_FEATURE_ERMS) {
+-		uint64_t misc_enable = rdmsr64(MSR_IA32_MISC_ENABLE);
+-		setif(bits, kHasENFSTRG, (misc_enable & 1ULL));
++		if (linux64_hook && strncmp(cpuid_info()->cpuid_vendor, CPUID_VID_INTEL,
++		    sizeof(cpuid_info()->cpuid_vendor)) != 0) {
++			/* AMD CPUs advertising ERMS do not implement Intel MSR_IA32_MISC_ENABLE (0x1A0). */
++			setif(bits, kHasENFSTRG, 1);
++		} else {
++			uint64_t misc_enable = rdmsr64(MSR_IA32_MISC_ENABLE);
++			setif(bits, kHasENFSTRG, (misc_enable & 1ULL));
++		}
+ 	}
+ 
+ 	_cpu_capabilities = bits;               // set kernel version for use by drivers etc
+diff --git a/osfmk/i386/cpuid.c b/osfmk/i386/cpuid.c
+index bc49c3f..139f223 100644
+--- a/osfmk/i386/cpuid.c
++++ b/osfmk/i386/cpuid.c
+@@ -369,9 +369,22 @@ cpuid_set_cache_info( i386_cpu_info_t * info_p )
+ 	 * Most processors Mac OS X supports implement this flavor of CPUID.
+ 	 * Loop over each cache on the processor.
+ 	 */
++	uint32_t        cache_leaf = 4;
+ 	cpuid_fn(0, cpuid_result);
+ 	if (cpuid_result[eax] >= 4) {
+ 		cpuid_deterministic_supported = TRUE;
++		if (linux64_hook) {
++			reg[eax] = 4;
++			reg[ecx] = 0;
++			cpuid(reg);
++			if (bitfield32(reg[eax], 4, 0) == 0 && info_p->cpuid_max_ext >= 0x8000001d) {
++				/* AMD CPUs report deterministic cache topology on extended leaf 0x8000001D. */
++				cache_leaf = 0x8000001d;
++			}
++		}
++	} else if (linux64_hook && info_p->cpuid_max_ext >= 0x8000001d) {
++		cache_leaf = 0x8000001d;
++		cpuid_deterministic_supported = TRUE;
+ 	}
+ 
+ 	for (index = 0; cpuid_deterministic_supported; index++) {
+@@ -386,7 +399,7 @@ cpuid_set_cache_info( i386_cpu_info_t * info_p )
+ 		uint32_t        cache_partitions;
+ 		uint32_t        colors;
+ 
+-		reg[eax] = 4;           /* cpuid request 4 */
++		reg[eax] = cache_leaf;  /* cpuid request 4 (Intel) or 0x8000001d (AMD) */
+ 		reg[ecx] = index;       /* index starting at 0 */
+ 		cpuid(reg);
+ 		DBG("cpuid(4) index=%d eax=0x%x\n", index, reg[eax]);
+@@ -516,6 +529,8 @@ cpuid_set_cache_info( i386_cpu_info_t * info_p )
+ 		info_p->cache_linesize = linesizes[L2U];
+ 	} else if (linesizes[L1D]) {
+ 		info_p->cache_linesize = linesizes[L1D];
++	} else if (linux64_hook) {
++		info_p->cache_linesize = info_p->cpuid_cache_linesize ? info_p->cpuid_cache_linesize : 64;
+ 	} else {
+ 		panic("no linesize");
+ 	}
+@@ -1555,6 +1570,11 @@ cpuid_wa_required(cpu_wa_e wa)
+ 	static int bootargs_overrides_processed = 0;
+ 	uint32_t        reg[4];
+ 
++	if (linux64_hook) {
++		/* Host Linux owns CPU mitigations; avoid Intel-only MSR_IA32_ARCH_CAPABILITIES reads. */
++		return CWA_OFF;
++	}
++
+ 	if (!bootargs_overrides_processed) {
+ 		if (!PE_parse_boot_argn("cwae", &bootarg_cpu_wa_enables, sizeof(bootarg_cpu_wa_enables))) {
+ 			bootarg_cpu_wa_enables = 0;

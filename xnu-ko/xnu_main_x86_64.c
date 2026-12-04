@@ -1039,9 +1039,10 @@ static void fb_dump_write(void *f, u64_t *seq)
 
 static int fb_fn(void *arg)
 {
-	void *f = fki_file_open(fb_dump, 1, 0);
+	void *f = arg;
 	u64_t seq = 0;
-	(void)arg;
+	if (!f)
+		f = fki_file_open(fb_dump, 1, 0);
 	if (!f) {
 		logs("xnu: cannot open fb_dump (create the file first)");
 		return 0;
@@ -1270,9 +1271,16 @@ static int run_m2_boot(void)
 
 	if (fb_bytes && fb_dump && fb_dump_ms > 0 && img.region.va) {
 		int fcpu = (ncpus_active < fki_num_cpus()) ? ncpus_active : 0;
-		fb_thread = fki_thread_start(fb_fn, 0, fcpu, "xnu-fb");
-		if (fb_thread)
-			logkv("xnu: fb_dump thread started on cpu", (u64_t)fcpu);
+		void *fb_f = fki_file_open(fb_dump, 1, 0);
+		if (!fb_f) {
+			logs("xnu: cannot open fb_dump (create the file first)");
+		} else {
+			fb_thread = fki_thread_start(fb_fn, fb_f, fcpu, "xnu-fb");
+			if (fb_thread)
+				logkv("xnu: fb_dump thread started on cpu", (u64_t)fcpu);
+			else
+				fki_file_close(fb_f);
+		}
 	}
 
 	logkv("xnu: entering _linux64_i386_init at", s_entry);

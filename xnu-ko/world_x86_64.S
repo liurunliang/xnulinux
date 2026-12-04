@@ -26,6 +26,13 @@
 	rdfsbase %rcx
 	movq	%rcx, 152(%r11)		/* linux_fsbase */
 
+	/*
+	 * Load XNU's Ring-0 IDT before switching CR3/GSBASE so fki_x86_kern_idt_load's
+	 * return thunk runs while Linux's CR3 and GSBASE are still active (IF=0).
+	 */
+	call	fki_x86_kern_idt_load
+
+	movq	120(%r11), %rax		/* linux_cr3 */
 	movq	128(%r11), %rcx		/* xnu_cr3 */
 	testq	%rcx, %rcx
 	jz	101f
@@ -43,7 +50,6 @@
 	jz	103f
 	wrfsbase %rax
 103:
-	call	fki_x86_kern_idt_load
 .endm
 
 /*

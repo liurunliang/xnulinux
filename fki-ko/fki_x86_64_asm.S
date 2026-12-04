@@ -91,8 +91,7 @@ SYM_FUNC_END(fki_run_on_stack)
  * restoring Linux state (and forwarding external IRQs >= 32 to Linux's IDT
  * so hardware interrupts and LAPIC EOIs are never dropped).
  */
-SYM_CODE_START(fki_x86_user_enter)
-	UNWIND_HINT_FUNC
+SYM_FUNC_START(fki_x86_user_enter)
 	pushq	%rbx
 	pushq	%rbp
 	pushq	%r12
@@ -152,6 +151,7 @@ SYM_CODE_START(fki_x86_user_enter)
 	pushq	REGS_RFLAGS(%r13)		/* sanitized RFLAGS (IF=1, IOPL=0, NT=0) */
 	pushq	CTX_USER_CS(%r12)		/* CS = __USER_CS */
 	pushq	REGS_RIP(%r13)			/* user RIP */
+	UNWIND_HINT_IRET_REGS
 
 	/* Restore all 16 user GPRs (load %r13 last). */
 	movq	REGS_RAX(%r13), %rax
@@ -170,7 +170,8 @@ SYM_CODE_START(fki_x86_user_enter)
 	movq	REGS_R15(%r13), %r15
 	movq	REGS_R13(%r13), %r13
 	iretq
-SYM_CODE_END(fki_x86_user_enter)
+SYM_FUNC_END(fki_x86_user_enter)
+STACK_FRAME_NON_STANDARD fki_x86_user_enter
 
 /*
  * Temporary MSR_LSTAR target while executing Ring 3 user code.
@@ -375,6 +376,7 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	jmp	*%rax
 
 .Ldone_return:
+	ANNOTATE_NOENDBR
 	addq	$8, %rsp			/* undo 16-byte stack alignment pad */
 	popq	%r15
 	popq	%r14
@@ -415,6 +417,7 @@ SYM_CODE_END(fki_x86_idt_stubs)
  * XNU's own vm_fault/recover_table handler while Linux always runs on its own IDT.
  */
 SYM_FUNC_START(fki_x86_kern_idt_load)
+	ENDBR
 	cmpl	$0, fki_x86_kern_idt_armed(%rip)
 	jz	1f
 	lidt	fki_x86_kern_idtr(%rip)
@@ -423,6 +426,7 @@ SYM_FUNC_START(fki_x86_kern_idt_load)
 SYM_FUNC_END(fki_x86_kern_idt_load)
 
 SYM_FUNC_START(fki_x86_linux_idt_load)
+	ENDBR
 	cmpl	$0, fki_x86_kern_idt_armed(%rip)
 	jz	1f
 	lidt	fki_x86_linux_idtr(%rip)
