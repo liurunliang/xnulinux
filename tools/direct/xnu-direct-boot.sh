@@ -829,10 +829,14 @@ resolve_boot_args() {
       return 1
       ;;
   esac
+  local bt_override=10
+  if ls "$SYSFS_ROOT/class/bluetooth"/hci* >/dev/null 2>&1; then
+    bt_override=1
+  fi
   if [ -n "$ROOT_UUID" ]; then
-    BOOT_ARGS="debug=0x14e serial=3 -v cpus=$EFF_CPUS ${amfi_flag:+$amfi_flag }lp-sip0=$sip_val bt-transport-override=10"
+    BOOT_ARGS="debug=0x14e serial=3 -v cpus=$EFF_CPUS ${amfi_flag:+$amfi_flag }lp-sip0=$sip_val bt-transport-override=$bt_override"
   else
-    BOOT_ARGS="debug=0x14e serial=3 -v cpus=$EFF_CPUS rd=md0 ${amfi_flag:+$amfi_flag }lp-sip0=$sip_val bt-transport-override=10"
+    BOOT_ARGS="debug=0x14e serial=3 -v cpus=$EFF_CPUS rd=md0 ${amfi_flag:+$amfi_flag }lp-sip0=$sip_val bt-transport-override=$bt_override"
   fi
   [ "$EFF_GPU" != "off" ] && BOOT_ARGS="$BOOT_ARGS xm2v-remote=1"
   if [ "$FB_WIDTH" -gt 0 ] && [ "$FB_HEIGHT" -gt 0 ]; then

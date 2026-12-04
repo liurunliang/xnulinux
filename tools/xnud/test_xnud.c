@@ -756,6 +756,104 @@ static void test_system_integration(const char *tmp)
 	      dv[0] == '\0' && dm[0] == '\0');
 }
 
+struct bt_pkt_log {
+	size_t count;
+	uint8_t pkts[8][32];
+	size_t lens[8];
+};
+
+static void record_bt_pkt(const uint8_t *pkt, size_t len, void *ctx)
+{
+	struct bt_pkt_log *log = (struct bt_pkt_log *)ctx;
+	if (log->count < 8) {
+		size_t n = len < 32 ? len : 32;
+		memcpy(log->pkts[log->count], pkt, n);
+		log->lens[log->count] = len;
+	}
+	log->count++;
+}
+
+static void test_bt_h4_bridge(const char *tmp)
+{
+	printf("=== test_bt_h4_bridge ===\n");
+
+	/* 1. H4 parser handles fragmented + coalesced CMD/ACL/SCO + stray resync bytes */
+	uint8_t h4buf[1024];
+	struct xnud_bt_h4_parser p;
+	xnud_bt_h4_init(&p, h4buf, sizeof(h4buf));
+	struct bt_pkt_log log;
+	memset(&log, 0, sizeof(log));
+
+	/* Leading stray 0x00, 0xFF + HCI Reset (4B) + split ACL (9B) + SCO (6B) */
+	const uint8_t part1[] = { 0x00, 0xff, 0x01, 0x03, 0x0c, 0x00, 0x02, 0x01, 0x20 };
+	const uint8_t part2[] = { 0x04, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x03, 0x02, 0x00, 0x02, 0xaa, 0xbb };
+	size_t n1 = xnud_bt_h4_feed(&p, part1, sizeof(part1), record_bt_pkt, &log);
+	size_t n2 = xnud_bt_h4_feed(&p, part2, sizeof(part2), record_bt_pkt, &log);
+	CHECK("H4 parser splits coalesced + fragmented CMD/ACL/SCO and skips stray bytes",
+	      n1 == 1 && n2 == 2 && log.count == 3);
+	CHECK("H4 CMD Reset decoded intact",
+	      log.lens[0] == 4 && log.pkts[0][0] == 0x01 && log.pkts[0][1] == 0x03);
+	CHECK("H4 ACL packet reassembled across read boundary",
+	      log.lens[1] == 9 && log.pkts[1][0] == 0x02 && log.pkts[1][5] == 0xde && log.pkts[1][8] == 0xef);
+	CHECK("H4 SCO packet decoded intact",
+	      log.lens[2] == 6 && log.pkts[2][0] == 0x03 && log.pkts[2][5] == 0xbb);
+
+	/* 2. sysfs HCI discovery picks lowest hciN and ignores non-hci files */
+	char btdir[512];
+	snprintf(btdir, sizeof(btdir), "%s/bt_class", tmp);
+	mkdir_p(btdir);
+	char sub[640];
+	snprintf(sub, sizeof(sub), "%s/hci2", btdir); mkdir_p(sub);
+	snprintf(sub, sizeof(sub), "%s/hci0", btdir); mkdir_p(sub);
+	snprintf(sub, sizeof(sub), "%s/hci0:1", btdir); mkdir_p(sub);
+	snprintf(sub, sizeof(sub), "%s/rfkill", btdir); mkdir_p(sub);
+	CHECK("find_hci_dev picks lowest valid hci0", xnud_bt_find_hci_dev_path(btdir) == 0);
+	CHECK("find_hci_dev returns -1 on missing dir", xnud_bt_find_hci_dev_path("/nonexistent/bt_dir") == -1);
+
+	/* 3. Vendor-specific command filter protects Intel/Realtek, passes Broadcom/standard SIG */
+	const uint8_t cmd_reset[] = { 0x01, 0x03, 0x0c, 0x00 };
+	const uint8_t cmd_bcm_baud[] = { 0x01, 0x18, 0xfc, 0x06, 0, 0, 0x00, 0xc2, 0x01, 0x00 };
+	const uint8_t cmd_apple_vsc[] = { 0x01, 0x45, 0xfe, 0x02, 0x01, 0x01 };
+	uint8_t rep[16];
+	size_t rlen = sizeof(rep);
+	CHECK("standard SIG HCI command passes straight to Intel controller",
+	      !xnud_bt_synth_vsc_reply(0x0002, cmd_reset, sizeof(cmd_reset), rep, &rlen));
+	rlen = sizeof(rep);
+	CHECK("BCM baud VSC on Intel returns synthetic Command Complete Success",
+	      xnud_bt_synth_vsc_reply(0x0002, cmd_bcm_baud, sizeof(cmd_bcm_baud), rep, &rlen) &&
+	      rlen == 7 && rep[0] == 0x04 && rep[1] == 0x0e && rep[4] == 0x18 && rep[5] == 0xfc && rep[6] == 0x00);
+	rlen = sizeof(rep);
+	CHECK("unknown Apple VSC on Intel returns synthetic Unknown HCI Command (0x01)",
+	      xnud_bt_synth_vsc_reply(0x0002, cmd_apple_vsc, sizeof(cmd_apple_vsc), rep, &rlen) &&
+	      rlen == 7 && rep[4] == 0x45 && rep[5] == 0xfe && rep[6] == 0x01);
+	const uint8_t cmd_bcm_vcfg[] = { 0x01, 0x79, 0xfc, 0x00 };
+	rlen = sizeof(rep);
+	CHECK("BCM Read_Verbose_Config_Version_Info (0xfc79) on Intel returns 13B baseline reply",
+	      xnud_bt_synth_vsc_reply(0x0002, cmd_bcm_vcfg, sizeof(cmd_bcm_vcfg), rep, &rlen) &&
+	      rlen == 13 && rep[2] == 0x0a && rep[4] == 0x79 && rep[5] == 0xfc && rep[6] == 0x00 && rep[7] == 0x3f);
+	const uint8_t cmd_bcm_uhe[] = { 0x01, 0xfe, 0xfc, 0x01, 0x04 };
+	rlen = sizeof(rep);
+	CHECK("BCM Read_FW_Info UHE mode (0xfcfe) on Intel reports normal mode (0x02)",
+	      xnud_bt_synth_vsc_reply(0x0002, cmd_bcm_uhe, sizeof(cmd_bcm_uhe), rep, &rlen) &&
+	      rlen == 10 && rep[6] == 0x00 && rep[7] == 0x04 && rep[8] == 0x01 && rep[9] == 0x02);
+	rlen = sizeof(rep);
+	CHECK("native Broadcom controller receives BCM VSC directly",
+	      !xnud_bt_synth_vsc_reply(0x000f, cmd_bcm_baud, sizeof(cmd_bcm_baud), rep, &rlen));
+
+	/* 4. LE random own-address detection for strict BT 5.x controllers */
+	const uint8_t le_scan_rand[] = { 0x01, 0x0b, 0x20, 0x07, 0x00, 0xe0, 0x01, 0x30, 0x00, 0x01, 0x00 };
+	const uint8_t le_scan_pub[]  = { 0x01, 0x0b, 0x20, 0x07, 0x00, 0xe0, 0x01, 0x30, 0x00, 0x00, 0x00 };
+	const uint8_t le_ext_rand[]  = { 0x01, 0x41, 0x20, 0x08, 0x03, 0x00, 0x01, 0x00, 0xe0, 0x01, 0x30, 0x00 };
+	CHECK("LE_Set_Scan_Parameters with Random own addr requires seeding",
+	      xnud_bt_cmd_uses_random_own_addr(le_scan_rand, sizeof(le_scan_rand)));
+	CHECK("LE_Set_Scan_Parameters with Public own addr does not require seeding",
+	      !xnud_bt_cmd_uses_random_own_addr(le_scan_pub, sizeof(le_scan_pub)));
+	CHECK("LE_Set_Extended_Scan_Parameters with RPA/Random own addr requires seeding",
+	      xnud_bt_cmd_uses_random_own_addr(le_ext_rand, sizeof(le_ext_rand)));
+	CHECK("non-LE HCI command does not require LE random addr seeding",
+	      !xnud_bt_cmd_uses_random_own_addr(cmd_reset, sizeof(cmd_reset)));
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/test-xnud-XXXXXX";
@@ -770,6 +868,7 @@ int main(void)
 	test_drm_dmabuf_and_multidisplay();
 	test_hostctl_bridge(tmp);
 	test_system_integration(tmp);
+	test_bt_h4_bridge(tmp);
 
 	rm_rf(tmp);
 

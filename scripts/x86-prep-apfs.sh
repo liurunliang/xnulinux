@@ -247,6 +247,40 @@ PLIST
   echo "  [OK] XnuHostBar.app + LaunchAgent"
 fi
 
+# 5c. Stage xnu-bluetool LaunchDaemon (com.apple.BlueTool XPC responder for H4 bluetoothd)
+BLUETOOL_SRC="$ARTIFACTS/xnu-bluetool"
+if [ -f "$BLUETOOL_SRC" ]; then
+  mkdir -p "$TPREFIX/Library/Application Support/xnulinux" "$TPREFIX/Library/LaunchDaemons"
+  cp -f "$BLUETOOL_SRC" "$TPREFIX/Library/Application Support/xnulinux/xnu-bluetool"
+  chmod 0755 "$TPREFIX/Library/Application Support/xnulinux/xnu-bluetool"
+  chown 0:0 "$TPREFIX/Library/Application Support/xnulinux/xnu-bluetool" 2>/dev/null || true
+  cat > "$TPREFIX/Library/LaunchDaemons/xnulinux.bluetool.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>xnulinux.bluetool</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>MachServices</key>
+  <dict>
+    <key>com.apple.BlueTool</key>
+    <true/>
+  </dict>
+  <key>POSIXSpawnType</key>
+  <string>Adaptive</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Library/Application Support/xnulinux/xnu-bluetool</string>
+  </array>
+</dict>
+</plist>
+PLIST
+  chmod 0644 "$TPREFIX/Library/LaunchDaemons/xnulinux.bluetool.plist"
+  echo "  [OK] xnu-bluetool + xnulinux.bluetool.plist (com.apple.BlueTool XPC)"
+fi
+
 # 6. Stage Linux <-> macOS Finder shared folder auto-mounter (/Volumes/Linux)
 if [ -f "$ROOT/tools/hosted/xnu-share-mount.sh" ]; then
   cp -f "$ROOT/tools/hosted/xnu-share-mount.sh" "$TPREFIX/Library/Application Support/xnulinux/xnu-share-mount.sh"
@@ -363,13 +397,15 @@ disable_list = [
     "com.apple.PerfPowerServicesExtended",
     "com.apple.oahd",
     "com.apple.oahd-root-helper",
-    "com.apple.bluetoothd",
     "com.apple.airportd",
     "com.apple.wifid",
     "com.apple.kernelmanagerd",
+    "com.apple.BlueTool",
 ]
 for label in disable_list:
     disabled[label] = True
+# Native Bluetooth runs via bluetoothd H4 UART (/dev/cu.BLTH <-> xnud_bt).
+disabled.pop("com.apple.bluetoothd", None)
 
 if has_audio:
     disabled.pop("com.apple.audio.coreaudiod", None)

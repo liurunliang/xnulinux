@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: APSL-2.0
-// XnuChan: /dev/xnuchan1, the hosted system's end of the host's byte channel 1 (on the Linux side, fki's /dev/xnu-chan1).
+// XnuChan: character devices for the hosted system's ends of FKI byte channels:
+//   - /dev/xnuchan1 (channel 1, uid 501, mode 0600): host control bridge (XnuHostBar)
+//   - /dev/cu.BLTH  (channel 2, root:wheel, mode 0600): Bluetooth HCI H4 UART transport for bluetoothd
 //
-// A character device for one user process: owner uid 501, mode 0600, and one open at a time. While it is open another
-// open(2) fails with EBUSY, whoever asks: no second process of the same user reads the first one's bytes or writes its own
-// among them. (Descriptors the opener hands on, to a child or over a socket, are the opener's business.)
+// Each device allows one open at a time (EBUSY while open).
 //
-// The channel is a ring of bytes each way in the host's memory (LINUX64_CALL_CHAN, bsd/kern/linux64_host.c). A read or a
+// Each channel is a ring of bytes each way in the host's memory (LINUX64_CALL_CHAN, bsd/kern/linux64_host.c). A read or a
 // write here moves what waits or fits and never waits in the host; with nothing to do it sleeps until the host's event for
 // the channel says to look again (chanEvent, in a thread call). No thread polls, and an idle channel costs nothing.
 //
@@ -39,8 +39,11 @@
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/filio.h>
+#include <sys/ioccom.h>
 #include <sys/proc.h>
 #include <sys/select.h>
+#include <sys/termios.h>
+#include <sys/ttycom.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <linux64/linux64_abi.h>
@@ -55,19 +58,49 @@ unsigned int linux64_chan_state(unsigned int chan, unsigned long *in, unsigned l
 }
 
 namespace {
-constexpr unsigned int kChan = 1;            // the host's channel, and the device's minor number
 constexpr unsigned long kBounce = 64 * 1024; // the largest piece one call into the host moves
-constexpr uid_t kOwner = 501;                // the first user account
-constexpr gid_t kGroup = 20;                 // staff
+constexpr unsigned long kIOSSIOSPEED = _IOW('T', 2, speed_t);
 
-volatile UInt32 gOpen;      // 1 while the device is open
-// One thread at a time in the channel (the ring has one reader and one writer), in the bounce buffer, and between finding
-// nothing to do and sleeping or being recorded for select: chanEvent takes the lock to wake, so it cannot come in between.
-// It is also the lock selrecord and selwakeup want held around them for kqueue (the selinfo's knotes).
-IOLock *gLock;
-int gEvent;                 // what readers and writers sleep on (its address)
-uint8_t *gBounce;
-struct selinfo gReadSel, gWriteSel;
+struct ChanSlot {
+    unsigned int chan;
+    const char *devName;
+    uid_t owner;
+    gid_t group;
+    int mode;
+    bool isTty;
+
+    volatile UInt32 open;
+    IOLock *lock;
+    int event;
+    uint8_t *bounce;
+    struct selinfo readSel, writeSel;
+    struct termios tio;
+};
+
+ChanSlot gSlots[] = {
+    { 1, "xnuchan1", 501, 20, 0600, false, 0, nullptr, 0, nullptr, {}, {}, {} },
+    { 2, "cu.BLTH",  0,   0,  0600, true,  0, nullptr, 0, nullptr, {}, {}, {} },
+};
+constexpr size_t kNumSlots = sizeof(gSlots) / sizeof(gSlots[0]);
+
+ChanSlot *slotForDev(dev_t dev)
+{
+    unsigned int m = (unsigned int)minor(dev);
+    for (size_t i = 0; i < kNumSlots; i++) {
+        if (gSlots[i].chan == m)
+            return &gSlots[i];
+    }
+    return nullptr;
+}
+
+void initDefaultTermios(struct termios *tio)
+{
+    bzero(tio, sizeof(*tio));
+    tio->c_cflag = CS8 | CREAD | CLOCAL | CRTSCTS;
+    tio->c_cc[VMIN] = 1;
+    tio->c_ispeed = B115200;
+    tio->c_ospeed = B115200;
+}
 
 // The host's errors are Linux's numbers; the ones a channel gives (EBADF, EBUSY, ENODEV, EINVAL, EPIPE) are the same here.
 int hostError(long result)
@@ -76,58 +109,71 @@ int hostError(long result)
 }
 
 // The host's event for the channel: bytes after there were none, room after there was none, its device opened or closed.
-void chanEvent(void *)
+void chanEvent(void *arg)
 {
-    IOLockLock(gLock);
-    IOLockWakeup(gLock, &gEvent, false);
-    selwakeup(&gReadSel);
-    selwakeup(&gWriteSel);
-    IOLockUnlock(gLock);
+    ChanSlot *s = (ChanSlot *)arg;
+    IOLockLock(s->lock);
+    IOLockWakeup(s->lock, &s->event, false);
+    selwakeup(&s->readSel);
+    selwakeup(&s->writeSel);
+    IOLockUnlock(s->lock);
 }
 
 int chanOpen(dev_t dev, int, int, proc_t)
 {
-    if (minor(dev) != kChan)
+    ChanSlot *s = slotForDev(dev);
+    if (!s)
         return ENXIO;
-    if (!OSCompareAndSwap(0, 1, &gOpen))
+    if (!OSCompareAndSwap(0, 1, &s->open))
         return EBUSY;
-    int err = linux64_chan_open(kChan, chanEvent, nullptr);
+    int err = linux64_chan_open(s->chan, chanEvent, s);
     if (err) {
-        OSCompareAndSwap(1, 0, &gOpen);
+        OSCompareAndSwap(1, 0, &s->open);
         return hostError(err);
+    }
+    if (s->isTty) {
+        IOLockLock(s->lock);
+        initDefaultTermios(&s->tio);
+        IOLockUnlock(s->lock);
     }
     return 0;
 }
 
 // The last close of the one open: no read, write or select of it is in progress.
-int chanClose(dev_t, int, int, proc_t)
+int chanClose(dev_t dev, int, int, proc_t)
 {
-    linux64_chan_close(kChan);   // (without gLock: it waits for chanEvent, which takes it)
-    IOLockLock(gLock);
-    selthreadclear(&gReadSel);   // what a select or a kevent recorded is let go with the device
-    selthreadclear(&gWriteSel);
-    IOLockUnlock(gLock);
-    OSCompareAndSwap(1, 0, &gOpen);
+    ChanSlot *s = slotForDev(dev);
+    if (!s)
+        return ENXIO;
+    linux64_chan_close(s->chan);   // (without s->lock: it waits for chanEvent, which takes it)
+    IOLockLock(s->lock);
+    selthreadclear(&s->readSel);   // what a select or a kevent recorded is let go with the device
+    selthreadclear(&s->writeSel);
+    IOLockUnlock(s->lock);
+    OSCompareAndSwap(1, 0, &s->open);
     return 0;
 }
 
-int chanRead(dev_t, struct uio *uio, int ioflag)
+int chanRead(dev_t dev, struct uio *uio, int ioflag)
 {
+    ChanSlot *s = slotForDev(dev);
+    if (!s)
+        return ENXIO;
     int err = 0;
 
-    IOLockLock(gLock);
+    IOLockLock(s->lock);
     while (uio_resid(uio) > 0) {
         unsigned long want = (unsigned long)uio_resid(uio), in, out;
-        long n = linux64_chan_read(kChan, gBounce, want < kBounce ? want : kBounce);
+        long n = linux64_chan_read(s->chan, s->bounce, want < kBounce ? want : kBounce);
         if (n > 0) {
-            err = uiomove((const char *)gBounce, (int)n, uio);
+            err = uiomove((const char *)s->bounce, (int)n, uio);
             break;
         }
         if (n < 0) {
             err = hostError(n);
             break;
         }
-        unsigned int state = linux64_chan_state(kChan, &in, &out);
+        unsigned int state = linux64_chan_state(s->chan, &in, &out);
         if (in)
             continue;   // (they came between the two calls)
         if (state & LINUX64_CHAN_HUP)
@@ -136,24 +182,27 @@ int chanRead(dev_t, struct uio *uio, int ioflag)
             err = EAGAIN;
             break;
         }
-        if (IOLockSleep(gLock, &gEvent, THREAD_ABORTSAFE) != THREAD_AWAKENED) {
+        if (IOLockSleep(s->lock, &s->event, THREAD_ABORTSAFE) != THREAD_AWAKENED) {
             err = EINTR;
             break;
         }
     }
-    IOLockUnlock(gLock);
+    IOLockUnlock(s->lock);
     return err;
 }
 
 // An error after some of it was written: the system call returns what was written for EAGAIN and EINTR, the error otherwise.
-int chanWrite(dev_t, struct uio *uio, int ioflag)
+int chanWrite(dev_t dev, struct uio *uio, int ioflag)
 {
+    ChanSlot *s = slotForDev(dev);
+    if (!s)
+        return ENXIO;
     int err = 0;
 
-    IOLockLock(gLock);
+    IOLockLock(s->lock);
     while (uio_resid(uio) > 0) {
         unsigned long left = (unsigned long)uio_resid(uio), in, out;
-        unsigned int state = linux64_chan_state(kChan, &in, &out);
+        unsigned int state = linux64_chan_state(s->chan, &in, &out);
         if (!(state & LINUX64_CHAN_OPEN) || (state & LINUX64_CHAN_HUP)) {
             err = EPIPE;
             break;
@@ -163,7 +212,7 @@ int chanWrite(dev_t, struct uio *uio, int ioflag)
                 err = EAGAIN;
                 break;
             }
-            if (IOLockSleep(gLock, &gEvent, THREAD_ABORTSAFE) != THREAD_AWAKENED) {
+            if (IOLockSleep(s->lock, &s->event, THREAD_ABORTSAFE) != THREAD_AWAKENED) {
                 err = EINTR;
                 break;
             }
@@ -173,16 +222,16 @@ int chanWrite(dev_t, struct uio *uio, int ioflag)
         unsigned long n = left < out ? left : out;
         if (n > kBounce)
             n = kBounce;
-        err = uiomove((const char *)gBounce, (int)n, uio);
+        err = uiomove((const char *)s->bounce, (int)n, uio);
         if (err)
             break;
-        long done = linux64_chan_write(kChan, gBounce, n);
+        long done = linux64_chan_write(s->chan, s->bounce, n);
         if (done != (long)n) {   // the host's device closed meanwhile
             err = done < 0 ? hostError(done) : EIO;
             break;
         }
     }
-    IOLockUnlock(gLock);
+    IOLockUnlock(s->lock);
     return err;
 }
 
@@ -190,27 +239,34 @@ int chanWrite(dev_t, struct uio *uio, int ioflag)
 // Recorded ready or not, under the lock chanEvent takes before it wakes: select(2) ignores a record it does not need, and a
 // kevent is on the selinfo's list only by being recorded here (filt_spec_common), which a later event of an EV_CLEAR one
 // depends on, its last look having found the device ready.
-int chanSelect(dev_t, int which, void *wql, proc_t p)
+int chanSelect(dev_t dev, int which, void *wql, proc_t p)
 {
+    ChanSlot *s = slotForDev(dev);
+    if (!s)
+        return 1;
     unsigned long in, out, ready = 0;
 
-    IOLockLock(gLock);
-    unsigned int state = linux64_chan_state(kChan, &in, &out);
+    IOLockLock(s->lock);
+    unsigned int state = linux64_chan_state(s->chan, &in, &out);
     if (which == FREAD) {
         ready = in ? in : (state & LINUX64_CHAN_HUP) ? 1 : 0;
-        selrecord(p, &gReadSel, wql);
+        selrecord(p, &s->readSel, wql);
     } else if (which == FWRITE) {
         ready = out ? out : (state & LINUX64_CHAN_HUP) ? 1 : 0;
-        selrecord(p, &gWriteSel, wql);
+        selrecord(p, &s->writeSel, wql);
     }
-    IOLockUnlock(gLock);
+    IOLockUnlock(s->lock);
     return ready < INT_MAX ? (int)ready : INT_MAX;
 }
 
 // fcntl(F_SETFL) asks the device with FIONBIO and FIOASYNC and fails when it refuses: a descriptor is made non-blocking
 // that way. (The flag itself is the file's: reads and writes get it as IO_NDELAY.)
-int chanIoctl(dev_t, u_long cmd, caddr_t data, int, proc_t)
+// TTY-mode channels (/dev/cu.BLTH) also accept POSIX termios and serial ioctls used by bluetoothd's H4 UART transport.
+int chanIoctl(dev_t dev, u_long cmd, caddr_t data, int, proc_t)
 {
+    ChanSlot *s = slotForDev(dev);
+    if (!s)
+        return ENXIO;
     unsigned long in, out;
 
     switch (cmd) {
@@ -219,10 +275,41 @@ int chanIoctl(dev_t, u_long cmd, caddr_t data, int, proc_t)
     case FIOASYNC:
         return *(int *)data ? ENOTTY : 0;   // no SIGIO from here
     case FIONREAD:
-        IOLockLock(gLock);   // (not beside a read, which moves what is counted)
-        linux64_chan_state(kChan, &in, &out);
-        IOLockUnlock(gLock);
+        IOLockLock(s->lock);   // (not beside a read, which moves what is counted)
+        linux64_chan_state(s->chan, &in, &out);
+        IOLockUnlock(s->lock);
         *(int *)data = in < INT_MAX ? (int)in : INT_MAX;
+        return 0;
+    }
+
+    if (!s->isTty)
+        return ENOTTY;
+
+    switch (cmd) {
+    case TIOCGETA:
+        IOLockLock(s->lock);
+        bcopy(&s->tio, data, sizeof(s->tio));
+        IOLockUnlock(s->lock);
+        return 0;
+    case TIOCSETA:
+    case TIOCSETAW:
+    case TIOCSETAF:
+        IOLockLock(s->lock);
+        bcopy(data, &s->tio, sizeof(s->tio));
+        IOLockUnlock(s->lock);
+        return 0;
+    case TIOCEXCL:
+    case TIOCNXCL:
+    case TIOCFLUSH:
+    case TIOCSDTR:
+    case TIOCCDTR:
+    case TIOCMSET:
+    case TIOCMBIS:
+    case TIOCMBIC:
+    case kIOSSIOSPEED:
+        return 0;
+    case TIOCMGET:
+        *(int *)data = TIOCM_CAR | TIOCM_CTS | TIOCM_DSR | TIOCM_DTR | TIOCM_RTS;
         return 0;
     }
     return ENOTTY;
@@ -255,29 +342,35 @@ public:
 
 OSDefineMetaClassAndStructors(XnuChan, IOService)
 
-// Matched on the IOBSD resource: devfs is there. The device stays for the system's life.
+// Matched on the IOBSD resource: devfs is there. The devices stay for the system's life.
 bool XnuChan::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
-    gLock = IOLockAlloc();
-    gBounce = (uint8_t *)IOMallocData(kBounce);
-    if (!gLock || !gBounce) {
-        IOLog("XnuChan: no memory\n");
-        return false;
+    for (size_t i = 0; i < kNumSlots; i++) {
+        gSlots[i].lock = IOLockAlloc();
+        gSlots[i].bounce = (uint8_t *)IOMallocData(kBounce);
+        initDefaultTermios(&gSlots[i].tio);
+        if (!gSlots[i].lock || !gSlots[i].bounce) {
+            IOLog("XnuChan: no memory for channel %u\n", gSlots[i].chan);
+            return false;
+        }
     }
     int major = cdevsw_add(-1, &gCdevsw);
     if (major < 0) {
         IOLog("XnuChan: no character device slot\n");
         return false;
     }
-    if (!devfs_make_node(makedev(major, kChan), DEVFS_CHAR, kOwner, kGroup, 0600, "xnuchan%u", kChan)) {
-        IOLog("XnuChan: no /dev/xnuchan%u\n", kChan);
-        cdevsw_remove(major, &gCdevsw);
-        return false;
+    for (size_t i = 0; i < kNumSlots; i++) {
+        ChanSlot *s = &gSlots[i];
+        if (!devfs_make_node(makedev(major, s->chan), DEVFS_CHAR, s->owner, s->group, s->mode, "%s", s->devName)) {
+            IOLog("XnuChan: no /dev/%s\n", s->devName);
+            cdevsw_remove(major, &gCdevsw);
+            return false;
+        }
+        IOLog("XnuChan: /dev/%s (host channel %u)\n", s->devName, s->chan);
     }
     registerService();
-    IOLog("XnuChan: /dev/xnuchan%u (host channel %u)\n", kChan, kChan);
     return true;
 }
 

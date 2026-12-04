@@ -39,7 +39,6 @@ DISABLED_DESKTOP_DAEMONS = [
     "com.apple.PerfPowerServicesExtended",
     "com.apple.oahd",
     "com.apple.oahd-root-helper",
-    "com.apple.bluetoothd",
     "com.apple.airportd",
     "com.apple.wifid",
     "com.apple.backupd",
@@ -53,6 +52,9 @@ DISABLED_DESKTOP_DAEMONS = [
     # (driverkit.serial), leaving IOUserResources permanently busy=1 and
     # stalling WindowServer's IOKitWaitQuiet() for 240s on start/restart.
     "com.apple.kernelmanagerd",
+    # Host Linux already initializes host Bluetooth controller firmware;
+    # xnulinux.bluetool serves the com.apple.BlueTool XPC Mach service instead.
+    "com.apple.BlueTool",
 ]
 
 
@@ -325,6 +327,22 @@ def build_desktop_overlay(
             add_tar_bytes(tf, "Library/LaunchAgents/xnulinux.hostbar.plist", hostbar_plist_bytes, 0o644)
             print(f"  Staged Host Control menu bar app: {hostbar_app} -> /Library/Application Support/xnulinux/XnuHostBar.app")
 
+        # Stage xnu-bluetool LaunchDaemon (com.apple.BlueTool XPC responder for H4 bluetoothd)
+        bluetool_bin = bundle_dir.parent / "xnu-bluetool"
+        if bluetool_bin.is_file():
+            bluetool_plist_bytes = plistlib.dumps({
+                "Label": "xnulinux.bluetool",
+                "RunAtLoad": True,
+                "MachServices": {"com.apple.BlueTool": True},
+                "POSIXSpawnType": "Adaptive",
+                "ProgramArguments": ["/Library/Application Support/xnulinux/xnu-bluetool"],
+            })
+            add_tar_dir(tf, "Library/Application Support", 0o755)
+            add_tar_dir(tf, "Library/Application Support/xnulinux", 0o755)
+            add_tar_bytes(tf, "Library/Application Support/xnulinux/xnu-bluetool", bluetool_bin.read_bytes(), 0o755)
+            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.bluetool.plist", bluetool_plist_bytes, 0o644)
+            print(f"  Staged BlueTool XPC responder: {bluetool_bin} -> /Library/LaunchDaemons/xnulinux.bluetool.plist")
+
         # Stage Linux <-> macOS Finder shared folder auto-mounter (mount_webdav /Volumes/Linux)
         share_helper = ROOT / "tools/hosted/xnu-share-mount.sh"
         if share_helper.is_file():
@@ -439,7 +457,7 @@ ls -ld /mnt/private/var/db/dslocal/nodes/Default /mnt/Users/{args.user}
     tc_base = bundle_dir.parent / "macos26-os.apple.tc"
     if tc_tool.is_file() and (tc_base.is_file() or tc_out.is_file()):
         tc_targets = [str(bundle_dir)]
-        for extra in ("XnuAudio.driver", "xnu-clip-agent", "XnuHostBar.app"):
+        for extra in ("XnuAudio.driver", "xnu-clip-agent", "XnuHostBar.app", "xnu-bluetool"):
             ep = bundle_dir.parent / extra
             if ep.exists():
                 tc_targets.append(str(ep))

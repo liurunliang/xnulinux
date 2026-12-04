@@ -334,7 +334,10 @@ macOS 26.7.3 x86_64（XNU + XnuBus + 精简薄壳 kexts + 原生 Aqua Userspace�
 ### Phase 4：进阶外设生态 & 独立精简底座镜像
 
 1. **摄像头（高性价比）**：Linux `uvcvideo` (`/dev/video*`) → `xnud` 写入 `FKI_DEV_CAMERA` 共享帧环 → macOS 用户态 **CoreMediaIO Camera Extension**（无需写内核 kext，直接支持 FaceTime/Zoom/浏览器视频）。
-2. **原生蓝牙（可选）**：Linux `hci0` 原始 HCI 包透传 → `FKI_DEV_BT_HCI` → macOS 虚拟 USB HCI 驱动，直接复用原生 `IOBluetooth` 设置。
+2. **原生蓝牙（✅ 已完成并真机验证）**：
+   - 架构：宿主侧 `tools/xnud/xnud_bt.c` 独立零轮询 `poll()` 线程通过 Linux 原生 `AF_BLUETOOTH`/`BTPROTO_HCI`/`HCI_CHANNEL_USER` 接管物理 `hciN`（无 `libbluetooth-dev` 依赖，退出自动恢复 `HCIDEVUP`），经 FKI 字节通道 2（`/dev/xnu-chan2` ↔ `kexts/XnuChan` `/dev/cu.BLTH` POSIX TTY 接口，零新增 `fki_*` 符号）向 macOS 原生 `/usr/sbin/bluetoothd`（`bt-transport-override=1`）+ 未修改的 `IOBluetoothFamily`/`IOBluetoothHIDDriver` 透传完整 H4 HCI（CMD/ACL/SCO/EVT/ISO）。
+   - 非 Broadcom 硬件（Intel/Realtek/MediaTek 等）兼容层：`tools/hosted/xnu-bluetool.c`（Static TrustCache 签名，`RunAtLoad` 监听 `com.apple.BlueTool` Mach XPC）接管 Broadcom 固件下载请求并在早期启动竞态时自动拉起 `bluetoothd`；`xnud_bt.c` 将全部标准 SIG HCI 命令直通真实硬件，仅拦截非 Broadcom 控制器不支持的 Broadcom 私有 VSC（合成 `0xfc79` 基线芯片信息、`0xfcfe` 正常模式及 UART 命令）并在首次随机地址 LE 扫描/广播前按 Bluetooth Core Spec 注入 `HCI_LE_Set_Random_Address`（`0x2005`），解决 Intel 等严格 BT 5.x 控制器返回 `0x12`（Invalid Parameters）的问题。
+   - 实机与自动化测试：`tools/xnud/test_xnud`（ASan + UBSan **81/81** 通过，含 H4 拆粘包、sysfs 发现、VSC 过滤与 LE 随机地址检测）、纯 ALSA `HAVE_PULSE=0` 与 `tests/scripts/run.sh` 全绿；在 Intel 9460/9560 CNVi 蓝牙（`hci0`）实机冷启零手动干预自动上线，`system_profiler SPBluetoothDataType` 显示真实硬件地址、`State: On` 与完整服务集（`HFP AVRCP A2DP HID Braille LEA AACP GATT SerialPort`），macOS 原生「系统设置 → 蓝牙」开启并实时扫描发现周围真实蓝牙设备。
 3. **独立精简底座镜像 / UKI**：
    - 将 Phase 1 的“完整 Debian + `xnulinux-direct.target`”进一步收窄为只读 SquashFS / EROFS + UKI（仅含 Linux 6.12+ 内核、常见 x86_64 硬件固件 `linux-firmware` 子集、最小 glibc、Mesa/Vulkan ICD、libdrm、ALSA、iwd、udev、`xnud`、`fki.ko`、`xnu.ko`），整套底座镜像体积控制在 **300~500 MiB**；支持 A/B 分区原子升级。
 

@@ -102,6 +102,18 @@ if [ -f "$ROOT/tools/hosted/XnuHostBar.m" ] && [ -f "$ROOT/tools/hosted/XnuHostB
   SIGNED_TARGETS+=("$HOSTBAR_APP")
 fi
 
+# 5c. Build x86_64 com.apple.BlueTool XPC responder (xnu-bluetool) for native bluetoothd H4
+if [ -f "$ROOT/tools/hosted/xnu-bluetool.c" ]; then
+  clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -Wall -Wextra -Werror \
+    -isysroot "$SDK" \
+    -Wl,-adhoc_codesign \
+    "$ROOT/tools/hosted/xnu-bluetool.c" \
+    -o "$OUT_DIR/xnu-bluetool"
+  echo "=== Built x86_64 BlueTool XPC helper: $OUT_DIR/xnu-bluetool ==="
+  ls -lh "$OUT_DIR/xnu-bluetool"
+  SIGNED_TARGETS+=("$OUT_DIR/xnu-bluetool")
+fi
+
 # 6. Finalize Apple-compatible ad-hoc signatures (adds empty 8-byte CSSLOT_SIGNATURESLOT
 # required by x86_64 AMFI CoreTrust) and merge CDHashes into the v2 Static TrustCache.
 if [ -f "$ROOT/scripts/x86-trustcache.py" ]; then

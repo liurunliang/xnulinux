@@ -94,6 +94,7 @@ struct xnud_config {
 	const char *ctl_sock_path;
 	const char *dmabuf_sock_path;
 	const char *hostctl_chan_path;
+	const char *bt_chan_path;
 	const char *ready_file_path;
 };
 
@@ -343,5 +344,33 @@ void xnud_hostctl_collect_telemetry_paths(const char *proc_loadavg, const char *
 					  struct xnud_telemetry *out);
 void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
 			      char *resp_buf, size_t resp_cap);
+
+/* ---- xnud_bt.c ---- */
+struct xnud_bt;
+
+struct xnud_bt_h4_parser {
+	uint8_t *buf;
+	size_t cap;
+	size_t len;
+	size_t expected;
+};
+
+typedef void (*xnud_bt_h4_cb)(const uint8_t *pkt, size_t len, void *ctx);
+
+struct xnud_bt *xnud_bt_start(const struct xnud_config *cfg);
+void xnud_bt_stop(struct xnud_bt *bt);
+void xnud_bt_on_uevent(struct xnud_bt *bt, const struct xnud_uevent *ev);
+void xnud_bt_notify_guest_ready(struct xnud_bt *bt);
+void xnud_bt_format_status(const struct xnud_bt *bt, char *buf, size_t cap);
+
+/* Pure/testable H4 helpers for test_xnud.c */
+void xnud_bt_h4_init(struct xnud_bt_h4_parser *p, uint8_t *buf, size_t cap);
+void xnud_bt_h4_reset(struct xnud_bt_h4_parser *p);
+size_t xnud_bt_h4_feed(struct xnud_bt_h4_parser *p, const uint8_t *data, size_t len,
+		       xnud_bt_h4_cb cb, void *ctx);
+int xnud_bt_find_hci_dev_path(const char *sys_bt_dir);
+bool xnud_bt_synth_vsc_reply(uint16_t hw_manufacturer, const uint8_t *cmd, size_t cmd_len,
+			     uint8_t *reply, size_t *reply_len);
+bool xnud_bt_cmd_uses_random_own_addr(const uint8_t *pkt, size_t len);
 
 #endif /* XNUD_H */

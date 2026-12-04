@@ -72,6 +72,8 @@ DEFAULT_KEEP = [
     "com.apple.iokit.IOStorageFamily",
     "com.apple.iokit.IONetworkingFamily",
     "com.apple.iokit.IOHIDFamily",
+    "com.apple.iokit.IOBluetoothFamily",
+    "com.apple.driver.IOBluetoothHIDDriver",
     "com.apple.iokit.IOSurface",
     "com.apple.iokit.IOTimeSyncFamily",
     "com.apple.driver.watchdog",
