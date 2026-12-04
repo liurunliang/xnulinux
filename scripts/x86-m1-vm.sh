@@ -78,7 +78,11 @@ copy_elf_deps() {
 }
 
 copy_ko() {
-  local rel="$1" out="$2" base="/lib/modules/$KVER/$rel"
+  local rel="$1" out="$2"
+  local base="/lib/modules/$KVER/$rel"
+  if [ -r "/lib/modules/$KVER/modules.builtin" ] && grep -qxF "$rel" "/lib/modules/$KVER/modules.builtin"; then
+    return 0
+  fi
   if [ -r "$base" ]; then
     cp "$base" "$out"
   elif [ -r "$base.zst" ]; then
@@ -333,7 +337,7 @@ fi
 
 if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; then
   echo "=== [2] $TEST_MODE full multi-user macOS 26.7.3 HFS+ boot test ==="
-  insmod /lib/modules/virtio_blk.ko
+  [ -f /lib/modules/virtio_blk.ko ] && insmod /lib/modules/virtio_blk.ko
   ls -la /dev/vd*
   DISK_ARG=""
   M5_ARGS=""
@@ -352,7 +356,7 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
       nc -ll -p 8081 -e /bin/cat /tmp/www/m5_fb_demo &
     fi
     if [ "$REMOTE_GPU" = 1 ] && [ -x /bin/xm2v-relay ]; then
-      insmod /lib/modules/e1000.ko
+      [ -f /lib/modules/e1000.ko ] && insmod /lib/modules/e1000.ko
       ip link set lo up
       ip addr add 10.0.2.15/24 dev eth0
       ip link set eth0 up
@@ -436,6 +440,9 @@ if [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a
   rmmod fki 2>/dev/null || true
   echo "=== dmesg (fki / xnu / xnu-cons) ==="
   dmesg | grep -E "fki:|xnu:|xnu\]|xnu-cons\]|BUG|Oops|RIP:|Call Trace|general protection|page fault" | tail -n 500
+  if [ "$TEST_MODE" = "m7" ]; then
+    dmesg | grep "xnu-cons\] m7:" || true
+  fi
   echo "=== DONE (mode4=\$RC4) ==="
 elif [ "$TEST_MODE" = "m3b" ]; then
   echo "=== [2] M3b Apple macOS 26 KC + APFS boot test ==="
@@ -542,7 +549,7 @@ QEMU_ARGS=(
   -m "$QEMU_MEM"
   -kernel "$KIMG"
   -initrd "$INITRD"
-  -append "console=ttyS0 nokaslr no5lvl ibt=off pti=off nmi_watchdog=0 memmap=${CARVE_MB}M\$${CARVE_BASE} panic=-1"
+  -append "console=ttyS0 nokaslr no5lvl ibt=off pti=off nmi_watchdog=0 log_buf_len=8M memmap=${CARVE_MB}M\$${CARVE_BASE} panic=-1"
   -nographic
   -no-reboot
 )

@@ -769,6 +769,7 @@ def extract_ridiff_cryptex(
     out_frag,
     mirror_root_frag=None,
     existing_lower=None,
+    skip_mirror_syms=None,
 ):
     """Extract a RIDIFF10 sealed APFS cryptex into tar fragment(s)."""
     t0 = time.time()
@@ -950,6 +951,16 @@ def extract_ridiff_cryptex(
                     elen = len_flags & 0x00FFFFFFFFFFFFFF
                     file_exts.setdefault(ino, []).append((laddr, pblk, elen))
 
+            skip_syms = skip_mirror_syms or set()
+
+            def mirror_blocked(rel_path):
+                p = rel_path
+                while p:
+                    if p.lower() in skip_syms:
+                        return True
+                    p = os.path.dirname(p)
+                return False
+
             def emit_tree(parent_ino, rel_prefix):
                 nonlocal n_files, n_syms, n_bytes
                 for nm, cino, dt in sorted(children.get(parent_ino, []), key=lambda x: x[0]):
@@ -958,7 +969,7 @@ def extract_ridiff_cryptex(
                     priv_id, mode, uid, gid, mtime, fsz = inodes.get(cino, (cino, 0o755, 0, 0, 0, 0))
                     if dt == 4:  # directory
                         dirs[full] = (mode or 0o755, uid, gid, mtime)
-                        if mfh is not None:
+                        if mfh is not None and not mirror_blocked(rel):
                             mirror_dirs[rel] = (mode or 0o755, uid, gid, mtime)
                         emit_tree(cino, rel)
                     elif dt == 10:  # symlink
@@ -967,7 +978,7 @@ def extract_ridiff_cryptex(
                             raise RuntimeError(f"{label}: symlink {rel} missing com.apple.fs.symlink")
                         target = sxa[1].rstrip(b"\x00").decode("utf-8", "surrogateescape")
                         tar_write_entry(tfh, full, tarfile.SYMTYPE, mode or 0o777, uid, gid, linkname=target, mtime=mtime)
-                        if mfh is not None and rel.lower() not in existing_lower:
+                        if mfh is not None and rel.lower() not in existing_lower and not mirror_blocked(rel):
                             tar_write_entry(mfh, rel, tarfile.SYMTYPE, mode or 0o777, uid, gid, linkname=target, mtime=mtime)
                             existing_lower.add(rel.lower())
                         n_syms += 1
@@ -1023,7 +1034,7 @@ def extract_ridiff_cryptex(
                                     buf.extend(b"\x00" * (fsz - len(buf)))
                                 tar_write_entry(tfh, full, tarfile.REGTYPE, mode or 0o644, uid, gid, data=buf, mtime=mtime)
                                 n_bytes += len(buf)
-                        if mfh is not None and rel.lower() not in existing_lower:
+                        if mfh is not None and rel.lower() not in existing_lower and not mirror_blocked(rel):
                             # Hardlink from Cryptexes/OS/<rel> into /<rel> (zero duplicate disk space!)
                             tar_write_entry(mfh, rel, tarfile.LNKTYPE, mode or 0o644, uid, gid, linkname=full, mtime=mtime)
                             existing_lower.add(rel.lower())
@@ -1149,9 +1160,16 @@ def populate_hfs_via_qemu(root_dir, work_dir, stage_tar, hfs_img, disk_gb, refor
     elif not os.path.isfile(hfs_img):
         raise RuntimeError(f"existing HFS+ image not found: {hfs_img}")
 
-    kver = os.uname().release
-    kimg = f"/boot/vmlinuz-{kver}"
-    busybox = shutil.which("busybox")
+    kver = os.environ.get("KVER") or os.uname().release
+    kimg = os.environ.get("KERNEL")
+    if not kimg:
+        for cand in (f"/boot/vmlinuz-{kver}", f"/usr/lib/modules/{kver}/vmlinuz", f"/lib/modules/{kver}/vmlinuz"):
+            if os.access(cand, os.R_OK):
+                kimg = cand
+                break
+        else:
+            kimg = f"/boot/vmlinuz-{kver}"
+    busybox = os.environ.get("BUSYBOX") or shutil.which("busybox")
     if not busybox:
         raise RuntimeError("busybox not found")
 
@@ -1164,16 +1182,36 @@ def populate_hfs_via_qemu(root_dir, work_dir, stage_tar, hfs_img, disk_gb, refor
     for cmd in ("sh", "mount", "umount", "insmod", "tar", "find", "mkdir", "cp", "ln", "ls", "df", "sync", "poweroff", "cat", "dmesg", "echo", "chmod"):
         os.symlink("busybox", os.path.join(initdir, "bin", cmd))
 
+    mod_base = f"/lib/modules/{kver}"
+    builtin_file = os.path.join(mod_base, "modules.builtin")
+    builtins = set(open(builtin_file).read().splitlines()) if os.path.isfile(builtin_file) else set()
     mods = [
-        f"/lib/modules/{kver}/kernel/drivers/block/virtio_blk.ko.xz",
-        f"/lib/modules/{kver}/kernel/fs/nls/nls_utf8.ko.xz",
-        f"/lib/modules/{kver}/kernel/drivers/cdrom/cdrom.ko.xz",
-        f"/lib/modules/{kver}/kernel/fs/hfsplus/hfsplus.ko.xz",
+        "kernel/drivers/block/virtio_blk.ko",
+        "kernel/fs/nls/nls_utf8.ko",
+        "kernel/drivers/cdrom/cdrom.ko",
+        "kernel/fs/hfsplus/hfsplus.ko",
     ]
-    for m in mods:
-        out_ko = os.path.join(initdir, "lib/modules", os.path.basename(m)[:-3])
-        with open(out_ko, "wb") as f:
-            f.write(lzma.decompress(open(m, "rb").read()))
+    insmod_lines = []
+    for rel in mods:
+        if rel in builtins:
+            continue
+        p = os.path.join(mod_base, rel)
+        out_ko = os.path.join(initdir, "lib/modules", os.path.basename(rel))
+        if os.path.isfile(p):
+            shutil.copy2(p, out_ko)
+        elif os.path.isfile(p + ".zst"):
+            with open(out_ko, "wb") as f:
+                f.write(subprocess.check_output(["zstd", "-dc", p + ".zst"]))
+        elif os.path.isfile(p + ".xz"):
+            with open(out_ko, "wb") as f:
+                f.write(lzma.decompress(open(p + ".xz", "rb").read()))
+        elif os.path.isfile(p + ".gz"):
+            import gzip
+            with open(out_ko, "wb") as f:
+                f.write(gzip.decompress(open(p + ".gz", "rb").read()))
+        else:
+            raise FileNotFoundError(f"missing kernel module {p}(.zst|.xz|.gz)")
+        insmod_lines.append(f"insmod /lib/modules/{os.path.basename(rel)}")
 
     extra_cmd = ""
     if extra_keep_tar:
@@ -1195,6 +1233,7 @@ def populate_hfs_via_qemu(root_dir, work_dir, stage_tar, hfs_img, disk_gb, refor
 )
 """
 
+    insmod_block = "\n".join(insmod_lines)
     init_sh = os.path.join(initdir, "init")
     with open(init_sh, "w") as f:
         f.write(f"""#!/bin/sh
@@ -1202,10 +1241,7 @@ export PATH=/bin:/sbin
 mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
-insmod /lib/modules/virtio_blk.ko
-insmod /lib/modules/nls_utf8.ko
-insmod /lib/modules/cdrom.ko
-insmod /lib/modules/hfsplus.ko
+{insmod_block}
 echo "=== Mounting /dev/vdb (HFS+) on /mnt ==="
 mount -t hfsplus -o rw,force /dev/vdb /mnt || {{ dmesg | tail -n 30; poweroff -f; }}
 echo "=== Extracting /dev/vda into /mnt ==="
@@ -1412,6 +1448,7 @@ def main():
             cx_os_frag,
             mirror_root_frag=cx_os_mirror_frag,
             existing_lower=seen_lower,
+            skip_mirror_syms=seen_syms,
         )
         cx_app_dirs, _ = extract_ridiff_cryptex(
             "cryptex-app",
@@ -1457,21 +1494,31 @@ def main():
     print(f"  links.txt: {n_hardlinks} hardlinks emitted ({n_hardlinks_skipped} skipped)")
 
     # Merge all directories (parent-before-child sorted) so modes/uids/gids are exact before files extract.
-    # Skip any path that belongs to a symlink so dirs never shadow symlinks (e.g., etc -> private/etc).
+    # Skip any path that belongs to a symlink or descends through a symlink so dirs never shadow symlinks
+    # (e.g., etc -> private/etc, or cryptex-backed frameworks like AuthenticationServices.framework).
+    def has_symlink_ancestor(path):
+        p = path
+        while p:
+            if p.lower() in seen_syms:
+                return True
+            p = os.path.dirname(p)
+        return False
+
     merged_dirs = {}
     merged_dirs_lower = set()
     for dmap in (all_dirs, all_tpl_dirs, cx_os_dirs, cx_os_mirror_dirs, cx_app_dirs, link_dirs, overlay_dirs):
         for k, v in dmap.items():
+            if has_symlink_ancestor(k):
+                continue
             # Ensure every ancestor directory exists too
             p = k
             while p:
                 pl = p.lower()
-                if pl not in seen_syms:
-                    if pl not in merged_dirs_lower:
-                        merged_dirs[p] = v if p == k else (0o755, 0, 0, 0)
-                        merged_dirs_lower.add(pl)
-                    elif p == k and dmap is overlay_dirs and p in merged_dirs:
-                        merged_dirs[p] = v
+                if pl not in merged_dirs_lower:
+                    merged_dirs[p] = v if p == k else (0o755, 0, 0, 0)
+                    merged_dirs_lower.add(pl)
+                elif p == k and dmap is overlay_dirs and p in merged_dirs:
+                    merged_dirs[p] = v
                 p = os.path.dirname(p)
 
     dirs_frag = os.path.join(work_dir, "dirs.tarfrag")

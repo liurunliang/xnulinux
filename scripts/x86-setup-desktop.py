@@ -30,6 +30,14 @@ sys.path.insert(0, str(ROOT / "tools/hosted"))
 
 from gui_user import account_files
 
+ENABLED_DESKTOP_DAEMONS = [
+    # Re-enable GUI services disabled by scripts/x86-mk-rootfs.py for headless boots
+    "com.apple.WindowServer",
+    "com.apple.loginwindow",
+    "com.apple.CoreDisplay",
+    "com.apple.screensharingd",
+]
+
 DISABLED_DESKTOP_DAEMONS = [
     # Hardware/firmware services absent on hosted x86_64
     "com.apple.watchdogd",
@@ -78,9 +86,16 @@ def add_tar_dir(tf: tarfile.TarFile, arcname: str, mode: int, uid: int = 0, gid:
 
 
 def run_hfs_vm(work: Path, hfs_img: Path, share_dir: Path, init_body: str, extra_drive: Path | None = None):
-    kver = os.uname().release
-    kimg = f"/boot/vmlinuz-{kver}"
-    busybox = shutil.which("busybox")
+    kver = os.environ.get("KVER") or os.uname().release
+    kimg = os.environ.get("KERNEL")
+    if not kimg:
+        for cand in (f"/boot/vmlinuz-{kver}", f"/usr/lib/modules/{kver}/vmlinuz", f"/lib/modules/{kver}/vmlinuz"):
+            if os.access(cand, os.R_OK):
+                kimg = cand
+                break
+        else:
+            kimg = f"/boot/vmlinuz-{kver}"
+    busybox = os.environ.get("BUSYBOX") or shutil.which("busybox")
     if not busybox:
         raise RuntimeError("busybox not found")
     initdir = work / "initramfs"
@@ -92,34 +107,46 @@ def run_hfs_vm(work: Path, hfs_img: Path, share_dir: Path, init_body: str, extra
     for cmd in ("sh", "mount", "umount", "insmod", "tar", "find", "mkdir", "cp", "rm", "mv", "ln", "ls", "sync", "poweroff", "cat", "dmesg", "echo", "chmod", "chown"):
         os.symlink("busybox", initdir / "bin" / cmd)
 
+    mod_base = Path(f"/lib/modules/{kver}")
+    builtin_path = mod_base / "modules.builtin"
+    builtins = set(builtin_path.read_text().splitlines()) if builtin_path.exists() else set()
     mods = [
-        f"/lib/modules/{kver}/kernel/drivers/block/virtio_blk.ko.xz",
-        f"/lib/modules/{kver}/kernel/fs/nls/nls_utf8.ko.xz",
-        f"/lib/modules/{kver}/kernel/drivers/cdrom/cdrom.ko.xz",
-        f"/lib/modules/{kver}/kernel/fs/hfsplus/hfsplus.ko.xz",
-        f"/lib/modules/{kver}/kernel/fs/netfs/netfs.ko.xz",
-        f"/lib/modules/{kver}/kernel/net/9p/9pnet.ko.xz",
-        f"/lib/modules/{kver}/kernel/net/9p/9pnet_virtio.ko.xz",
-        f"/lib/modules/{kver}/kernel/fs/9p/9p.ko.xz",
+        "kernel/drivers/block/virtio_blk.ko",
+        "kernel/fs/nls/nls_utf8.ko",
+        "kernel/drivers/cdrom/cdrom.ko",
+        "kernel/fs/hfsplus/hfsplus.ko",
+        "kernel/fs/netfs/netfs.ko",
+        "kernel/net/9p/9pnet.ko",
+        "kernel/net/9p/9pnet_virtio.ko",
+        "kernel/fs/9p/9p.ko",
     ]
-    for m in mods:
-        out_ko = initdir / "lib/modules" / Path(m).name[:-3]
-        out_ko.write_bytes(lzma.decompress(Path(m).read_bytes()))
+    insmod_lines = []
+    for rel in mods:
+        if rel in builtins:
+            continue
+        p = mod_base / rel
+        out_ko = initdir / "lib/modules" / Path(rel).name
+        if p.exists():
+            shutil.copy2(p, out_ko)
+        elif p.with_suffix(".ko.zst").exists():
+            out_ko.write_bytes(subprocess.check_output(["zstd", "-dc", str(p.with_suffix(".ko.zst"))]))
+        elif p.with_suffix(".ko.xz").exists():
+            out_ko.write_bytes(lzma.decompress(p.with_suffix(".ko.xz").read_bytes()))
+        elif p.with_suffix(".ko.gz").exists():
+            import gzip
+            out_ko.write_bytes(gzip.decompress(p.with_suffix(".ko.gz").read_bytes()))
+        else:
+            raise FileNotFoundError(f"missing kernel module {p}(.zst|.xz|.gz)")
+        insmod_lines.append(f"insmod /lib/modules/{out_ko.name}")
 
+    insmod_block = "\n".join(insmod_lines)
     init_sh = initdir / "init"
     init_sh.write_text(f"""#!/bin/sh
 export PATH=/bin:/sbin
 mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
-insmod /lib/modules/virtio_blk.ko
-insmod /lib/modules/nls_utf8.ko
-insmod /lib/modules/cdrom.ko
-insmod /lib/modules/hfsplus.ko
-insmod /lib/modules/netfs.ko
-insmod /lib/modules/9pnet.ko
-insmod /lib/modules/9pnet_virtio.ko
-insmod /lib/modules/9p.ko
+{insmod_block}
 mount -t 9p -o trans=virtio,version=9p2000.L,rw xchg /share || {{ echo "9P_MOUNT_FAIL"; poweroff -f; }}
 mount -t hfsplus -o rw,force /dev/vda /mnt || {{ dmesg | tail -n 30; echo "HFS_MOUNT_FAIL"; poweroff -f; }}
 {init_body}
@@ -179,6 +206,8 @@ def build_desktop_overlay(
         return plistlib.loads(path.read_bytes()) if path.exists() else {}
 
     disabled = read_plist("disabled.plist")
+    for label in ENABLED_DESKTOP_DAEMONS:
+        disabled.pop(label, None)
     disabled.update({label: True for label in DISABLED_DESKTOP_DAEMONS})
     for label in ("com.apple.metadata.mds", "com.apple.Spotlight"):
         disabled[label] = False if enable_spotlight else disabled.get(label, True)
@@ -266,9 +295,12 @@ def build_desktop_overlay(
                 add_tar_bytes(tf, path, data, mode)
 
         # System desktop jobs & launchd disabled list (WindowServer/loginwindow/ScreenSharing enabled)
+        # On single-volume HFS+ (where mount-phase-2 is skipped), launchd loads
+        # /System/Library/LaunchDaemons directly at early boot without waiting on
+        # backgroundtaskmanagementd to approve /Library/LaunchDaemons.
         add_tar_dir(tf, "Library/LaunchAgents", 0o755)
         add_tar_dir(tf, "Library/GPUBundles", 0o755)
-        add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.awake.plist", awake_bytes, 0o644)
+        add_tar_bytes(tf, "System/Library/LaunchDaemons/xnulinux.awake.plist", awake_bytes, 0o644)
         add_tar_bytes(tf, "Library/LaunchAgents/xnulinux.nosaver.plist", nosaver_bytes, 0o644)
         add_tar_bytes(tf, "Library/Preferences/com.apple.keyboardtype.plist", kbd_bytes, 0o644)
         add_tar_bytes(tf, "private/var/db/com.apple.xpc.launchd/disabled.plist", disabled_bytes, 0o644)
@@ -296,11 +328,11 @@ def build_desktop_overlay(
             if prelogin_dylib.is_file():
                 add_tar_bytes(tf, "Library/Application Support/xnulinux/libxnu_prelogin_win.dylib",
                               prelogin_dylib.read_bytes(), 0o755)
-            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.desktop.plist", desktop_plist_bytes, 0o644)
-            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.pboard.plist", pboard_plist_bytes, 0o644)
-            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.thumbnails.plist", thumbnails_plist_bytes, 0o644)
-            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.quicklook.plist", quicklook_plist_bytes, 0o644)
-            add_tar_bytes(tf, "Library/LaunchDaemons/xnulinux.windowmanager.plist", windowmanager_plist_bytes, 0o644)
+            add_tar_bytes(tf, "System/Library/LaunchDaemons/xnulinux.desktop.plist", desktop_plist_bytes, 0o644)
+            add_tar_bytes(tf, "System/Library/LaunchDaemons/xnulinux.pboard.plist", pboard_plist_bytes, 0o644)
+            add_tar_bytes(tf, "System/Library/LaunchDaemons/xnulinux.thumbnails.plist", thumbnails_plist_bytes, 0o644)
+            add_tar_bytes(tf, "System/Library/LaunchDaemons/xnulinux.quicklook.plist", quicklook_plist_bytes, 0o644)
+            add_tar_bytes(tf, "System/Library/LaunchDaemons/xnulinux.windowmanager.plist", windowmanager_plist_bytes, 0o644)
             print(f"  Staged desktop shell: {desktop_bin} -> /Library/Application Support/xnulinux/xnu-desktop")
 
 
@@ -354,6 +386,7 @@ fi
 chown -R {args.uid}:20 /mnt/Users/{args.user}
 chmod 0755 /mnt/Users/{args.user}
 rm -rf /mnt/Library/GPUBundles/XnuCpuMetal.bundle
+rm -f /mnt/Library/LaunchDaemons/xnulinux.awake.plist /mnt/Library/LaunchDaemons/xnulinux.desktop.plist /mnt/Library/LaunchDaemons/xnulinux.pboard.plist /mnt/Library/LaunchDaemons/xnulinux.thumbnails.plist /mnt/Library/LaunchDaemons/xnulinux.quicklook.plist /mnt/Library/LaunchDaemons/xnulinux.windowmanager.plist
 """)
 
     print("=== [2/3] Building desktop overlay tar (gui-user + XnuCpuMetal.bundle + WindowServer enabled) ===")
