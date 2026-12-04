@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -58,6 +59,8 @@
 
 #define WIFI_SEC_SECURED      0x01
 #define WIFI_SEC_HAS_PMK      0x02
+#define WIFI_SEC_WPA3         0x04
+#define WIFI_SEC_WPA3_ONLY    0x08
 
 struct __attribute__((packed)) wifi_wire_hdr {
 	uint16_t type;
@@ -151,6 +154,7 @@ struct xnud_wifi {
 	struct xnud_wifi_ap cached_aps[WIFI_MAX_SCAN_APS];
 	size_t cached_ap_count;
 	uint64_t last_scan_ms;
+	uint64_t last_join_ms;
 };
 
 static void drain_pipe(int fd)
@@ -349,8 +353,15 @@ size_t xnud_wifi_parse_nmcli_scan(const char *text, struct xnud_wifi_ap *out, si
 					int sig = atoi(sig_s);
 					int rssi = xnud_wifi_signal_to_rssi(sig);
 					uint8_t sec_flags = 0;
-					if (sec_s[0] != '\0' && strcmp(sec_s, "--") != 0)
+					if (sec_s[0] != '\0' && strcmp(sec_s, "--") != 0) {
 						sec_flags |= WIFI_SEC_SECURED;
+						if (strstr(sec_s, "WPA3") != NULL) {
+							sec_flags |= WIFI_SEC_WPA3;
+							if (strstr(sec_s, "WPA2") == NULL &&
+							    strstr(sec_s, "WPA1") == NULL)
+								sec_flags |= WIFI_SEC_WPA3_ONLY;
+						}
+					}
 
 					/* Deduplicate by SSID: keep connected AP, else strongest RSSI. */
 					ssize_t dup = -1;
@@ -452,7 +463,8 @@ bool xnud_wifi_find_dev_path(const char *sys_net_dir, char *dev_out, size_t dev_
 
 /* ---- Safe subprocess runner (fork/execvp, zero shell) ---- */
 
-static int run_cmd_capture(char *const argv[], char *out, size_t out_cap, int timeout_ms)
+static int run_cmd_capture_ex(char *const argv[], char *out, size_t out_cap,
+			      int timeout_ms, bool merge_stderr)
 {
 	if (out && out_cap > 0)
 		out[0] = '\0';
@@ -468,14 +480,20 @@ static int run_cmd_capture(char *const argv[], char *out, size_t out_cap, int ti
 		return -1;
 	}
 	if (pid == 0) {
+		sigset_t empty;
+		sigemptyset(&empty);
+		sigprocmask(SIG_SETMASK, &empty, NULL);
 		int devnull = open("/dev/null", O_RDWR);
 		if (devnull >= 0) {
 			dup2(devnull, STDIN_FILENO);
-			dup2(devnull, STDERR_FILENO);
+			if (!merge_stderr)
+				dup2(devnull, STDERR_FILENO);
 			if (devnull > 2)
 				close(devnull);
 		}
 		dup2(pfd[1], STDOUT_FILENO);
+		if (merge_stderr)
+			dup2(pfd[1], STDERR_FILENO);
 		close(pfd[0]);
 		close(pfd[1]);
 		setenv("LC_ALL", "C", 1);
@@ -537,12 +555,81 @@ static int run_cmd_capture(char *const argv[], char *out, size_t out_cap, int ti
 	return -1;
 }
 
+static int run_cmd_capture(char *const argv[], char *out, size_t out_cap, int timeout_ms)
+{
+	return run_cmd_capture_ex(argv, out, out_cap, timeout_ms, false);
+}
+
 static void run_cmd_quiet(char *const argv[], int timeout_ms)
 {
 	(void)run_cmd_capture(argv, NULL, 0, timeout_ms);
 }
 
 /* ---- Host TAP xnu-wifi0 + NAT + dnsmasq for macOS en1 L2/L3 connectivity ---- */
+
+static void terminate_pid_wait(pid_t pid)
+{
+	if (pid <= 1 || pid == getpid())
+		return;
+	if (kill(pid, SIGTERM) != 0)
+		return;
+	for (int i = 0; i < 10; i++) {
+		if (kill(pid, 0) != 0 && errno == ESRCH)
+			return;
+		usleep(25000);
+	}
+	(void)kill(pid, SIGKILL);
+	for (int i = 0; i < 10; i++) {
+		if (kill(pid, 0) != 0 && errno == ESRCH)
+			return;
+		usleep(10000);
+	}
+}
+
+static void kill_orphaned_wifi_dnsmasq(void)
+{
+	DIR *dir = opendir("/proc");
+	if (!dir)
+		return;
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (!isdigit((unsigned char)de->d_name[0]))
+			continue;
+		char *end = NULL;
+		long pid = strtol(de->d_name, &end, 10);
+		if (!end || *end != '\0' || pid <= 1 || (pid_t)pid == getpid())
+			continue;
+		char path[64];
+		snprintf(path, sizeof(path), "/proc/%ld/cmdline", pid);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		char buf[512];
+		ssize_t r = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (r <= 0)
+			continue;
+		buf[r] = '\0';
+		bool has_dnsmasq = false, has_iface = false;
+		size_t pos = 0;
+		while (pos < (size_t)r) {
+			size_t len = strnlen(buf + pos, (size_t)r - pos);
+			const char *arg = buf + pos;
+			if (pos == 0) {
+				const char *base = strrchr(arg, '/');
+				base = base ? base + 1 : arg;
+				if (strcmp(base, "dnsmasq") == 0)
+					has_dnsmasq = true;
+			} else if (strcmp(arg, "--interface=" WIFI_TAP_NAME) == 0) {
+				has_iface = true;
+			}
+			pos += len + 1;
+		}
+		if (has_dnsmasq && has_iface)
+			terminate_pid_wait((pid_t)pid);
+	}
+	closedir(dir);
+}
 
 static void stop_wifi_dnsmasq(struct xnud_wifi *wf)
 {
@@ -570,50 +657,28 @@ static void stop_wifi_dnsmasq(struct xnud_wifi *wf)
 		if (r > 0) {
 			buf[r] = '\0';
 			long pid = strtol(buf, NULL, 10);
-			if (pid > 1) {
-				(void)kill((pid_t)pid, SIGTERM);
-				for (int i = 0; i < 20; i++) {
-					if (kill((pid_t)pid, 0) != 0 && errno == ESRCH)
-						break;
-					usleep(25000);
-				}
-			}
+			if (pid > 1)
+				terminate_pid_wait((pid_t)pid);
 		}
 		unlink(WIFI_DNSMASQ_PIDFILE);
 	}
+	kill_orphaned_wifi_dnsmasq();
 }
 
 static void refresh_tap_nat_uplink(void)
 {
-	char rbuf[512];
-	char *ip_route[] = { "ip", "route", "show", "default", NULL };
-	if (run_cmd_capture(ip_route, rbuf, sizeof(rbuf), 2000) != 0 || !rbuf[0])
-		return;
-
-	char up[64] = "";
-	char *tok = strstr(rbuf, " dev ");
-	if (tok) {
-		tok += 5;
-		size_t i = 0;
-		while (tok[i] && !isspace((unsigned char)tok[i]) && i + 1 < sizeof(up)) {
-			up[i] = tok[i];
-			i++;
-		}
-		up[i] = '\0';
-	}
-	if (!up[0] || strcmp(up, WIFI_TAP_NAME) == 0)
-		return;
-
-	char *chk_nat[] = {
+	/* Masquerade any non-TAP egress so guest traffic routes through whichever
+	 * host uplink (Wi-Fi or Ethernet) holds the active route. */
+	char *chk_any[] = {
 		"iptables", "-t", "nat", "-C", "POSTROUTING",
-		"-s", "192.168.78.0/24", "-o", up, "-j", "MASQUERADE", NULL
+		"-s", "192.168.78.0/24", "!", "-o", WIFI_TAP_NAME, "-j", "MASQUERADE", NULL
 	};
-	if (run_cmd_capture(chk_nat, NULL, 0, 2000) != 0) {
-		char *add_nat[] = {
+	if (run_cmd_capture(chk_any, NULL, 0, 2000) != 0) {
+		char *add_any[] = {
 			"iptables", "-t", "nat", "-A", "POSTROUTING",
-			"-s", "192.168.78.0/24", "-o", up, "-j", "MASQUERADE", NULL
+			"-s", "192.168.78.0/24", "!", "-o", WIFI_TAP_NAME, "-j", "MASQUERADE", NULL
 		};
-		run_cmd_quiet(add_nat, 2000);
+		run_cmd_quiet(add_any, 2000);
 	}
 }
 
@@ -666,6 +731,11 @@ static int setup_wifi_tap(struct xnud_wifi *wf)
 	stop_wifi_dnsmasq(wf);
 	pid_t dpid = fork();
 	if (dpid == 0) {
+		/* Reset signal mask inherited from signalfd parent so SIGTERM stops dnsmasq immediately. */
+		sigset_t empty;
+		sigemptyset(&empty);
+		sigprocmask(SIG_SETMASK, &empty, NULL);
+		(void)prctl(PR_SET_PDEATHSIG, SIGTERM);
 		int devnull = open("/dev/null", O_RDWR);
 		if (devnull >= 0) {
 			dup2(devnull, STDIN_FILENO);
@@ -944,7 +1014,10 @@ static void handle_scan_req(struct wifi_dispatch_ctx *ctx)
 
 	if (pwr) {
 		uint64_t now = xnud_now_ms();
-		bool do_rescan = (wf->last_scan_ms == 0 || (now - wf->last_scan_ms) >= 6000);
+		bool avoid_rescan = wf->connected ||
+				    (wf->last_join_ms != 0 && (now - wf->last_join_ms) < 12000);
+		bool do_rescan = !avoid_rescan &&
+				 (wf->last_scan_ms == 0 || (now - wf->last_scan_ms) >= 6000);
 		n = query_wifi_scan(do_rescan, aps, WIFI_MAX_SCAN_APS);
 		if (n == 0 && !do_rescan)
 			n = query_wifi_scan(true, aps, WIFI_MAX_SCAN_APS);
@@ -1019,17 +1092,28 @@ static void handle_join_req(struct wifi_dispatch_ctx *ctx, const uint8_t *payloa
 		return;
 	}
 
-	/* Check whether host is already associated with this exact SSID. */
+	/* Check whether host is already associated with this exact SSID, and look
+	 * up the real AP security mode (e.g. WPA3-only vs WPA2/WPA3 transitional). */
 	struct xnud_wifi_ap aps[WIFI_MAX_SCAN_APS];
 	size_t n = query_wifi_scan(false, aps, WIFI_MAX_SCAN_APS);
 	struct xnud_wifi_ap cur;
 	bool already_conn = find_connected_ap(aps, n, &cur) && strcmp(cur.ssid, ssid) == 0;
+	bool wpa3_only = false;
+	for (size_t i = 0; i < n; i++) {
+		if (strcmp(aps[i].ssid, ssid) == 0) {
+			if (aps[i].sec_flags & WIFI_SEC_WPA3_ONLY)
+				wpa3_only = true;
+			break;
+		}
+	}
 
+	wf->last_join_ms = xnud_now_ms();
+	char err_msg[256] = "";
 	int rc = 0;
 	if (!already_conn) {
 		if (req.key_len == 0 && has_saved_wifi_profile(ssid)) {
 			char *up_cmd[] = { "nmcli", "con", "up", ssid, NULL };
-			rc = run_cmd_capture(up_cmd, NULL, 0, 15000);
+			rc = run_cmd_capture_ex(up_cmd, err_msg, sizeof(err_msg), 14000, true);
 		} else if ((req.sec_flags & WIFI_SEC_HAS_PMK) && req.key_len == 32 && dev[0]) {
 			char pmk_hex[65];
 			xnud_wifi_encode_pmk_hex(req.key, pmk_hex);
@@ -1042,28 +1126,42 @@ static void handle_join_req(struct wifi_dispatch_ctx *ctx, const uint8_t *payloa
 				"con-name", ssid,
 				"ssid", ssid,
 				"wifi-sec.key-mgmt", "wpa-psk",
+				"wifi-sec.pmf", "1",
 				"wifi-sec.psk", pmk_hex,
 				NULL
 			};
 			rc = run_cmd_capture(add_cmd, NULL, 0, 5000);
 			if (rc == 0) {
 				char *up_cmd[] = { "nmcli", "con", "up", ssid, NULL };
-				rc = run_cmd_capture(up_cmd, NULL, 0, 20000);
+				rc = run_cmd_capture_ex(up_cmd, err_msg, sizeof(err_msg), 14000, true);
 				if (rc != 0)
 					run_cmd_quiet(del_cmd, 3000);
 			}
-		} else if (req.key_len > 0 && req.key_len < 64 && !(req.sec_flags & WIFI_SEC_HAS_PMK)) {
+		} else if (req.key_len > 0 && req.key_len < 64 &&
+			   !(req.sec_flags & WIFI_SEC_HAS_PMK) && dev[0]) {
 			char pw[65];
 			memcpy(pw, req.key, req.key_len);
 			pw[req.key_len] = '\0';
-			char *conn_cmd[] = {
-				"nmcli", "dev", "wifi", "connect", ssid,
-				"password", pw,
-				dev[0] ? "ifname" : NULL,
-				dev[0] ? dev : NULL,
+			char *del_cmd[] = { "nmcli", "con", "delete", ssid, NULL };
+			run_cmd_quiet(del_cmd, 3000);
+			char *add_cmd[] = {
+				"nmcli", "con", "add",
+				"type", "wifi",
+				"ifname", dev,
+				"con-name", ssid,
+				"ssid", ssid,
+				"wifi-sec.key-mgmt", wpa3_only ? "sae" : "wpa-psk",
+				"wifi-sec.psk", pw,
 				NULL
 			};
-			rc = run_cmd_capture(conn_cmd, NULL, 0, 20000);
+			rc = run_cmd_capture(add_cmd, NULL, 0, 5000);
+			memset(pw, 0, sizeof(pw));
+			if (rc == 0) {
+				char *up_cmd[] = { "nmcli", "con", "up", ssid, NULL };
+				rc = run_cmd_capture_ex(up_cmd, err_msg, sizeof(err_msg), 14000, true);
+				if (rc != 0)
+					run_cmd_quiet(del_cmd, 3000);
+			}
 		} else {
 			char *conn_cmd[] = {
 				"nmcli", "dev", "wifi", "connect", ssid,
@@ -1071,11 +1169,12 @@ static void handle_join_req(struct wifi_dispatch_ctx *ctx, const uint8_t *payloa
 				dev[0] ? dev : NULL,
 				NULL
 			};
-			rc = run_cmd_capture(conn_cmd, NULL, 0, 20000);
+			rc = run_cmd_capture_ex(conn_cmd, err_msg, sizeof(err_msg), 14000, true);
 		}
 		if (rc == 0)
 			n = query_wifi_scan(false, aps, WIFI_MAX_SCAN_APS);
 	}
+	wf->last_join_ms = xnud_now_ms();
 
 	if (already_conn || rc == 0) {
 		rsp.status = 0;
@@ -1100,10 +1199,16 @@ static void handle_join_req(struct wifi_dispatch_ctx *ctx, const uint8_t *payloa
 		wf->cur_rssi = rsp.rssi;
 		pthread_mutex_unlock(&wf->mu);
 
-		xnud_log("wifi", "joined '%s' (ch=%u rssi=%d %s)",
-			 ssid, rsp.channel, rsp.rssi, already_conn ? "already-connected" : "nmcli");
+		xnud_log("wifi", "joined '%s' (ch=%u rssi=%d sec=0x%02x %s)",
+			 ssid, rsp.channel, rsp.rssi, rsp.sec_flags,
+			 already_conn ? "already-connected" : "nmcli");
 	} else {
-		xnud_log("wifi", "join '%s' failed (nmcli rc=%d)", ssid, rc);
+		/* Trim to single line for clean diagnostics (up_cmd never contains secrets). */
+		char *nl = strpbrk(err_msg, "\r\n");
+		if (nl)
+			*nl = '\0';
+		xnud_log("wifi", "join '%s' failed (nmcli rc=%d%s%s)",
+			 ssid, rc, err_msg[0] ? ": " : "", err_msg);
 	}
 
 	if (!send_wire_msg(wf, ctx->chan_fd, WIFI_MSG_JOIN_RSP, &rsp, sizeof(rsp)))

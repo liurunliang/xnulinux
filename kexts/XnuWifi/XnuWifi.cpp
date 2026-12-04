@@ -48,10 +48,12 @@ struct CCPipeOptions {
 struct CCStreamOptions {
     uint8_t raw[0x358];
 };
-class CCPipe : public OSObject {
+class CCPipe : public IOService {
 public:
     static CCPipe *withOwnerNameCapacity(IOService *owner, const char *ownerName,
                                          const char *pipeName, const CCPipeOptions *opts);
+    bool startPipe();
+    void stopPipe();
 };
 class CCStream : public OSObject {};
 class CCDataStream : public CCStream {
@@ -157,6 +159,9 @@ class IO80211SkywalkInterface : public IOSkywalkEthernetInterface {
 public:
     IOReturn setInterfaceId(uint32_t id);
     IOReturn setInterfaceRole(uint32_t role);
+    // Slots 268..269
+    virtual IOReturn enable(uint32_t flags);
+    virtual IOReturn disable(uint32_t flags);
 };
 
 class IO80211InfraInterface : public IO80211SkywalkInterface {
@@ -181,8 +186,9 @@ struct apple80211_version_data {
 
 struct apple80211_capability_data {
     uint32_t version;
-    uint8_t  capabilities[12];
+    uint8_t  capabilities[24];
 };
+static_assert(sizeof(apple80211_capability_data) == 0x1c, "capability_data must be 28 bytes");
 
 struct apple80211_power_data {
     uint32_t version;
@@ -315,13 +321,15 @@ struct __attribute__((packed)) apple80211_key {
 };
 
 struct __attribute__((packed)) apple80211_assoc_event {
-    uint16_t status;    // +0x00
-    uint16_t reason;    // +0x02
-    uint8_t  is_auth;   // +0x04 (1=auth complete, 0=assoc complete)
-    uint8_t  bssid[6];  // +0x05
-    uint8_t  pad0;      // +0x0b
-    uint64_t auth_ts;   // +0x0c
-    uint64_t assoc_ts;  // +0x14
+    uint16_t status;        // +0x00 (0 = success)
+    uint16_t reason;        // +0x02 (0 = success)
+    uint8_t  is_auth;       // +0x04 (1=auth complete, 0=assoc complete)
+    uint8_t  bssid[6];      // +0x05
+    uint8_t  pad0;          // +0x0b
+    uint32_t auth_status;   // +0x0c (0 = success; copied to WCLJoinCandidate+0x10)
+    uint32_t auth_reason;   // +0x10 (0 = success)
+    uint32_t assoc_status;  // +0x14 (0 = success; copied to WCLJoinCandidate+0x18)
+    uint32_t assoc_reason;  // +0x18 (0 = success)
 };
 static_assert(sizeof(apple80211_assoc_event) == 0x1c, "assoc_event must be 28 bytes");
 
@@ -334,12 +342,18 @@ struct __attribute__((packed)) apple80211_first_beacon_event {
 };
 static_assert(sizeof(apple80211_first_beacon_event) == 0x14, "first_beacon_event must be 20 bytes");
 
+struct __attribute__((packed)) apple80211_connect_cand_result {
+    uint8_t  bssid[6];  // +0x00
+    uint8_t  pad0[2];   // +0x06
+    uint32_t status;    // +0x08 (0 = success)
+    uint32_t reason;    // +0x0c (0 = success)
+};
+static_assert(sizeof(apple80211_connect_cand_result) == 0x10, "cand_result must be 16 bytes");
+
 struct __attribute__((packed)) apple80211_connect_complete_event {
-    uint16_t status;    // +0x00
-    uint16_t reason;    // +0x02
-    uint8_t  pad0[8];   // +0x04
-    uint64_t ts;        // +0x0c
-    uint8_t  rest[0xa4 - 0x14];
+    uint16_t status;    // +0x00 (0 = success)
+    uint16_t reason;    // +0x02 (0 = success)
+    apple80211_connect_cand_result results[10]; // +0x04..+0xa3 (10 * 16 bytes)
 };
 static_assert(sizeof(apple80211_connect_complete_event) == 0xa4, "connect_complete must be 164 bytes");
 
@@ -358,6 +372,65 @@ struct __attribute__((packed)) apple80211_supplicant_event {
     uint8_t  tail[0x28 - 12];
 };
 static_assert(sizeof(apple80211_supplicant_event) == 0x28, "supplicant_event must be 40 bytes");
+
+struct __attribute__((packed)) apple80211_rate_entry {
+    uint32_t version; // +0x00
+    uint32_t rate;    // +0x04 (Mbps)
+    uint32_t flags;   // +0x08 (1 = basic rate)
+};
+static_assert(sizeof(apple80211_rate_entry) == 12, "rate_entry must be 12 bytes");
+
+struct __attribute__((packed)) apple80211_rate_set_data {
+    uint32_t version;                  // +0x00
+    uint16_t num_rates;                // +0x04
+    uint16_t pad;                      // +0x06
+    apple80211_rate_entry rates[15];   // +0x08..+0xbb
+};
+static_assert(sizeof(apple80211_rate_set_data) == 0xbc, "rate_set_data must be 0xbc bytes");
+
+struct __attribute__((packed)) apple80211_mcs_index_set_data {
+    uint32_t version;                  // +0x00
+    uint8_t  mcs_set_map[10];          // +0x04
+    uint8_t  pad[2];                   // +0x0e
+};
+static_assert(sizeof(apple80211_mcs_index_set_data) == 0x10, "mcs_index_set_data must be 0x10 bytes");
+
+struct __attribute__((packed)) apple80211_vht_mcs_index_set_data {
+    uint32_t version;                  // +0x00
+    uint16_t vht_mcs_map;              // +0x04
+    uint16_t pad;                      // +0x06
+};
+static_assert(sizeof(apple80211_vht_mcs_index_set_data) == 0x08, "vht_mcs_index_set_data must be 8 bytes");
+
+struct __attribute__((packed)) apple80211_he_mcs_index_set_data {
+    uint32_t version;                  // +0x00
+    uint16_t he_mcs_map;               // +0x04
+    uint16_t pad;                      // +0x06
+};
+static_assert(sizeof(apple80211_he_mcs_index_set_data) == 0x08, "he_mcs_index_set_data must be 8 bytes");
+
+struct __attribute__((packed)) apple80211_extended_bss_info {
+    apple80211_rate_set_data          rate_set;          // +0x00..+0xbb
+    apple80211_mcs_index_set_data     ht_mcs;            // +0xbc..+0xcb
+    apple80211_vht_mcs_index_set_data vht_mcs;           // +0xcc..+0xd3
+    apple80211_he_mcs_index_set_data  he_mcs;            // +0xd4..+0xdb
+    uint8_t                           mlo_context[0x37]; // +0xdc..+0x112
+    uint8_t                           assoc_rsn_ie[0x101]; // +0x113..+0x213
+};
+static_assert(sizeof(apple80211_extended_bss_info) == 0x214, "extended_bss_info must be 0x214 bytes");
+static_assert(offsetof(apple80211_extended_bss_info, assoc_rsn_ie) == 0x113, "assoc_rsn_ie offset mismatch");
+
+struct __attribute__((packed)) apple80211_wcl_traffic_counters {
+    uint64_t counters[7]; // 0x38 bytes
+};
+static_assert(sizeof(apple80211_wcl_traffic_counters) == 0x38, "traffic_counters must be 0x38 bytes");
+
+struct __attribute__((packed)) apple80211_beacon_info_t {
+    uint32_t len;          // +0x00 (total 802.11 Beacon frame len, >= 0x25, <= 0x800)
+    uint8_t  frame[0x800]; // +0x04 (24B MAC hdr + 12B fixed beacon body + IEs)
+    uint8_t  is_6ghz;      // +0x804
+};
+static_assert(sizeof(apple80211_beacon_info_t) == 0x805, "beacon_info_t must be 0x805 bytes");
 
 // Helper macros to keep exact vtable slot numbering auditable at a glance.
 #define PAD1(p, n) virtual void __pad_##p##_##n();
@@ -469,9 +542,7 @@ class IO80211InfraProtocol : public IO80211InfraInterface {
 protected:
     uint8_t fInfraPad[0x130 - sizeof(IOService)];
 public:
-    // Slots 268..269
-    virtual IOReturn enable(uint32_t flags);
-    virtual IOReturn disable(uint32_t flags);
+    // Slots 268..269 inherited from IO80211SkywalkInterface (enable / disable).
     // Slots 270..374 (105 slots)
     PAD10(i, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279)
     PAD10(i, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289)
@@ -538,7 +609,8 @@ public:
     PV1(495)
     virtual IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *d); // 496
     PV10(497, 498, 499, 500, 501, 502, 503, 504, 505, 506)
-    PV2(507, 508)
+    PV1(507)
+    virtual IOReturn getBEACON_INFO(apple80211_beacon_info_t *data);        // 508
     PV1(509)
     virtual IOReturn getNSS(apple80211_nss_data *data);                     // 510
     virtual IOReturn getHW_ADDR(apple80211_hw_mac_address *data);           // 511
@@ -547,10 +619,14 @@ public:
     PV1(524)
     virtual IOReturn getWCL_LOW_LATENCY_INFO(void *data);                   // 525
     virtual IOReturn getWCL_BSS_INFO(apple80211_beacon_msg *data);          // 526
-    PV2(527, 528) // 527 = getWCL_TRAFFIC_COUNTERS
+    virtual IOReturn getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters *data); // 527
+    PV1(528)
     PV1(529)
     virtual IOReturn getWCL_CHANNELS_INFO(apple80211ChannelInfo *data);     // 530
-    PV10(531, 532, 533, 534, 535, 536, 537, 538, 539, 540)
+    PV2(531, 532)
+    virtual IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *data); // 533
+    PV5(534, 535, 536, 537, 538)
+    PV2(539, 540)
     PV5(541, 542, 543, 544, 545)
     PV2(546, 547)
     virtual IOReturn setCIPHER_KEY(apple80211_key *data);                   // 548
@@ -603,6 +679,7 @@ constexpr uint32_t kWifiNotAssociated = 0xe0822403U;
 
 constexpr uint32_t kMsgPowerChanged          = 0x01;
 constexpr uint32_t kMsgCountryCodeChanged    = 0x0b;
+constexpr uint32_t kMsgLqmEvent              = 0x27;
 constexpr uint32_t kMsgResetInterface        = 0x31;
 constexpr uint32_t kMsgDriverAvailable       = 0x37;
 constexpr uint32_t kMsgSupplicantEvent       = 0x4c;
@@ -631,6 +708,8 @@ constexpr uint16_t kWireEthRx     = 0x0087;
 
 constexpr uint8_t kSecSecured    = 0x01;
 constexpr uint8_t kSecHasPmk     = 0x02;
+constexpr uint8_t kSecWpa3       = 0x04;
+constexpr uint8_t kSecWpa3Only   = 0x08;
 
 struct __attribute__((packed)) WireHdr {
     uint16_t type;
@@ -719,6 +798,62 @@ inline uint32_t channelToAppleFlags(uint16_t ch)
                       : (0x02U | 0x10U | 0x80U | 0x200U);
 }
 
+// Write an IEEE 802.11 RSN IE (0x30) matching secFlags. When forAssoc is true,
+// emit the STA's negotiated single-AKM RSN IE (SAE for WPA3/transitional, PSK for WPA2).
+size_t writeRsnIe(uint8_t *dst, uint8_t secFlags, bool forAssoc)
+{
+    if (!(secFlags & kSecSecured))
+        return 0;
+    if ((secFlags & kSecWpa3Only) || (forAssoc && (secFlags & kSecWpa3))) {
+        static const uint8_t kRsnWpa3Only[] = {
+            0x01, 0x00,             // RSN version 1
+            0x00, 0x0f, 0xac, 0x04, // Group cipher: CCMP
+            0x01, 0x00,             // Pairwise cipher count: 1
+            0x00, 0x0f, 0xac, 0x04, // Pairwise cipher: CCMP
+            0x01, 0x00,             // AKM count: 1
+            0x00, 0x0f, 0xac, 0x08, // AKM: SAE (WPA3-Personal)
+            0xcc, 0x00,             // RSN capabilities: MFPC=1 | MFPR=1 | PTKSA=16
+            0x00, 0x00,             // PMKID count: 0
+            0x00, 0x0f, 0xac, 0x06, // Group Management Cipher: BIP-CMAC-128
+        };
+        dst[0] = 0x30;
+        dst[1] = sizeof(kRsnWpa3Only);
+        memcpy(dst + 2, kRsnWpa3Only, sizeof(kRsnWpa3Only));
+        return 2 + sizeof(kRsnWpa3Only);
+    }
+    if (secFlags & kSecWpa3) {
+        static const uint8_t kRsnWpa2Wpa3[] = {
+            0x01, 0x00,             // RSN version 1
+            0x00, 0x0f, 0xac, 0x04, // Group cipher: CCMP
+            0x01, 0x00,             // Pairwise cipher count: 1
+            0x00, 0x0f, 0xac, 0x04, // Pairwise cipher: CCMP
+            0x02, 0x00,             // AKM count: 2
+            0x00, 0x0f, 0xac, 0x02, // AKM 1: PSK (WPA2-Personal)
+            0x00, 0x0f, 0xac, 0x08, // AKM 2: SAE (WPA3-Personal)
+            0x8c, 0x00,             // RSN capabilities: MFPC=1 | MFPR=0 | PTKSA=16
+            0x00, 0x00,             // PMKID count: 0
+            0x00, 0x0f, 0xac, 0x06, // Group Management Cipher: BIP-CMAC-128
+        };
+        dst[0] = 0x30;
+        dst[1] = sizeof(kRsnWpa2Wpa3);
+        memcpy(dst + 2, kRsnWpa2Wpa3, sizeof(kRsnWpa2Wpa3));
+        return 2 + sizeof(kRsnWpa2Wpa3);
+    }
+    static const uint8_t kRsnWpa2[] = {
+        0x01, 0x00,             // RSN version 1
+        0x00, 0x0f, 0xac, 0x04, // Group cipher: CCMP
+        0x01, 0x00,             // Pairwise cipher count: 1
+        0x00, 0x0f, 0xac, 0x04, // Pairwise cipher: CCMP
+        0x01, 0x00,             // AKM count: 1
+        0x00, 0x0f, 0xac, 0x02, // AKM: PSK (WPA2-Personal)
+        0x0c, 0x00,             // RSN capabilities
+    };
+    dst[0] = 0x30;
+    dst[1] = sizeof(kRsnWpa2);
+    memcpy(dst + 2, kRsnWpa2, sizeof(kRsnWpa2));
+    return 2 + sizeof(kRsnWpa2);
+}
+
 // Synthesize an Apple BeaconMetaData + IEEE 802.11 Information Elements payload.
 size_t buildBeaconMsg(apple80211_beacon_msg *out, const uint8_t ssid[32], uint8_t ssidLen,
                       const uint8_t bssid[6], uint16_t channel, int16_t rssi, uint8_t secFlags)
@@ -791,22 +926,8 @@ size_t buildBeaconMsg(apple80211_beacon_msg *out, const uint8_t ssid[32], uint8_
     memcpy(p, htOp, sizeof(htOp));
     p += sizeof(htOp);
 
-    // IE 48 (0x30): RSN IE (WPA2-PSK-CCMP) when AP is secured
-    if (secFlags & kSecSecured) {
-        static const uint8_t kRsnIe[] = {
-            0x01, 0x00,             // RSN version 1
-            0x00, 0x0f, 0xac, 0x04, // Group cipher: CCMP
-            0x01, 0x00,             // Pairwise cipher count: 1
-            0x00, 0x0f, 0xac, 0x04, // Pairwise cipher: CCMP
-            0x01, 0x00,             // AKM count: 1
-            0x00, 0x0f, 0xac, 0x02, // AKM: PSK (WPA2-Personal)
-            0x0c, 0x00,             // RSN capabilities
-        };
-        *p++ = 0x30;
-        *p++ = sizeof(kRsnIe);
-        memcpy(p, kRsnIe, sizeof(kRsnIe));
-        p += sizeof(kRsnIe);
-    }
+    // IE 48 (0x30): RSN IE matching AP's real security (WPA2-PSK, WPA2/WPA3 transitional, or WPA3-SAE)
+    p += writeRsnIe(p, secFlags, false);
 
     uint32_t ieLen = (uint32_t)(p - out->ies);
     out->meta.ie_len = ieLen;
@@ -893,6 +1014,7 @@ class XnuWifiController : public IO80211Controller {
     bool sendWireMsg(uint16_t type, const void *payload, uint16_t len);
     void handleWireMsg(uint16_t type, const uint8_t *payload, uint16_t len);
     void createAndRegisterInterface();
+    void postLqmUpdate(int16_t rssi);
     void postJoinSuccessEvents(const uint8_t bssid[6], uint8_t secFlags);
     void postJoinFailEvents(const uint8_t bssid[6]);
 
@@ -901,6 +1023,7 @@ public:
     void free() override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOWorkLoop *getWorkLoop() const override { return fWorkQueue; }
 
     UInt32 getFeatures() const override { return 1; } // kIONetworkFeatureNoBSDWait
     IOReturn getHardwareAddress(IOEthernetAddress *address) override;
@@ -962,8 +1085,8 @@ public:
     IOSkywalkTxSubmissionQueue *getTxSubQueue(uint32_t ac) override { return fTxSubQueue; }
     IOSkywalkPacketBufferPool *getTxPacketPool() override { return fTxPool; }
     IOSkywalkPacketBufferPool *getRxPacketPool() override { return fRxPool; }
-    IOReturn enableDatapath() override { fDatapathUp = true; return kIOReturnSuccess; }
-    IOReturn disableDatapath() override { fDatapathUp = false; return kIOReturnSuccess; }
+    IOReturn enableDatapath() override;
+    IOReturn disableDatapath() override;
     uint32_t getNumTxQueues() override { return 1; }
 
     // Implemented IO80211InfraProtocol slots
@@ -984,7 +1107,8 @@ public:
     UNSUP1(495)
     IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *data) override;
     UNSUP10(497, 498, 499, 500, 501, 502, 503, 504, 505, 506)
-    UNSUP2(507, 508)
+    UNSUP1(507)
+    IOReturn getBEACON_INFO(apple80211_beacon_info_t *data) override;
     UNSUP1(509)
     IOReturn getNSS(apple80211_nss_data *data) override;
     IOReturn getHW_ADDR(apple80211_hw_mac_address *data) override;
@@ -993,11 +1117,14 @@ public:
     UNSUP1(524)
     IOReturn getWCL_LOW_LATENCY_INFO(void *data) override { if (data) bzero(data, 4); return kIOReturnSuccess; }
     IOReturn getWCL_BSS_INFO(apple80211_beacon_msg *data) override;
-    OK1(527) // getWCL_TRAFFIC_COUNTERS
+    IOReturn getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters *data) override;
     UNSUP1(528)
     UNSUP1(529)
     IOReturn getWCL_CHANNELS_INFO(apple80211ChannelInfo *data) override;
-    UNSUP10(531, 532, 533, 534, 535, 536, 537, 538, 539, 540)
+    UNSUP2(531, 532)
+    IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *data) override;
+    UNSUP5(534, 535, 536, 537, 538)
+    UNSUP2(539, 540)
     UNSUP5(541, 542, 543, 544, 545)
     UNSUP2(546, 547)
     IOReturn setCIPHER_KEY(apple80211_key *data) override;
@@ -1018,7 +1145,8 @@ public:
     OK1(587) // setPM_MODE
     UNSUP4(588, 589, 590, 591)
     IOReturn setWCL_LEAVE_NETWORK(void *data) override;
-    UNSUP2(593, 594)
+    UNSUP1(593)
+    OK1(594) // setWCL_SET_ROAM_LOCK
     OK1(595) // setWCL_LEGACY_ROAM_PROFILE_CONFIG
     OK1(596) // setWCL_ROAM_PROFILE_CONFIG
     UNSUP1(597)
@@ -1033,7 +1161,10 @@ public:
     IOReturn setWCL_LINK_UP_DONE(void *data) override;
     OK1(607) // setWCL_SET_SCAN_HOME_AWAY_TIME
     UNSUP10(608, 609, 610, 611, 612, 613, 614, 615, 616, 617)
-    UNSUP5(618, 619, 620, 621, 622)
+    UNSUP2(618, 619)
+    UNSUP1(620)
+    OK1(621) // setWCL_CONFIG_BG_PARAMS
+    UNSUP1(622)
     UNSUP1(623)
     OK1(624) // setINTERFACE_SETTING
     UNSUP2(625, 626)
@@ -1146,15 +1277,32 @@ bool XnuWifiController::start(IOService *provider)
     strlcpy((char *)(pipeOpts.raw + 0x244), "WiFi", 256);
 
     // Pipe type 0 -> CCLogPipe (for CCLogStream), pipe type 1 -> CCDataPipe (for CCDataStream / CCFaultReporter).
-    uint32_t pipeTypeLog = 0, pipeTypeData = 1;
+    uint32_t pipeTypeLog = 0;
     memcpy(pipeOpts.raw + 0x00, &pipeTypeLog, sizeof(pipeTypeLog));
     fCCPipe = CCPipe::withOwnerNameCapacity(this, "org.xnulinux.driver.XnuWifi", "XnuWifiLog", &pipeOpts);
-    memcpy(pipeOpts.raw + 0x00, &pipeTypeData, sizeof(pipeTypeData));
-    strlcpy((char *)(pipeOpts.raw + 0x24),  "XnuWifiData", 256);
-    strlcpy((char *)(pipeOpts.raw + 0x124), "XnuWifiData", 256);
-    fCCDataPipe = CCPipe::withOwnerNameCapacity(this, "org.xnulinux.driver.XnuWifi", "XnuWifiData", &pipeOpts);
+
+    CCPipeOptions dataPipeOpts;
+    bzero(&dataPipeOpts, sizeof(dataPipeOpts));
+    uint32_t pipeTypeData = 1, dataOpts = 2;
+    uint64_t dataCap = 0x80ULL; // Max queued blobs (matches AppleBCMWLANLogger)
+    IOService *pipeOwner = this;
+    memcpy(dataPipeOpts.raw + 0x00, &pipeTypeData, sizeof(pipeTypeData));
+    memcpy(dataPipeOpts.raw + 0x04, &dataOpts, sizeof(dataOpts));
+    memcpy(dataPipeOpts.raw + 0x10, &dataCap, sizeof(dataCap));
+    strlcpy((char *)(dataPipeOpts.raw + 0x24),  "XnuWifiData", 256);
+    strlcpy((char *)(dataPipeOpts.raw + 0x124), "XnuWifiData", 256);
+    memcpy(dataPipeOpts.raw + 0x230, &pipeOwner, sizeof(pipeOwner));
+    strlcpy((char *)(dataPipeOpts.raw + 0x244), "WiFi", 256);
+    fCCDataPipe = CCPipe::withOwnerNameCapacity(this, "org.xnulinux.driver.XnuWifi", "XnuWifiData", &dataPipeOpts);
     if (!fCCPipe || !fCCDataPipe) {
         IOLog("XnuWifi: CCPipe::withOwnerNameCapacity failed (%p/%p)\n", fCCPipe, fCCDataPipe);
+        return false;
+    }
+    // Start both CoreCapture pipes so CCLogPipe::start() / CCDataPipe::start()
+    // allocate their IOTimerEventSource on fWorkQueue (otherwise CCDataPipe::enqueueBlob
+    // dereferences a NULL notifyTimer if CCFaultReporter completes a report).
+    if (!fCCPipe->startPipe() || !fCCDataPipe->startPipe()) {
+        IOLog("XnuWifi: CCPipe::startPipe failed\n");
         return false;
     }
 
@@ -1223,6 +1371,10 @@ void XnuWifiController::stop(IOService *provider)
         fInterface->detach(this);
         OSSafeReleaseNULL(fInterface);
     }
+    if (fCCDataPipe)
+        fCCDataPipe->stopPipe();
+    if (fCCPipe)
+        fCCPipe->stopPipe();
     IO80211Controller::stop(provider);
 }
 
@@ -1287,26 +1439,58 @@ void XnuWifiController::postMessageGated(IO80211SkywalkInterface *iface, uint32_
     fWorkQueue->runAction(&XnuWifiController::postMessageGatedAction, this, &args);
 }
 
+void XnuWifiController::postLqmUpdate(int16_t rssi)
+{
+    if (!fInterface)
+        return;
+    if (rssi == 0)
+        rssi = -48;
+    int16_t noise = -92;
+    uint16_t snr = (rssi > noise) ? (uint16_t)(rssi - noise) : 10;
+
+    // Binary-verified apple80211_lqm_event_data (0x1dc bytes) consumed by
+    // WCLNetManager::handleLqmUpdate() to refresh beacon/rx freshness timers
+    // (+0x150 and +0x158) so the 60s missed-beacon watchdog never trips.
+    uint8_t lqm[0x1dc];
+    bzero(lqm, sizeof(lqm));
+    int32_t rssi32 = rssi;
+    uint32_t txFail = 0, rxFrames = 10, rxOk = 10, bcnRecv = 10;
+    lqm[0x00] = 1; // rssi valid
+    memcpy(lqm + 0x04, &rssi32, sizeof(rssi32));
+    lqm[0x0b] = 1; // noise valid
+    memcpy(lqm + 0x0c, &noise, sizeof(noise));
+    lqm[0x0e] = 1; // snr valid
+    memcpy(lqm + 0x10, &snr, sizeof(snr));
+    lqm[0x12] = 1; // link quality valid
+    lqm[0x13] = 100;
+    memcpy(lqm + 0x14, &txFail, sizeof(txFail));
+    memcpy(lqm + 0x1c, &rxFrames, sizeof(rxFrames));
+    memcpy(lqm + 0x24, &rxOk, sizeof(rxOk));
+    memcpy(lqm + 0x28, &bcnRecv, sizeof(bcnRecv));
+    lqm[0x30] = 1;  // beacon count valid
+    lqm[0x1d8] = 1; // LQM payload valid
+    lqm[0x1d9] = 1; // beacon freshness valid
+    postMessageGated(fInterface, kMsgLqmEvent, lqm, sizeof(lqm), true);
+}
+
 void XnuWifiController::postJoinSuccessEvents(const uint8_t bssid[6], uint8_t secFlags)
 {
     if (!fInterface)
         return;
     uint64_t now = mach_absolute_time();
 
-    // 1. Auth complete (is_auth = 1)
+    // 1. Auth complete (is_auth = 1, all status/reason fields 0)
     apple80211_assoc_event evAuth;
     bzero(&evAuth, sizeof(evAuth));
     evAuth.is_auth = 1;
     memcpy(evAuth.bssid, bssid, 6);
-    evAuth.auth_ts = now;
     postMessageGated(fInterface, kMsgWclAuthAssocComplete, &evAuth, sizeof(evAuth), true);
 
-    // 2. Assoc complete (is_auth = 0)
+    // 2. Assoc complete (is_auth = 0, all status/reason fields 0)
     apple80211_assoc_event evAssoc;
     bzero(&evAssoc, sizeof(evAssoc));
     evAssoc.is_auth = 0;
     memcpy(evAssoc.bssid, bssid, 6);
-    evAssoc.assoc_ts = now;
     postMessageGated(fInterface, kMsgWclAuthAssocComplete, &evAssoc, sizeof(evAssoc), true);
 
     // 3. First beacon received
@@ -1316,7 +1500,16 @@ void XnuWifiController::postJoinSuccessEvents(const uint8_t bssid[6], uint8_t se
     evBcn.ts = now;
     postMessageGated(fInterface, kMsgWclFirstBeacon, &evBcn, sizeof(evBcn), true);
 
-    // 4. Supplicant 4-way handshake complete (when secured)
+    // 4. Link status UP — MUST precede connectComplete so WCLNetManager::firstLinkUp
+    // sees WCLJoinManager active (joinIsBusy==1) and calls WCLNetManager::linkUp()
+    // instead of tearing down the link with "join out of sync".
+    apple80211_link_status_ind evLink;
+    bzero(&evLink, sizeof(evLink));
+    memcpy(evLink.bssid, bssid, 6);
+    evLink.link_up = 1;
+    postMessageGated(fInterface, kMsgWclLinkStatusInd, &evLink, sizeof(evLink), true);
+
+    // 5. Supplicant 4-way handshake complete (when secured)
     if (secFlags & kSecSecured) {
         apple80211_supplicant_event evSup;
         bzero(&evSup, sizeof(evSup));
@@ -1324,18 +1517,17 @@ void XnuWifiController::postJoinSuccessEvents(const uint8_t bssid[6], uint8_t se
         postMessageGated(fInterface, kMsgSupplicantEvent, &evSup, sizeof(evSup), true);
     }
 
-    // 5. Connect complete
+    // 6. Connect complete (0xa4 bytes: overall status/reason + per-candidate results)
     apple80211_connect_complete_event evConn;
     bzero(&evConn, sizeof(evConn));
-    evConn.ts = now;
+    memcpy(evConn.results[0].bssid, bssid, 6);
     postMessageGated(fInterface, kMsgWclConnectComplete, &evConn, sizeof(evConn), true);
 
-    // 6. Link status UP
-    apple80211_link_status_ind evLink;
-    bzero(&evLink, sizeof(evLink));
-    memcpy(evLink.bssid, bssid, 6);
-    evLink.link_up = 1;
-    postMessageGated(fInterface, kMsgWclLinkStatusInd, &evLink, sizeof(evLink), true);
+    // 7. Initial LQM update so WCLNetManager beacon freshness timestamps are primed.
+    IOLockLock(fStateLock);
+    int16_t curRssi = fCurRssi;
+    IOLockUnlock(fStateLock);
+    postLqmUpdate(curRssi);
 }
 
 void XnuWifiController::postJoinFailEvents(const uint8_t bssid[6])
@@ -1346,7 +1538,9 @@ void XnuWifiController::postJoinFailEvents(const uint8_t bssid[6])
     bzero(&evConn, sizeof(evConn));
     evConn.status = 1;
     evConn.reason = 1;
-    evConn.ts = mach_absolute_time();
+    memcpy(evConn.results[0].bssid, bssid, 6);
+    evConn.results[0].status = 1;
+    evConn.results[0].reason = 1;
     postMessageGated(fInterface, kMsgWclConnectComplete, &evConn, sizeof(evConn), true);
 
     apple80211_link_status_ind evLink;
@@ -1450,6 +1644,9 @@ void XnuWifiController::handleWireMsg(uint16_t type, const uint8_t *payload, uin
             fAssociated = false;
         }
         IOLockUnlock(fStateLock);
+        IOLog("XnuWifi: join %s ssid='%.*s' ch=%u rssi=%d sec=0x%02x\n",
+              rsp.status == 0 ? "OK" : "FAIL",
+              (int)fCurSsidLen, (const char *)fCurSsid, fCurChannel, fCurRssi, rsp.sec_flags);
         if (rsp.status == 0)
             postJoinSuccessEvents(rsp.bssid, rsp.sec_flags);
         else
@@ -1549,8 +1746,9 @@ void XnuWifiController::workerThread(void *arg, wait_result_t)
     bool ifaceCreated = false;
     uint64_t startNs = 0;
     clock_get_uptime(&startNs);
-    uint64_t waitLimitNs = 0;
+    uint64_t waitLimitNs = 0, lqmIntervalNs = 0, lastLqmNs = 0;
     nanoseconds_to_absolutetime(1500ULL * 1000000ULL, &waitLimitNs);
+    nanoseconds_to_absolutetime(15000ULL * 1000000ULL, &lqmIntervalNs);
 
     while (!self->fStopping) {
         if (self->fChanOpened) {
@@ -1608,7 +1806,26 @@ void XnuWifiController::workerThread(void *arg, wait_result_t)
             }
         }
 
-        // Sleep until channel event arrives (zero idle polling once interface is registered).
+        bool associated = false;
+        int16_t curRssi = -48;
+        IOLockLock(self->fStateLock);
+        associated = self->fAssociated;
+        curRssi = self->fCurRssi;
+        IOLockUnlock(self->fStateLock);
+
+        if (ifaceCreated && associated) {
+            uint64_t now = 0;
+            clock_get_uptime(&now);
+            if (lastLqmNs == 0 || (now - lastLqmNs) >= lqmIntervalNs) {
+                self->postLqmUpdate(curRssi);
+                lastLqmNs = now;
+            }
+        } else {
+            lastLqmNs = 0;
+        }
+
+        // Sleep until channel event arrives (zero idle polling when disconnected;
+        // 15s LQM heartbeat deadline while associated to keep beacon watchdog happy).
         IOLockLock(self->fChanLock);
         unsigned long in = 0, out = 0;
         unsigned int st = self->fChanOpened ? linux64_chan_state(kWifiChan, &in, &out) : 0;
@@ -1617,6 +1834,10 @@ void XnuWifiController::workerThread(void *arg, wait_result_t)
             if (!ifaceCreated) {
                 AbsoluteTime deadline;
                 clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+                IOLockSleepDeadline(self->fChanLock, &self->fChanEvent, deadline, THREAD_UNINT);
+            } else if (associated) {
+                AbsoluteTime deadline;
+                clock_interval_to_deadline(15000, kMillisecondScale, &deadline);
                 IOLockSleepDeadline(self->fChanLock, &self->fChanEvent, deadline, THREAD_UNINT);
             } else {
                 IOLockSleep(self->fChanLock, &self->fChanEvent, THREAD_UNINT);
@@ -1664,12 +1885,15 @@ IOReturn XnuWifiController::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
         return kIOReturnBadArgument;
     bzero(data, sizeof(*data));
     data->version = 1;
-    data->capabilities[0] = 0x6f; // WEP, TKIP, AES, WPA, WPA2, ShortSlot
-    data->capabilities[1] = 0xe6; // RSN, 11n/HT, PowerSave
-    data->capabilities[2] = 0x73; // WCL / Skywalk infra capabilities
-    data->capabilities[5] = 0x41; // VHT / 5GHz
-    data->capabilities[8] = 0x01;
-    data->capabilities[9] = 0x02;
+    data->capabilities[0]  = 0x6f; // WEP, TKIP, AES, WPA, WPA2, ShortSlot
+    data->capabilities[1]  = 0xe6; // RSN, 11n/HT, PowerSave
+    data->capabilities[2]  = 0x73; // WCL / Skywalk infra capabilities
+    data->capabilities[5]  = 0x41; // VHT / 5GHz
+    data->capabilities[6]  = 0x10; // MFP / 802.11w PMF (AppleBCMWLANCore flag 0x26)
+    data->capabilities[8]  = 0x01;
+    data->capabilities[9]  = 0x0a; // Base + WPA3-SAE (AppleBCMWLANCore flag 0x41 -> +0x0d |= 0x08)
+    data->capabilities[12] = 0x08; // SAE-H2E (AppleBCMWLANCore flag 0x64 -> +0x10 |= 0x08)
+    data->capabilities[20] = 0x01; // Extended RSN AKMs (IO80211BSSBeacon::setCardCap +0x18)
     return kIOReturnSuccess;
 }
 
@@ -1830,15 +2054,38 @@ void XnuWifiInterface::stop(IOService *provider)
     IO80211InfraInterface::stop(provider);
 }
 
-IOReturn XnuWifiInterface::enable(uint32_t)
+IOReturn XnuWifiInterface::enable(uint32_t flags)
 {
+    IOReturn ret = IO80211SkywalkInterface::enable(flags);
+    if (ret != kIOReturnSuccess) {
+        IOLog("XnuWifiInterface: IO80211SkywalkInterface::enable(0x%x) failed (0x%x)\n", flags, ret);
+        return ret;
+    }
+    return enableDatapath();
+}
+
+IOReturn XnuWifiInterface::disable(uint32_t flags)
+{
+    disableDatapath();
+    return IO80211SkywalkInterface::disable(flags);
+}
+
+IOReturn XnuWifiInterface::enableDatapath()
+{
+    if (fTxSubQueue)  fTxSubQueue->enable();
+    if (fTxCompQueue) fTxCompQueue->enable();
+    if (fRxCompQueue) fRxCompQueue->enable();
     fDatapathUp = true;
+    IOLog("XnuWifiInterface: datapath enabled\n");
     return kIOReturnSuccess;
 }
 
-IOReturn XnuWifiInterface::disable(uint32_t)
+IOReturn XnuWifiInterface::disableDatapath()
 {
     fDatapathUp = false;
+    if (fTxSubQueue)  fTxSubQueue->disable();
+    if (fTxCompQueue) fTxCompQueue->disable();
+    if (fRxCompQueue) fRxCompQueue->disable();
     return kIOReturnSuccess;
 }
 
@@ -1991,6 +2238,48 @@ IOReturn XnuWifiInterface::getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data 
     return getSUPPORTED_CHANNELS(data);
 }
 
+IOReturn XnuWifiInterface::getBEACON_INFO(apple80211_beacon_info_t *data)
+{
+    if (!data || !fController)
+        return kIOReturnBadArgument;
+    apple80211_beacon_msg bcn;
+    bool assoc = false;
+    IOLockLock(fController->fStateLock);
+    assoc = fController->fAssociated && fController->fCurBeaconLen >= sizeof(apple80211_beacon_meta);
+    if (assoc)
+        memcpy(&bcn, &fController->fCurBeacon, sizeof(bcn));
+    IOLockUnlock(fController->fStateLock);
+    if (!assoc)
+        return kWifiNotAssociated;
+
+    uint32_t ieLen = bcn.meta.ie_len;
+    if (ieLen > sizeof(bcn.ies))
+        ieLen = sizeof(bcn.ies);
+    if (36U + ieLen > sizeof(data->frame))
+        ieLen = (uint32_t)(sizeof(data->frame) - 36U);
+
+    bzero(data, sizeof(*data));
+    uint8_t *f = data->frame;
+    // 24-byte IEEE 802.11 Beacon management frame header
+    f[0] = 0x80; // Management, subtype Beacon
+    f[1] = 0x00;
+    memset(f + 4, 0xff, 6);                // DA: broadcast
+    memcpy(f + 10, bcn.meta.bssid, 6);     // SA: BSSID
+    memcpy(f + 16, bcn.meta.bssid, 6);     // BSSID
+    // 12-byte fixed Beacon body: timestamp(8) + interval(2) + cap_info(2)
+    uint64_t ts = mach_absolute_time();
+    uint16_t interval = bcn.meta.beacon_interval ? bcn.meta.beacon_interval : 100;
+    uint16_t cap = bcn.meta.cap_info;
+    memcpy(f + 24, &ts, sizeof(ts));
+    memcpy(f + 32, &interval, sizeof(interval));
+    memcpy(f + 34, &cap, sizeof(cap));
+    if (ieLen > 0)
+        memcpy(f + 36, bcn.ies, ieLen);
+    data->len = 36U + ieLen;
+    data->is_6ghz = 0;
+    return kIOReturnSuccess;
+}
+
 IOReturn XnuWifiInterface::getMCS(apple80211_mcs_data *data)
 {
     if (!data)
@@ -2031,6 +2320,57 @@ IOReturn XnuWifiInterface::getWCL_BSS_INFO(apple80211_beacon_msg *data)
         memcpy(data, &fController->fCurBeacon, fController->fCurBeaconLen);
     IOLockUnlock(fController->fStateLock);
     return assoc ? kIOReturnSuccess : kWifiNotAssociated;
+}
+
+IOReturn XnuWifiInterface::getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    bzero(data, sizeof(*data));
+    return kIOReturnSuccess;
+}
+
+IOReturn XnuWifiInterface::getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *data)
+{
+    if (!data || !fController)
+        return kIOReturnBadArgument;
+    IOLockLock(fController->fStateLock);
+    bool assoc = fController->fAssociated;
+    uint16_t ch = fController->fCurChannel ? fController->fCurChannel : 36;
+    uint8_t secFlags = fController->fCurSecFlags;
+    IOLockUnlock(fController->fStateLock);
+    if (!assoc)
+        return kWifiNotAssociated;
+
+    bzero(data, sizeof(*data));
+
+    static const uint32_t kRates2g[8] = { 1, 2, 5, 11, 18, 24, 36, 54 };
+    static const uint32_t kBasic2g[8] = { 1, 1, 1,  1,  0,  0,  0,  0 };
+    static const uint32_t kRates5g[8] = { 6, 9, 12, 18, 24, 36, 48, 54 };
+    static const uint32_t kBasic5g[8] = { 1, 0,  1,  0,  1,  0,  0,  0 };
+    const uint32_t *rates = (ch <= 14) ? kRates2g : kRates5g;
+    const uint32_t *basic = (ch <= 14) ? kBasic2g : kBasic5g;
+
+    data->rate_set.version = 1;
+    data->rate_set.num_rates = 8;
+    for (uint16_t i = 0; i < 8; i++) {
+        data->rate_set.rates[i].version = 1;
+        data->rate_set.rates[i].rate = rates[i];
+        data->rate_set.rates[i].flags = basic[i];
+    }
+
+    data->ht_mcs.version = 1;
+    data->ht_mcs.mcs_set_map[0] = 0xff; // HT MCS 0..7
+    data->ht_mcs.mcs_set_map[1] = 0xff; // HT MCS 8..15
+
+    data->vht_mcs.version = 1;
+    data->vht_mcs.vht_mcs_map = 0xfffa; // 2x2 VHT MCS 0..9
+
+    data->he_mcs.version = 1;
+    data->he_mcs.he_mcs_map = 0xffff;   // Non-HE
+
+    writeRsnIe(data->assoc_rsn_ie, secFlags, true);
+    return kIOReturnSuccess;
 }
 
 IOReturn XnuWifiInterface::getWCL_CHANNELS_INFO(apple80211ChannelInfo *data)
@@ -2104,19 +2444,23 @@ IOReturn XnuWifiInterface::setWCL_ASSOCIATE(void *rawData)
     if (!rawData || !fController)
         return kIOReturnBadArgument;
 
-    // Parse verified apple80211AssocCandidates offsets:
-    //   +0x10 uint32_t authUpper
+    // Parse verified apple80211AssocCandidates offsets (AppleBCMWLANCore::setWCL_ASSOCIATE
+    // and AppleBCMWLANJoinAdapter::performJoin):
+    //   +0x10 uint32_t authLower
+    //   +0x14 uint32_t authUpper
     //   +0x1c uint32_t ssidLen, +0x20 uint8_t ssid[32]
-    //   +0x40 apple80211_key (key_len at +0x44, key[64] at +0x50)
+    //   +0x40 apple80211_key (key_len at +0x44, key_cipher_type at +0x48, key[64] at +0x50)
+    //         key_cipher_type 6/7/8 = 32-byte raw PMK; 10 (0xa) = plaintext WPA3-SAE passphrase
     //   +0x1ec uint32_t altKeyLen, +0x1f0 uint8_t altKey[32]
     //   +0x214 uint32_t numCandidates, cand[0] bssid at +0x21c, chanspec at +0x228
     const uint8_t *p = static_cast<const uint8_t *>(rawData);
-    uint32_t authUpper = 0, ssidLen = 0, keyLen = 0, altKeyLen = 0, numCands = 0;
-    memcpy(&authUpper, p + 0x10, 4);
-    memcpy(&ssidLen,   p + 0x1c, 4);
-    memcpy(&keyLen,    p + 0x44, 4);
-    memcpy(&altKeyLen, p + 0x1ec, 4);
-    memcpy(&numCands,  p + 0x214, 4);
+    uint32_t authUpper = 0, ssidLen = 0, keyLen = 0, keyCipherType = 0, altKeyLen = 0, numCands = 0;
+    memcpy(&authUpper,     p + 0x14, 4);
+    memcpy(&ssidLen,       p + 0x1c, 4);
+    memcpy(&keyLen,        p + 0x44, 4);
+    memcpy(&keyCipherType, p + 0x48, 4);
+    memcpy(&altKeyLen,     p + 0x1ec, 4);
+    memcpy(&numCands,      p + 0x214, 4);
 
     if (ssidLen > 32)
         ssidLen = 32;
@@ -2133,7 +2477,8 @@ IOReturn XnuWifiInterface::setWCL_ASSOCIATE(void *rawData)
         req.key_len = (uint8_t)keyLen;
         memcpy(req.key, p + 0x50, keyLen);
         req.sec_flags |= kSecSecured;
-        if (keyLen == 32)
+        // Cipher type 10 (0xa) is a plaintext passphrase (WPA3-SAE); 6/7/8 is a raw 32-byte PMK.
+        if (keyCipherType != 10 && keyLen == 32)
             req.sec_flags |= kSecHasPmk;
     } else if (altKeyLen > 0 && altKeyLen <= 32) {
         req.key_len = (uint8_t)altKeyLen;
@@ -2162,8 +2507,9 @@ IOReturn XnuWifiInterface::setWCL_ASSOCIATE(void *rawData)
     fController->fJoinPending = true;
     IOLockUnlock(fController->fStateLock);
 
-    IOLog("XnuWifi: associate ssid='%.*s' ch=%u sec=0x%02x key_len=%u\n",
-          (int)req.ssid_len, (const char *)req.ssid, req.channel, req.sec_flags, req.key_len);
+    IOLog("XnuWifi: associate ssid='%.*s' ch=%u auth=0x%x sec=0x%02x cipher=%u key_len=%u\n",
+          (int)req.ssid_len, (const char *)req.ssid, req.channel, authUpper,
+          req.sec_flags, keyCipherType, req.key_len);
 
     if (!fController->sendWireMsg(kWireJoinReq, &req, sizeof(req))) {
         fController->postJoinFailEvents(req.bssid);
@@ -2183,6 +2529,7 @@ IOReturn XnuWifiInterface::setWCL_LEAVE_NETWORK(void *)
     fController->fJoinPending = false;
     IOLockUnlock(fController->fStateLock);
 
+    IOLog("XnuWifi: leave network\n");
     fController->sendWireMsg(kWireLeaveReq, nullptr, 0);
     apple80211_link_status_ind ev;
     bzero(&ev, sizeof(ev));
@@ -2194,6 +2541,7 @@ IOReturn XnuWifiInterface::setWCL_LEAVE_NETWORK(void *)
 
 IOReturn XnuWifiInterface::setWCL_LINK_UP_DONE(void *)
 {
+    IOLog("XnuWifi: link up done\n");
     return kIOReturnSuccess;
 }
 

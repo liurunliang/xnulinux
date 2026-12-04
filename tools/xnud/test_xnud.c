@@ -898,23 +898,27 @@ static void test_wifi_bridge(const char *tmp)
 	      flog.types[2] == 6 && flog.lens[2] == 4 &&
 	      flog.payloads[2][0] == 0xde && flog.payloads[2][3] == 0xef);
 
-	/* 2. Rich nmcli scan parser (escaped BSSID colons, deduplication, open vs secured) */
+	/* 2. Rich nmcli scan parser (escaped BSSID colons, deduplication, open/WPA2/WPA3) */
 	const char *scan =
 		" :10\\:3C\\:59\\:EB\\:28\\:F1:Office-5G:149:100:WPA2 WPA3\n"
 		" :10\\:3C\\:59\\:EB\\:28\\:F2:Office-5G:36:60:WPA2\n"
 		"*:20\\:A6\\:CD\\:79\\:C1\\:30:Cafe\\:Guest:6:75:--\n"
 		" :20\\:A6\\:CD\\:79\\:C1\\:31:Cafe\\:Guest:11:95:\n"
+		" :30\\:11\\:22\\:33\\:44\\:55:Corp-WPA3:44:80:WPA3\n"
 		" :AA\\:BB\\:CC\\:DD\\:EE\\:FF::1:50:WPA2\n";
 	struct xnud_wifi_ap aps[8];
 	size_t naps = xnud_wifi_parse_nmcli_scan(scan, aps, 8);
-	CHECK("nmcli scan parser deduplicates SSIDs and skips hidden empty SSID", naps == 2);
-	CHECK("Office-5G keeps strongest RSSI BSSID/ch and marks secured",
+	CHECK("nmcli scan parser deduplicates SSIDs and skips hidden empty SSID", naps == 3);
+	CHECK("Office-5G keeps strongest RSSI BSSID/ch and marks WPA2/WPA3 transitional",
 	      strcmp(aps[0].ssid, "Office-5G") == 0 && aps[0].channel == 149 &&
 	      aps[0].bssid[0] == 0x10 && aps[0].bssid[5] == 0xf1 &&
-	      aps[0].rssi == -35 && (aps[0].sec_flags & 1) != 0 && !aps[0].connected);
+	      aps[0].rssi == -35 && aps[0].sec_flags == (0x01 | 0x04) && !aps[0].connected);
 	CHECK("Cafe:Guest unescapes colon, prefers connected AP, and marks open",
 	      strcmp(aps[1].ssid, "Cafe:Guest") == 0 && aps[1].connected &&
 	      aps[1].channel == 6 && aps[1].bssid[5] == 0x30 && aps[1].sec_flags == 0);
+	CHECK("Corp-WPA3 sets secured + WPA3 + WPA3-only flags",
+	      strcmp(aps[2].ssid, "Corp-WPA3") == 0 && aps[2].channel == 44 &&
+	      aps[2].sec_flags == (0x01 | 0x04 | 0x08));
 
 	/* 3. Signal-to-RSSI clamping & PMK hex encoding */
 	CHECK("signal_to_rssi clamps bounds",
