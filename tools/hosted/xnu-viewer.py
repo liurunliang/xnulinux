@@ -272,10 +272,13 @@ def main():
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=800)
     ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--fullscreen", action="store_true", help="start viewer fullscreen (ideal for Sunshine/Moonlight streaming)")
     args = ap.parse_args()
 
     win = XnuViewer(args.fb, args.input, args.width, args.height, args.fps)
     win.show_all()
+    if args.fullscreen:
+        win.fullscreen()
     Gtk.main()
 
 
