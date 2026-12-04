@@ -16,7 +16,17 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 KVER=${KVER:-$(uname -r)}
-KIMG=${KERNEL:-/boot/vmlinuz-$KVER}
+if [ -n "${KERNEL:-}" ]; then
+  KIMG="$KERNEL"
+elif [ -r "/boot/vmlinuz-$KVER" ]; then
+  KIMG="/boot/vmlinuz-$KVER"
+elif [ -r "/usr/lib/modules/$KVER/vmlinuz" ]; then
+  KIMG="/usr/lib/modules/$KVER/vmlinuz"
+elif [ -r "/lib/modules/$KVER/vmlinuz" ]; then
+  KIMG="/lib/modules/$KVER/vmlinuz"
+else
+  KIMG="/boot/vmlinuz-$KVER"
+fi
 KDIR=/lib/modules/$KVER/build
 WORK=${WORK:-$ROOT/tests/x86-m1/build}
 TEST_MODE=${TEST_MODE:-m1}
@@ -51,7 +61,37 @@ CARVE_MB=${CARVE_MB:-512}
 mkdir -p "$WORK"
 
 LD64=$(command -v ld64.lld || command -v ld64.lld-19 || true)
-BUSYBOX=$(command -v busybox)
+BUSYBOX=${BUSYBOX:-$(command -v busybox || ([ -x /usr/lib/initcpio/busybox ] && echo /usr/lib/initcpio/busybox) || true)}
+[ -n "$BUSYBOX" ] && [ -x "$BUSYBOX" ] || { echo "x86-m1-vm: missing busybox (install busybox or set BUSYBOX=...)" >&2; exit 1; }
+
+copy_elf_deps() {
+  local bin="$1" dst="$2" lib
+  ldd "$bin" 2>/dev/null | awk '{
+    for (i = 1; i <= NF; i++) {
+      if ($i ~ /^\//) { print $i; break }
+    }
+  }' | while IFS= read -r lib; do
+    [ -r "$lib" ] || continue
+    mkdir -p "$dst$(dirname "$lib")"
+    cp -L "$lib" "$dst$lib"
+  done
+}
+
+copy_ko() {
+  local rel="$1" out="$2" base="/lib/modules/$KVER/$rel"
+  if [ -r "$base" ]; then
+    cp "$base" "$out"
+  elif [ -r "$base.zst" ]; then
+    zstd -dc "$base.zst" > "$out"
+  elif [ -r "$base.xz" ]; then
+    xz -dc "$base.xz" > "$out"
+  elif [ -r "$base.gz" ]; then
+    gzip -dc "$base.gz" > "$out"
+  else
+    echo "x86-m1-vm: missing kernel module $base(.zst|.xz|.gz)" >&2
+    exit 1
+  fi
+}
 
 # 1. Build synthetic x86_64 Mach-O M1 test images (slid + 0xffffff8000200000 high-window) if none supplied.
 if [ -z "$MACHO" ]; then
@@ -157,8 +197,15 @@ INITDIR="$WORK/initramfs"
 rm -rf "$INITDIR"
 mkdir -p "$INITDIR"/{bin,sbin,dev,proc,sys,tmp,lib/modules,lib/firmware/xnu}
 cp "$BUSYBOX" "$INITDIR/bin/busybox"
-for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail printf ip ifconfig ping dd httpd nc stat hexdump wc mkdir cp kill; do
-  ln -sf busybox "$INITDIR/bin/$cmd"
+copy_elf_deps "$BUSYBOX" "$INITDIR"
+BB_APPLETS=$("$BUSYBOX" --list 2>/dev/null || true)
+for cmd in sh ash mount umount insmod rmmod lsmod dmesg cat ls grep sleep poweroff halt echo head tail printf ip ifconfig ping dd httpd nc stat hexdump wc mkdir cp kill uname; do
+  if printf '%s\n' "$BB_APPLETS" | grep -qx "$cmd"; then
+    ln -sf busybox "$INITDIR/bin/$cmd"
+  elif host_bin=$(command -v "$cmd" 2>/dev/null); then
+    cp -L "$host_bin" "$INITDIR/bin/$cmd"
+    copy_elf_deps "$host_bin" "$INITDIR"
+  fi
 done
 cp "$ROOT/fki-ko/fki.ko" "$INITDIR/lib/modules/fki.ko"
 cp "$ROOT/xnu-ko/xnu.ko" "$INITDIR/lib/modules/xnu.ko"
@@ -215,9 +262,7 @@ elif [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; then
   echo "=== Building xm2v-relay for $TEST_MODE XnuDrm hostcall bridge ==="
   bash "$ROOT/gpu/xnu-m2v-remote/build.sh" relay
   cp "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" "$INITDIR/bin/xm2v-relay"
-  mkdir -p "$INITDIR/lib64" "$INITDIR/lib/x86_64-linux-gnu"
-  cp -L /lib64/ld-linux-x86-64.so.2 "$INITDIR/lib64/ld-linux-x86-64.so.2"
-  cp -L /lib/x86_64-linux-gnu/libc.so.6 "$INITDIR/lib/x86_64-linux-gnu/libc.so.6"
+  copy_elf_deps "$ROOT/gpu/xnu-m2v-remote/xm2v-relay" "$INITDIR"
 fi
 
 if [ -n "$HOSTDISK" ]; then
@@ -229,26 +274,26 @@ fi
 if [ "$TEST_MODE" = "m3b" ]; then
   mkdir -p "$INITDIR/mnt"
   for ko in \
-    "/lib/modules/$KVER/kernel/fs/netfs/netfs.ko.xz" \
-    "/lib/modules/$KVER/kernel/net/9p/9pnet.ko.xz" \
-    "/lib/modules/$KVER/kernel/net/9p/9pnet_virtio.ko.xz" \
-    "/lib/modules/$KVER/kernel/fs/9p/9p.ko.xz"; do
-    xz -dc "$ko" > "$INITDIR/lib/modules/$(basename "${ko%.xz}")"
+    "kernel/fs/netfs/netfs.ko" \
+    "kernel/net/9p/9pnet.ko" \
+    "kernel/net/9p/9pnet_virtio.ko" \
+    "kernel/fs/9p/9p.ko"; do
+    copy_ko "$ko" "$INITDIR/lib/modules/$(basename "$ko")"
   done
   SHARE_DIR="${SHARE_DIR:-$ROOT/build/macos26-intel}"
 elif [ "$TEST_MODE" = "m4a" ] || [ "$TEST_MODE" = "m4c" ] || [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; then
-  xz -dc "/lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko.xz" > "$INITDIR/lib/modules/virtio_blk.ko"
+  copy_ko "kernel/drivers/block/virtio_blk.ko" "$INITDIR/lib/modules/virtio_blk.ko"
   if [ "$REMOTE_GPU" = 1 ]; then
-    xz -dc "/lib/modules/$KVER/kernel/drivers/net/ethernet/intel/e1000/e1000.ko.xz" > "$INITDIR/lib/modules/e1000.ko"
+    copy_ko "kernel/drivers/net/ethernet/intel/e1000/e1000.ko" "$INITDIR/lib/modules/e1000.ko"
   fi
   if { [ "$TEST_MODE" = "m5a" ] || [ "$TEST_MODE" = "m5b" ] || [ "$REMOTE_GPU" = 1 ]; } && [ -n "$M5_OUT_DIR" ]; then
     mkdir -p "$INITDIR/mnt"
     for ko in \
-      "/lib/modules/$KVER/kernel/fs/netfs/netfs.ko.xz" \
-      "/lib/modules/$KVER/kernel/net/9p/9pnet.ko.xz" \
-      "/lib/modules/$KVER/kernel/net/9p/9pnet_virtio.ko.xz" \
-      "/lib/modules/$KVER/kernel/fs/9p/9p.ko.xz"; do
-      xz -dc "$ko" > "$INITDIR/lib/modules/$(basename "${ko%.xz}")"
+      "kernel/fs/netfs/netfs.ko" \
+      "kernel/net/9p/9pnet.ko" \
+      "kernel/net/9p/9pnet_virtio.ko" \
+      "kernel/fs/9p/9p.ko"; do
+      copy_ko "$ko" "$INITDIR/lib/modules/$(basename "$ko")"
     done
     SHARE_DIR="$M5_OUT_DIR"
   fi
