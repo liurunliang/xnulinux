@@ -920,7 +920,7 @@ int fki_arch_init(void)
 		return -ENODEV;
 	}
 #ifdef X86_FEATURE_PTI
-	if (static_cpu_has(X86_FEATURE_PTI))
+	if (cpu_feature_enabled(X86_FEATURE_PTI))
 		pr_warn("fki: Linux PTI (KPTI) is enabled; M2/M3 hosted XNU recommends booting with pti=off\n");
 #endif
 	(void)fki_resolve();
