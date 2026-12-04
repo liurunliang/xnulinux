@@ -26,7 +26,7 @@ def open_player():
             "--channels", "2",
             "--format", "s16",
             "--latency", "40ms",
-            "--media-name", "macOS (XNULinux)",
+            "-P", "node.name=xnulinux-macos media.name=macOS",
             "-",
         ]
     else:
