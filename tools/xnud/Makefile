@@ -23,8 +23,8 @@ endif
 ALL_CFLAGS  := $(CFLAGS) $(CPPFLAGS) $(DRM_CFLAGS) $(ALSA_CFLAGS) $(PULSE_CFLAGS) -pthread
 ALL_LDFLAGS := $(DRM_LIBS) $(ALSA_LIBS) $(PULSE_LIBS) -pthread
 
-SRCS := xnud_main.c xnud_udev.c xnud_drm.c xnud_input.c xnud_audio.c xnud_storage.c xnud_gpu.c xnud_power.c xnud_hostctl.c xnud_bt.c
-TEST_SRCS := test_xnud.c xnud_udev.c xnud_drm.c xnud_input.c xnud_audio.c xnud_storage.c xnud_gpu.c xnud_power.c xnud_hostctl.c xnud_bt.c
+SRCS := xnud_main.c xnud_udev.c xnud_drm.c xnud_input.c xnud_audio.c xnud_storage.c xnud_gpu.c xnud_power.c xnud_hostctl.c xnud_bt.c xnud_wifi.c
+TEST_SRCS := test_xnud.c xnud_udev.c xnud_drm.c xnud_input.c xnud_audio.c xnud_storage.c xnud_gpu.c xnud_power.c xnud_hostctl.c xnud_bt.c xnud_wifi.c
 
 .PHONY: all test clean
 

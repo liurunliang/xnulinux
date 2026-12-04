@@ -736,7 +736,7 @@ class NativeKextX86:
     def got_addr(self, name):
         return self.out[("__DATA", "__got")].addr + 8 * self.got[name]
 
-    def link(self, resolve, inherit_vtable=None):
+    def link(self, resolve, inherit_vtable=None, inherit_vtables=None, pure_virtual_va=None):
         unresolved = set()
         pending_vt = []  # (seg_name, rel_off, place, sym_name, addend)
         # seg_name -> {rel_off_in_seg: target_va}
@@ -879,24 +879,85 @@ class NativeKextX86:
                         sys.exit(f"x86-kclink: {o.path}: unsupported x86_64 reloc type {r_type}")
                     ri += 1
 
-        # Inherit unresolved vtable slots from Apple superclass vtable (e.g. private SPI slots)
-        if pending_vt:
-            vt_spec = self.spec.get("vtable")
-            vt_va = None
-            if vt_spec:
+        # Inherit unresolved vtable slots (and optionally non-overridden base slots)
+        # from Apple superclass vtable(s) (e.g. private SPI slots, multi-class kexts).
+        vt_entries = []
+        if inherit_vtables:
+            for vt_spec, slot_reader, base_len in inherit_vtables:
                 vt_name = f"__ZTV{len(vt_spec['class'])}{vt_spec['class']}"
-                if vt_name in self.globals:
-                    vo, voff = self.globals[vt_name]
-                    vt_va = vo.addr + voff
+                if vt_name not in self.globals:
+                    sys.exit(f"x86-kclink: {self.id}: vtable symbol {vt_name} not found")
+                vo, voff = self.globals[vt_name]
+                vt_va = vo.addr + voff
+                vt_rel = vt_va - self.segs[vo.seg]["vmaddr"]
+                vt_entries.append((vt_spec, slot_reader, base_len, vo.seg, vt_va, vt_rel))
+        elif self.spec.get("vtable") and inherit_vtable is not None:
+            vt_spec = self.spec["vtable"]
+            vt_name = f"__ZTV{len(vt_spec['class'])}{vt_spec['class']}"
+            if vt_name in self.globals:
+                vo, voff = self.globals[vt_name]
+                vt_va = vo.addr + voff
+                vt_rel = vt_va - self.segs[vo.seg]["vmaddr"]
+                vt_entries.append((vt_spec, inherit_vtable, None, vo.seg, vt_va, vt_rel))
+
+        if pending_vt:
             for seg_name, rel_in_seg, place, name, addend in pending_vt:
                 t = None
-                if vt_va is not None and inherit_vtable is not None and place >= vt_va and (place - vt_va) % 8 == 0:
+                for vt_spec, slot_reader, base_len, vseg, vt_va, _ in vt_entries:
+                    if seg_name != vseg or place < vt_va or (place - vt_va) % 8 != 0:
+                        continue
                     slot_idx = (place - vt_va) // 8
-                    t = inherit_vtable(slot_idx)
+                    if base_len is not None and slot_idx >= base_len:
+                        continue
+                    t = slot_reader(slot_idx)
+                    if t is not None:
+                        break
                 if t is None:
                     unresolved.add(name)
                 else:
                     seg_fixups[seg_name][rel_in_seg] = (t + addend) & 0xffffffffffffffff
+
+        text_lo = self.segs["__TEXT"]["vmaddr"]
+        text_hi = text_lo + self.segs["__TEXT"]["vmsize"]
+        for vt_spec, slot_reader, base_len, vseg, vt_va, vt_rel in vt_entries:
+            if not vt_spec.get("inherit_base"):
+                continue
+            assert base_len is not None and base_len > 2, (
+                f"x86-kclink: {self.id}: cannot determine base vtable length for {vt_spec['base']}"
+            )
+            if "exact_slots" in vt_spec and vt_spec["exact_slots"] != base_len:
+                sys.exit(
+                    f"x86-kclink: {self.id}: {vt_spec['class']} expected {vt_spec['exact_slots']} "
+                    f"base vtable slots for {vt_spec['base']}, found {base_len}"
+                )
+            fmap = seg_fixups[vseg]
+            inherited_cnt = 0
+            for slot_idx in range(2, base_len):
+                s_rel = vt_rel + slot_idx * 8
+                if s_rel not in fmap:
+                    sys.exit(
+                        f"x86-kclink: {self.id}: {vt_spec['class']} missing compiled vtable slot {slot_idx} "
+                        f"(expected {base_len} total slots matching {vt_spec['base']})"
+                    )
+                cur = fmap[s_rel]
+                if not (text_lo <= cur < text_hi):
+                    bt = slot_reader(slot_idx)
+                    if bt is None:
+                        sys.exit(
+                            f"x86-kclink: {self.id}: {vt_spec['class']} cannot read base slot {slot_idx} "
+                            f"from {vt_spec['base_kext']}::{vt_spec['base']}"
+                        )
+                    fmap[s_rel] = bt
+                    inherited_cnt += 1
+                if pure_virtual_va is not None and fmap[s_rel] == pure_virtual_va:
+                    sys.exit(
+                        f"x86-kclink: {self.id}: {vt_spec['class']} left pure virtual slot {slot_idx} "
+                        f"unimplemented (base {vt_spec['base']})"
+                    )
+            print(
+                f"x86-kclink: {self.id}: {vt_spec['class']} vtable verified ({base_len} slots, "
+                f"inherited {inherited_cnt}, overrides {base_len - 2 - inherited_cnt})"
+            )
 
         # Populate GOT fixups
         if self.got:
@@ -1471,8 +1532,32 @@ def main():
         for rec in bk["out_segs"]:
             if rec["vmaddr"] <= slot_va < rec["vmaddr"] + rec["vmsize"]:
                 raw = struct.unpack_from("<Q", rec["data"], slot_va - rec["vmaddr"])[0]
+                if raw == 0:
+                    return None
                 return KC_BASE_VA + (raw & 0x3fffffff)
         return None
+
+    def read_rebound_vtable_len(base_bid, base_class):
+        bk = kept_kext_by_id.get(base_bid)
+        if not bk:
+            return None
+        vt_sym = f"__ZTV{len(base_class)}{base_class}"
+        if vt_sym not in bk["names"]:
+            return None
+        vt_va = bk["names"][vt_sym]
+        for rec in bk["out_segs"]:
+            if rec["vmaddr"] <= vt_va < rec["vmaddr"] + rec["vmsize"]:
+                off = vt_va - rec["vmaddr"]
+                slot = 2
+                while off + (slot + 1) * 8 <= rec["vmsize"]:
+                    raw = struct.unpack_from("<Q", rec["data"], off + slot * 8)[0]
+                    if raw == 0:
+                        return slot
+                    slot += 1
+                return slot
+        return None
+
+    pure_virt_va = our_k_names.get("___cxa_pure_virtual")
 
     for sp, obj_paths in native_specs:
         nk = NativeKextX86(sp, obj_paths)
@@ -1490,12 +1575,23 @@ def main():
                 return native_syms[name]
             return None
 
-        vt_spec = sp.get("vtable")
-        inherit_fn = None
-        if vt_spec:
-            inherit_fn = lambda slot_idx, b=vt_spec["base_kext"], c=vt_spec["base"]: read_rebound_vtable_slot(b, c, slot_idx)
+        vt_list = sp.get("vtables") or ([sp["vtable"]] if sp.get("vtable") else [])
+        inherit_entries = []
+        for vt_spec in vt_list:
+            b = vt_spec["base_kext"]
+            c = vt_spec["base"]
+            blen = read_rebound_vtable_len(b, c)
+            inherit_entries.append((
+                vt_spec,
+                lambda slot_idx, b=b, c=c: read_rebound_vtable_slot(b, c, slot_idx),
+                blen,
+            ))
 
-        nk_segs = nk.link(resolve_sym, inherit_vtable=inherit_fn)
+        nk_segs = nk.link(
+            resolve_sym,
+            inherit_vtables=inherit_entries if inherit_entries else None,
+            pure_virtual_va=pure_virt_va,
+        )
         nk.out_segs = nk_segs
         for rec in nk_segs:
             kext_seg_records.append(rec)

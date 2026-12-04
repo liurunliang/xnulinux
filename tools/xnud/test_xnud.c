@@ -854,6 +854,96 @@ static void test_bt_h4_bridge(const char *tmp)
 	      !xnud_bt_cmd_uses_random_own_addr(cmd_reset, sizeof(cmd_reset)));
 }
 
+struct wifi_frame_log {
+	size_t count;
+	uint16_t types[8];
+	uint16_t lens[8];
+	uint8_t payloads[8][16];
+};
+
+static void record_wifi_frame(uint16_t type, const uint8_t *payload, uint16_t len, void *ctx)
+{
+	struct wifi_frame_log *log = (struct wifi_frame_log *)ctx;
+	if (log->count < 8) {
+		log->types[log->count] = type;
+		log->lens[log->count] = len;
+		size_t n = len < 16 ? len : 16;
+		if (n > 0)
+			memcpy(log->payloads[log->count], payload, n);
+	}
+	log->count++;
+}
+
+static void test_wifi_bridge(const char *tmp)
+{
+	printf("=== test_wifi_bridge ===\n");
+
+	/* 1. Streaming binary frame parser: fragmented + coalesced frames */
+	uint8_t fbuf[2200];
+	struct xnud_wifi_frame_parser fp;
+	xnud_wifi_frame_init(&fp, fbuf, sizeof(fbuf));
+	struct wifi_frame_log flog;
+	memset(&flog, 0, sizeof(flog));
+
+	const uint8_t chunk1[] = { 0x01, 0x00, 0x00, 0x00, 0x02, 0x00 };
+	const uint8_t chunk2[] = { 0x01, 0x00, 0x01, 0x06, 0x00, 0x04, 0x00, 0xde, 0xad, 0xbe, 0xef };
+	size_t e1 = xnud_wifi_frame_feed(&fp, chunk1, sizeof(chunk1), record_wifi_frame, &flog);
+	size_t e2 = xnud_wifi_frame_feed(&fp, chunk2, sizeof(chunk2), record_wifi_frame, &flog);
+	CHECK("Wi-Fi frame parser reassembles fragmented + coalesced frames",
+	      e1 == 1 && e2 == 2 && flog.count == 3);
+	CHECK("Wi-Fi INIT_REQ (0B) and SET_POWER (1B) decoded",
+	      flog.types[0] == 1 && flog.lens[0] == 0 &&
+	      flog.types[1] == 2 && flog.lens[1] == 1 && flog.payloads[1][0] == 1);
+	CHECK("Wi-Fi ETH_TX payload decoded intact",
+	      flog.types[2] == 6 && flog.lens[2] == 4 &&
+	      flog.payloads[2][0] == 0xde && flog.payloads[2][3] == 0xef);
+
+	/* 2. Rich nmcli scan parser (escaped BSSID colons, deduplication, open vs secured) */
+	const char *scan =
+		" :10\\:3C\\:59\\:EB\\:28\\:F1:Office-5G:149:100:WPA2 WPA3\n"
+		" :10\\:3C\\:59\\:EB\\:28\\:F2:Office-5G:36:60:WPA2\n"
+		"*:20\\:A6\\:CD\\:79\\:C1\\:30:Cafe\\:Guest:6:75:--\n"
+		" :20\\:A6\\:CD\\:79\\:C1\\:31:Cafe\\:Guest:11:95:\n"
+		" :AA\\:BB\\:CC\\:DD\\:EE\\:FF::1:50:WPA2\n";
+	struct xnud_wifi_ap aps[8];
+	size_t naps = xnud_wifi_parse_nmcli_scan(scan, aps, 8);
+	CHECK("nmcli scan parser deduplicates SSIDs and skips hidden empty SSID", naps == 2);
+	CHECK("Office-5G keeps strongest RSSI BSSID/ch and marks secured",
+	      strcmp(aps[0].ssid, "Office-5G") == 0 && aps[0].channel == 149 &&
+	      aps[0].bssid[0] == 0x10 && aps[0].bssid[5] == 0xf1 &&
+	      aps[0].rssi == -35 && (aps[0].sec_flags & 1) != 0 && !aps[0].connected);
+	CHECK("Cafe:Guest unescapes colon, prefers connected AP, and marks open",
+	      strcmp(aps[1].ssid, "Cafe:Guest") == 0 && aps[1].connected &&
+	      aps[1].channel == 6 && aps[1].bssid[5] == 0x30 && aps[1].sec_flags == 0);
+
+	/* 3. Signal-to-RSSI clamping & PMK hex encoding */
+	CHECK("signal_to_rssi clamps bounds",
+	      xnud_wifi_signal_to_rssi(-10) == -95 && xnud_wifi_signal_to_rssi(150) == -35 &&
+	      xnud_wifi_signal_to_rssi(50) == -65);
+	uint8_t pmk[32];
+	for (int i = 0; i < 32; i++)
+		pmk[i] = (uint8_t)i;
+	char hex[65];
+	xnud_wifi_encode_pmk_hex(pmk, hex);
+	CHECK("encode_pmk_hex formats 64 lowercase hex digits",
+	      strlen(hex) == 64 && strncmp(hex, "0001020304050607", 16) == 0 &&
+	      strcmp(hex + 56, "1c1d1e1f") == 0);
+
+	/* 4. Sysfs wireless device + MAC discovery */
+	char netdir[512], p1[640], p2[640], p3[640];
+	snprintf(netdir, sizeof(netdir), "%s/sys_net", tmp);
+	snprintf(p1, sizeof(p1), "%s/eno1", netdir); mkdir_p(p1);
+	snprintf(p2, sizeof(p2), "%s/wlp0s20f3/wireless", netdir); mkdir_p(p2);
+	snprintf(p3, sizeof(p3), "%s/wlp0s20f3/address", netdir);
+	write_file(p3, "a4:b1:c2:d3:e4:f5\n");
+	char dev[64];
+	uint8_t mac[6];
+	CHECK("find_dev_path discovers wireless netdev and hardware MAC",
+	      xnud_wifi_find_dev_path(netdir, dev, sizeof(dev), mac) &&
+	      strcmp(dev, "wlp0s20f3") == 0 &&
+	      mac[0] == 0xa4 && mac[1] == 0xb1 && mac[5] == 0xf5);
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/test-xnud-XXXXXX";
@@ -869,6 +959,7 @@ int main(void)
 	test_hostctl_bridge(tmp);
 	test_system_integration(tmp);
 	test_bt_h4_bridge(tmp);
+	test_wifi_bridge(tmp);
 
 	rm_rf(tmp);
 

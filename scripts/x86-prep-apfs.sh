@@ -397,7 +397,6 @@ disable_list = [
     "com.apple.PerfPowerServicesExtended",
     "com.apple.oahd",
     "com.apple.oahd-root-helper",
-    "com.apple.airportd",
     "com.apple.wifid",
     "com.apple.kernelmanagerd",
     "com.apple.BlueTool",
@@ -406,6 +405,8 @@ for label in disable_list:
     disabled[label] = True
 # Native Bluetooth runs via bluetoothd H4 UART (/dev/cu.BLTH <-> xnud_bt).
 disabled.pop("com.apple.bluetoothd", None)
+# Native Wi-Fi runs via airportd + IO80211Family + XnuWifi.kext (/dev/xnu-chan3 <-> xnud_wifi).
+disabled.pop("com.apple.airportd", None)
 
 if has_audio:
     disabled.pop("com.apple.audio.coreaudiod", None)

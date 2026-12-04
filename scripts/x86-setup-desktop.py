@@ -39,7 +39,6 @@ DISABLED_DESKTOP_DAEMONS = [
     "com.apple.PerfPowerServicesExtended",
     "com.apple.oahd",
     "com.apple.oahd-root-helper",
-    "com.apple.airportd",
     "com.apple.wifid",
     "com.apple.backupd",
     "com.apple.SoftwareUpdateNotificationManager",

@@ -63,10 +63,12 @@ alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`
 - **Devices**: kexts in `kexts/` give macOS a disk and hotplug external USB disks (`XnuDisk`/`XnuExtDisk`), up to 4
   hotplug displays (`XnuDisplay` / `XnuFramebuffer`, with Vulkan DMA-BUF → Atomic DRM/KMS zero-copy direct fullscreen
   scanout and Retina HiDPI), a keyboard and pointer (`XnuInput`), an Ethernet link (`XnuEthernet`, NAT or L2 bridge),
-  bidirectional CoreAudio (`XnuAudio`), host power/battery telemetry (`XnuPower`), bidirectional clipboard
-  (`XnuClipboard`), a native macOS Host Control menu bar bridge over `XnuChan` (`XnuHostBar.app` for host Wi-Fi,
-  audio output switching, external disks, and thermal/CPU telemetry), a keystore, a GPU bridge (`XnuDrm` /
-  `XnuCpuMetal`), and physical Apple SMC passthrough on Intel Macs (`XnuSmcNub`).
+  native Wi-Fi (`XnuWifi`, bridging Apple's `IO80211Family`/`IOSkywalkFamily`/`airportd` to the Linux host's wireless
+  radio over channel 3), native Bluetooth (`XnuChan` `/dev/cu.BLTH` bridging Apple's `IOBluetoothFamily`/`bluetoothd`
+  to Linux `hciN` over channel 2), bidirectional CoreAudio (`XnuAudio`), host power/battery telemetry (`XnuPower`),
+  bidirectional clipboard (`XnuClipboard`), a native macOS Host Control menu bar bridge over `XnuChan` (`XnuHostBar.app`
+  for host Wi-Fi, audio output switching, external disks, and thermal/CPU telemetry), a keystore, a GPU bridge
+  (`XnuDrm` / `XnuCpuMetal`), and physical Apple SMC passthrough on Intel Macs (`XnuSmcNub`).
 - **GPU**: Metal in the hosted macOS runs on `gpu/xnu-cpu-metal` (metal2vulkan over Vulkan). Vulkan reaches the Linux
   host's GPU through the DRM bridge (`kexts/XnuDrm` → host call → `gpu/xnu-drm/xnudrmd` → the Linux render node), using
   Mesa's Venus driver; without a supported DRM bridge backend it falls back to Mesa lavapipe on the CPU.
@@ -108,12 +110,15 @@ Working across both **arm64** and **x86_64** Linux setups:
     or Mesa Lavapipe — paired with zero-copy `/dev/xnu-fb` event-driven display output in both **DRM/KMS direct fullscreen
     scanout** (`DISPLAY_MODE=drm`, VSync page-flips, native Retina HiDPI, zero idle blits) and the **windowed GTK3 viewer**
     (`xnu-viewer.py`, 60–120 Hz `poll()`, dynamic resize, `Ctrl+Alt+F` fullscreen).
-  - Native desktop hardware subsystems: **bidirectional CoreAudio** (`XnuAudio` + `XnuAudio.driver` + `xnud`/`xnu-audiod` via
-    PipeWire/PulseAudio/ALSA), **event-driven host power/battery/lid** (`XnuPower`), **event-driven laptop backlight brightness**
-    (`XnuBacklightHandler` ↔ `xnud` via `/dev/fki-bus`), **durable APFS/HFS+ disk sync + SSD TRIM hole-punching** +
-    **multi-slot (0..7) runtime hotplug external USB/disk passthrough** (`XnuBus` + `XnuExtDisk` with APFS/HFS+/exFAT/FAT32),
-    **Linux ↔ macOS Finder shared folder** (`SHARE_DIR` / `xnu-shared.py` WebDAV + relocated native `nfs` / `triggers` NFSv4
-    client), **bidirectional clipboard** (`XnuClipboard`), **FKI v6 byte channels** (`XnuChan` `/dev/xnuchan1`), **event-driven
+  - Native desktop hardware subsystems: **native Wi-Fi** (`XnuWifi` + Apple `IO80211Family`/`IOSkywalkFamily`/`airportd` ↔
+    `xnud_wifi` over FKI channel 3, System Settings → Wi-Fi & Menu Bar), **native Bluetooth** (`XnuChan` `/dev/cu.BLTH` +
+    Apple `IOBluetoothFamily`/`bluetoothd` + `xnu-bluetool` ↔ `xnud_bt` over FKI channel 2, System Settings → Bluetooth),
+    **bidirectional CoreAudio** (`XnuAudio` + `XnuAudio.driver` + `xnud`/`xnu-audiod` via PipeWire/PulseAudio/ALSA),
+    **event-driven host power/battery/lid** (`XnuPower`), **event-driven laptop backlight brightness** (`XnuBacklightHandler`
+    ↔ `xnud` via `/dev/fki-bus`), **durable APFS/HFS+ disk sync + SSD TRIM hole-punching** + **multi-slot (0..7) runtime
+    hotplug external USB/disk passthrough** (`XnuBus` + `XnuExtDisk` with APFS/HFS+/exFAT/FAT32), **Linux ↔ macOS Finder
+    shared folder** (`SHARE_DIR` / `xnu-shared.py` WebDAV + relocated native `nfs` / `triggers` NFSv4 client), **bidirectional
+    clipboard** (`XnuClipboard`), **FKI v6 byte channels** (`XnuChan` `/dev/xnuchan1` & `/dev/cu.BLTH`), **event-driven
     HID media keys, relative mouse & multi-touch trackpad gestures**, **persistent NVRAM**, **APFS UUID auto-probing**, and
     **optional L2 LAN bridge** (`NET_BRIDGE=br0`).
   - **Strict AMFI, SIP & Native Split APFS Volume Group**: locally built guest Mach-O binaries are ad-hoc signed and merged into the v2 Static TrustCache (`scripts/x86-trustcache.py` + `0015-linux64-x86_64-static-trustcache-platform.patch`), running real `AppleMobileFileIntegrity.kext` + Library Validation with **no `amfi_get_out_of_my_way=1`** (`AMFI=on` default). `scripts/x86-mk-apfs.py` builds a native Apple **Read-Only System + Read-Write Data APFS Volume Group** with all 19 native APFS firmlinks (`/usr/share/firmlinks`), `Preboot`, and `VM`, booting with `lp-sip0=2050` (`0x802`, required for Apple's `Metal.framework` to load `/Library/GPUBundles/XnuCpuMetal.bundle`) when GPU acceleration is active or `lp-sip0=2048` (`0x800`) on headless `GPU=off` runs.
@@ -210,7 +215,7 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI. 
 | `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels (CPUs, memory, faults, hostcall, FKI v5 byte channels `/dev/xnu-chan{0,1}`, `/dev/xnu-{fb,audio,clip,extdisk,input,console}`, power telemetry); `linux/` is a minimal in-tree driver of the FKI v0 subset only |
 | `xnu-ko/` | APSL-2.0 | `xnu.ko`: loads XNU's kernel collection and runs it; calls Linux only through `fki_*` |
 | `xnu-patches/`, `xnu-patches-x86_64/` | APSL-2.0 | The `LINUX64` machine layer and arm64/x86_64 XNU patches, plus shared `linux64_abi.h` headers |
-| `kexts/` | APSL-2.0 | Native hosted kexts (`XnuCPU`, `XnuDisk`/`XnuExtDisk`, `XnuFramebuffer`, `XnuDrm`, `XnuCpuMetal`, `XnuSmcNub`, `XnuAudio`, `XnuPower`, `XnuClipboard`, `XnuChan`, `XnuEAN`, `XnuSysCfg`) |
+| `kexts/` | APSL-2.0 | Native hosted kexts (`XnuCPU`, `XnuDisk`/`XnuExtDisk`, `XnuFramebuffer`, `XnuDrm`, `XnuCpuMetal`, `XnuSmcNub`, `XnuAudio`, `XnuPower`, `XnuClipboard`, `XnuChan`, `XnuWifi`, `XnuEAN`, `XnuSysCfg`) |
 | `kexts/XnuDisplay/`, `kexts/XnuEthernet/`, `kexts/XnuInput/` | BSD-2-Clause-Patent | Derived from [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)'s kexts |
 | `gpu/xnu-cpu-metal/` | GPL-2.0-or-later | The Metal plugin over metal2vulkan (GPL-2.0-or-later); `XnuCpuMetalShim.h` is BSD-2-Clause-Patent (from [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)) |
 | `gpu/xnu-m2v-remote/` | GPL-2.0-or-later | The Metal plugin's renderer on another machine or local Vulkan host (`xm2v-server` / `xm2v-relay`) |

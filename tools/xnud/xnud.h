@@ -95,6 +95,7 @@ struct xnud_config {
 	const char *dmabuf_sock_path;
 	const char *hostctl_chan_path;
 	const char *bt_chan_path;
+	const char *wifi_chan_path;
 	const char *ready_file_path;
 };
 
@@ -372,5 +373,42 @@ int xnud_bt_find_hci_dev_path(const char *sys_bt_dir);
 bool xnud_bt_synth_vsc_reply(uint16_t hw_manufacturer, const uint8_t *cmd, size_t cmd_len,
 			     uint8_t *reply, size_t *reply_len);
 bool xnud_bt_cmd_uses_random_own_addr(const uint8_t *pkt, size_t len);
+
+/* ---- xnud_wifi.c ---- */
+struct xnud_wifi;
+
+struct xnud_wifi_ap {
+	char ssid[33];
+	uint8_t bssid[6];
+	uint16_t channel;
+	int16_t rssi;
+	uint16_t rate_mbps;
+	uint8_t sec_flags;
+	bool connected;
+};
+
+struct xnud_wifi_frame_parser {
+	uint8_t *buf;
+	size_t cap;
+	size_t len;
+};
+
+typedef void (*xnud_wifi_frame_cb)(uint16_t type, const uint8_t *payload, uint16_t len, void *ctx);
+
+struct xnud_wifi *xnud_wifi_start(const struct xnud_config *cfg);
+void xnud_wifi_stop(struct xnud_wifi *wf);
+void xnud_wifi_on_uevent(struct xnud_wifi *wf, const struct xnud_uevent *ev);
+void xnud_wifi_notify_guest_ready(struct xnud_wifi *wf);
+void xnud_wifi_format_status(const struct xnud_wifi *wf, char *buf, size_t cap);
+
+/* Pure/testable Wi-Fi helpers for test_xnud.c */
+void xnud_wifi_frame_init(struct xnud_wifi_frame_parser *p, uint8_t *buf, size_t cap);
+void xnud_wifi_frame_reset(struct xnud_wifi_frame_parser *p);
+size_t xnud_wifi_frame_feed(struct xnud_wifi_frame_parser *p, const uint8_t *data, size_t len,
+			    xnud_wifi_frame_cb cb, void *ctx);
+int xnud_wifi_signal_to_rssi(int signal_pct);
+void xnud_wifi_encode_pmk_hex(const uint8_t pmk[32], char hex_out[65]);
+size_t xnud_wifi_parse_nmcli_scan(const char *text, struct xnud_wifi_ap *out, size_t max_out);
+bool xnud_wifi_find_dev_path(const char *sys_net_dir, char *dev_out, size_t dev_cap, uint8_t mac_out[6]);
 
 #endif /* XNUD_H */

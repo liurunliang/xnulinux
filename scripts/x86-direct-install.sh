@@ -541,7 +541,7 @@ install_nm_unmanaged() {
 # SPDX-License-Identifier: GPL-2.0-only
 # Keep NetworkManager from running DHCP on fki.ko's xnu0 host link.
 [keyfile]
-unmanaged-devices=interface-name:xnu0
+unmanaged-devices=interface-name:xnu0;interface-name:xnu-wifi0
 NM
     echo "Installed NetworkManager rule -> $NM_CONF_DIR/99-xnulinux-unmanaged.conf"
   fi
