@@ -27,6 +27,8 @@
 #define CTX_USER_DS		0xeb0
 #define CTX_KERN_CS		0xeb8
 #define CTX_KERN_DS		0xec0
+#define CTX_USER_ENV_ARMED	0xec8
+#define CTX_XSAVEOPT_EN		0xed0
 
 /* Must match struct fki_x86_user_regs in fki.h. */
 #define REGS_RAX		0x00
@@ -123,6 +125,9 @@ SYM_CODE_START(fki_x86_user_enter)
 	fxrstor64 (%rcx)
 .Lno_fxrstor:
 
+	cmpq	$0, CTX_USER_ENV_ARMED(%r12)
+	jnz	.Lenv_armed
+
 	/* Point TSS.sp0 to &ctx->self (16-byte aligned top of ctx->trap_stack). */
 	leaq	CTX_SELF(%r12), %rax
 	movq	CTX_SP0_PTR(%r12), %rcx
@@ -142,6 +147,9 @@ SYM_CODE_START(fki_x86_user_enter)
 	movl	$MSR_KGSBASE_NUM, %ecx
 	wrmsr
 
+	movq	$1, CTX_USER_ENV_ARMED(%r12)
+.Lenv_armed:
+
 	/* Install our temporary 256-entry Ring 3 IDT. */
 	lidt	CTX_USER_IDTR(%r12)
 
@@ -155,6 +163,45 @@ SYM_CODE_START(fki_x86_user_enter)
 	movq	REGS_GSBASE(%r13), %rax
 	wrgsbase %rax
 
+	/* Fast sysretq path for clean canonical Ring 3 syscall returns. */
+	cmpl	$0, fki_x86_sysret_active(%rip)
+	jz	.Luse_iretq
+	movq	REGS_RIP(%r13), %rax
+	cmpq	REGS_RCX(%r13), %rax
+	jne	.Luse_iretq
+	movabsq	$0x00007ffffffff000, %rdx
+	cmpq	%rdx, %rax
+	jae	.Luse_iretq
+	movq	REGS_RFLAGS(%r13), %rax
+	cmpq	REGS_R11(%r13), %rax
+	jne	.Luse_iretq
+	testl	$0x10100, %eax			/* TF | RF must be clear */
+	jnz	.Luse_iretq
+	cmpq	$0x33, CTX_USER_CS(%r12)
+	jne	.Luse_iretq
+	cmpq	$0x2b, CTX_USER_DS(%r12)
+	jne	.Luse_iretq
+
+	UNWIND_HINT_UNDEFINED
+	movq	REGS_RAX(%r13), %rax
+	movq	REGS_RBX(%r13), %rbx
+	movq	REGS_RCX(%r13), %rcx
+	movq	REGS_RDX(%r13), %rdx
+	movq	REGS_RSI(%r13), %rsi
+	movq	REGS_RDI(%r13), %rdi
+	movq	REGS_RBP(%r13), %rbp
+	movq	REGS_R8(%r13),  %r8
+	movq	REGS_R9(%r13),  %r9
+	movq	REGS_R10(%r13), %r10
+	movq	REGS_R11(%r13), %r11
+	movq	REGS_R12(%r13), %r12
+	movq	REGS_R14(%r13), %r14
+	movq	REGS_R15(%r13), %r15
+	movq	REGS_RSP(%r13), %rsp
+	movq	REGS_R13(%r13), %r13
+	sysretq
+
+.Luse_iretq:
 	/* Build iretq frame on ctx->trap_stack (below CTX_SELF). */
 	UNWIND_HINT_UNDEFINED
 	leaq	CTX_SELF(%r12), %rsp
@@ -223,15 +270,17 @@ SYM_CODE_START_LOCAL(fki_x86_user_syscall_entry)
 	movq	%r14, REGS_R14(%rdi)
 	movq	%r15, REGS_R15(%rdi)
 
-	/* Capture live user FSBASE and GSBASE (currently in KERNEL_GS_BASE). */
+	movq	%gs:CTX_SELF, %r12
+	movq	%gs:CTX_STOP_PTR, %rsi
+
+	/* Capture live user FSBASE and GSBASE (leaving KERNEL_GS_BASE == ctx). */
 	rdfsbase %rax
 	movq	%rax, REGS_FSBASE(%rdi)
 	swapgs
 	rdgsbase %rax
-	swapgs
 	movq	%rax, REGS_GSBASE(%rdi)
 
-	/* Save optional user XSAVE64 or FXSAVE64 state before restoring Linux. */
+	/* Save optional user XSAVE64 (prefer XSAVEOPT64) or FXSAVE64 state before restoring Linux. */
 	movq	REGS_FX_PTR(%rdi), %rcx
 	testq	%rcx, %rcx
 	jz	.Lsc_no_fxsave
@@ -240,19 +289,22 @@ SYM_CODE_START_LOCAL(fki_x86_user_syscall_entry)
 	jz	.Lsc_do_fxsave
 	movq	%rax, %rdx
 	shrq	$32, %rdx
+	cmpq	$0, CTX_XSAVEOPT_EN(%r12)
+	jz	.Lsc_do_xsave
+	xsaveopt64 (%rcx)
+	jmp	.Lsc_no_fxsave
+.Lsc_do_xsave:
 	xsave64 (%rcx)
 	jmp	.Lsc_no_fxsave
 .Lsc_do_fxsave:
 	fxsave64 (%rcx)
 .Lsc_no_fxsave:
 
-	movq	%gs:CTX_STOP_PTR, %rsi
 	movl	$FKI_STOP_SYSCALL_V, STOP_KIND(%rsi)
 	movl	$0, STOP_VECTOR(%rsi)
 	movq	$0, STOP_ERR(%rsi)
 	movq	$0, STOP_CR2(%rsi)
 
-	movq	%gs:CTX_SELF, %r12
 	xorl	%r14d, %r14d			/* vector = 0 (not an external IRQ) */
 	movq	CTX_HOST_RSP(%r12), %rsp
 	jmp	.Lrestore_linux
@@ -307,7 +359,7 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	rdgsbase %rcx
 	movq	%rcx, REGS_GSBASE(%rax)
 
-	/* Save optional user XSAVE64 or FXSAVE64 state before restoring Linux / forwarding IRQ. */
+	/* Save optional user XSAVE64 (prefer XSAVEOPT64) or FXSAVE64 state before restoring Linux / forwarding IRQ. */
 	movq	REGS_FX_PTR(%rax), %rcx
 	testq	%rcx, %rcx
 	jz	.Ltrap_no_fxsave
@@ -316,6 +368,11 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	jz	.Ltrap_do_fxsave
 	movq	%rax, %rdx
 	shrq	$32, %rdx
+	cmpq	$0, CTX_XSAVEOPT_EN(%rdi)
+	jz	.Ltrap_do_xsave
+	xsaveopt64 (%rcx)
+	jmp	.Ltrap_no_fxsave
+.Ltrap_do_xsave:
 	xsave64 (%rcx)
 	jmp	.Ltrap_no_fxsave
 .Ltrap_do_fxsave:
@@ -346,15 +403,26 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	movq	CTX_HOST_RSP(%r12), %rsp
 
 .Lrestore_linux:
-	/* Restore Linux's CR3, TSS.sp0, IDTR, MSR_LSTAR, KERNEL_GS_BASE, FSBASE, GSBASE. */
+	/* Always restore Linux's CR3, IDTR, FSBASE, and GSBASE. */
 	movq	CTX_LINUX_CR3(%r12), %rax
 	movq	%rax, %cr3
+
+	lidt	CTX_LINUX_IDTR(%r12)
+
+	movq	CTX_LINUX_FSBASE(%r12), %rax
+	wrfsbase %rax
+	movq	CTX_LINUX_GSBASE(%r12), %rax
+	wrgsbase %rax
+
+	/* Keep TSS.sp0 / MSR_LSTAR / MSR_KERNEL_GS_BASE armed across syscalls and
+	 * traps (vector < 32); only disarm them and re-enable Kernel IBT when
+	 * forwarding an external hardware IRQ (vector >= 32) to Linux. */
+	cmpl	$32, %r14d
+	jb	.Ldone_return
 
 	movq	CTX_SP0_PTR(%r12), %rax
 	movq	CTX_LINUX_SP0(%r12), %rcx
 	movq	%rcx, (%rax)
-
-	lidt	CTX_LINUX_IDTR(%r12)
 
 	movq	CTX_LINUX_LSTAR(%r12), %rax
 	movq	%rax, %rdx
@@ -368,16 +436,16 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	movl	$MSR_KGSBASE_NUM, %ecx
 	wrmsr
 
-	movq	CTX_LINUX_FSBASE(%r12), %rax
-	wrfsbase %rax
-	movq	CTX_LINUX_GSBASE(%r12), %rax
-	wrgsbase %rax
+	movq	$0, CTX_USER_ENV_ARMED(%r12)
 
-	/* If an external hardware IRQ (vector >= 32) preempted Ring 3, forward it
-	 * directly to Linux's original IDT gate with a synthetic Ring 0 frame so
-	 * Linux runs its handler, sends LAPIC EOI, and iretqs right back here. */
-	cmpl	$32, %r14d
-	jb	.Ldone_return
+	cmpl	$0, fki_x86_ibt_active(%rip)
+	jz	.Lirq_ibt_done
+	movq	fki_x86_linux_s_cet(%rip), %rax
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	movl	$MSR_IA32_S_CET_NUM, %ecx
+	wrmsr
+.Lirq_ibt_done:
 
 	movq	CTX_LINUX_IDT_TABLE(%r12), %rcx
 	movq	%r14, %rdx
@@ -410,6 +478,18 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	iretq
 
 .Ldone_return:
+	cmpl	$32, %r14d
+	jb	.Ldone_pop
+	cmpl	$0, fki_x86_ibt_active(%rip)
+	jz	.Ldone_pop
+	movq	fki_x86_linux_s_cet(%rip), %rax
+	andq	$~CET_ENDBR_EN_BIT, %rax
+	movq	%rax, %rdx
+	shrq	$32, %rdx
+	movl	$MSR_IA32_S_CET_NUM, %ecx
+	wrmsr
+
+.Ldone_pop:
 	addq	$8, %rsp			/* undo 16-byte stack alignment pad */
 	popq	%r15
 	popq	%r14
@@ -445,33 +525,16 @@ SYM_CODE_START(fki_x86_idt_stubs)
 SYM_CODE_END(fki_x86_idt_stubs)
 
 /*
- * Fast, register-preserving IDTR + CET Kernel IBT switches used by xnu.ko
- * world_x86_64.S on TO_XNU_STATE / TO_LINUX_STATE:
- *  - Switches IDTR when Ring 0 #PF/#GP trap hooks are armed.
- *  - Temporarily clears MSR_IA32_S_CET.ENDBR_EN while foreign XNU Ring 0 code
- *    runs (Apple Mach-O binaries lack endbr64) and restores Linux's S_CET on
- *    every transition back to Linux.
+ * Fast, register-preserving IDTR switch used by xnu.ko world_x86_64.S on
+ * TO_XNU_STATE / TO_LINUX_STATE when Ring 0 #PF/#GP trap hooks are armed.
+ * Kernel IBT (MSR_IA32_S_CET.ENDBR_EN) is toggled once at fki_enter / fki_leave
+ * and fki_arch_linux_runs boundaries instead of on every upcall.
  */
 SYM_FUNC_START(fki_x86_kern_idt_load)
 	cmpl	$0, fki_x86_kern_idt_armed(%rip)
 	jz	1f
 	lidt	fki_x86_kern_idtr(%rip)
 1:
-	cmpl	$0, fki_x86_ibt_active(%rip)
-	jz	2f
-	pushq	%rax
-	pushq	%rcx
-	pushq	%rdx
-	movq	fki_x86_linux_s_cet(%rip), %rax
-	andq	$~CET_ENDBR_EN_BIT, %rax
-	movq	%rax, %rdx
-	shrq	$32, %rdx
-	movl	$MSR_IA32_S_CET_NUM, %ecx
-	wrmsr
-	popq	%rdx
-	popq	%rcx
-	popq	%rax
-2:
 	RET
 SYM_FUNC_END(fki_x86_kern_idt_load)
 
@@ -480,20 +543,6 @@ SYM_FUNC_START(fki_x86_linux_idt_load)
 	jz	1f
 	lidt	fki_x86_linux_idtr(%rip)
 1:
-	cmpl	$0, fki_x86_ibt_active(%rip)
-	jz	2f
-	pushq	%rax
-	pushq	%rcx
-	pushq	%rdx
-	movq	fki_x86_linux_s_cet(%rip), %rax
-	movq	%rax, %rdx
-	shrq	$32, %rdx
-	movl	$MSR_IA32_S_CET_NUM, %ecx
-	wrmsr
-	popq	%rdx
-	popq	%rcx
-	popq	%rax
-2:
 	RET
 SYM_FUNC_END(fki_x86_linux_idt_load)
 

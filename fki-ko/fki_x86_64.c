@@ -138,15 +138,32 @@ void fki_fpsimd_forget(void)
 	}
 }
 
+/* Forward declarations for Ring 3 user context caching. */
+struct fki_x86_user_ctx;
+static struct fki_x86_user_ctx *fki_user_ctx[NR_CPUS];
+static int fki_x86_xsaveopt_active;
+int fki_x86_sysret_active;
+int fki_x86_ibt_active;
+u64 fki_x86_linux_s_cet;
+int fki_x86_pcid_active;
+static inline void fki_x86_disarm_user_env(int cpu);
+
 unsigned long fki_enter(const struct fki_pac_keys *foreign, struct fki_pac_keys *saved)
 {
 	unsigned long flags;
+	int cpu;
 
 	(void)foreign;
 	(void)saved;
 	fki_fpsimd_forget();
 	preempt_disable();
 	local_irq_save(flags);
+	cpu = smp_processor_id();
+	fki_x86_disarm_user_env(cpu);
+#ifdef X86_FEATURE_IBT
+	if (fki_x86_ibt_active)
+		wrmsrl(MSR_IA32_S_CET, fki_x86_linux_s_cet & ~CET_ENDBR_EN);
+#endif
 	return flags;
 }
 EXPORT_SYMBOL(fki_enter);
@@ -154,6 +171,11 @@ EXPORT_SYMBOL(fki_enter);
 void fki_leave(unsigned long cookie, const struct fki_pac_keys *saved)
 {
 	(void)saved;
+	fki_x86_disarm_user_env(smp_processor_id());
+#ifdef X86_FEATURE_IBT
+	if (fki_x86_ibt_active)
+		wrmsrl(MSR_IA32_S_CET, fki_x86_linux_s_cet);
+#endif
 	local_irq_restore(cookie);
 	preempt_enable();
 }
@@ -601,12 +623,21 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 	int cpu = smp_processor_id();
 
 	local_save_flags(flags);
+	fki_x86_disarm_user_env(cpu);
+#ifdef X86_FEATURE_IBT
+	if (fki_x86_ibt_active)
+		wrmsrl(MSR_IA32_S_CET, fki_x86_linux_s_cet);
+#endif
 	asm volatile("movq %%rsp, %0" : "=r"(sp));
 	if (object_is_on_stack((void *)sp))
 		fn(arg);
 	else
 		fki_run_on_stack(fn, arg, (char *)fki_alt_stack[cpu] + (2 * THREAD_SIZE));
 	local_irq_restore(flags);
+#ifdef X86_FEATURE_IBT
+	if (fki_x86_ibt_active && irqs_disabled_flags(flags))
+		wrmsrl(MSR_IA32_S_CET, fki_x86_linux_s_cet & ~CET_ENDBR_EN);
+#endif
 }
 
 int fki_cpu_mpidr(int cpu, fki_u64 *mpidr)
@@ -729,6 +760,8 @@ struct fki_x86_user_ctx {
 	u64 user_ds;			/* 0xeb0 */
 	u64 kern_cs;			/* 0xeb8 */
 	u64 kern_ds;			/* 0xec0 */
+	u64 user_env_armed;		/* 0xec8 */
+	u64 xsaveopt_en;		/* 0xed0 */
 };
 
 extern int fki_x86_user_enter(struct fki_x86_user_ctx *ctx);
@@ -736,10 +769,18 @@ extern u8 fki_x86_idt_stubs[];
 
 static gate_desc fki_x86_user_idt[257] __page_aligned_bss;
 static struct desc_ptr fki_x86_user_idtr;
-static struct fki_x86_user_ctx *fki_user_ctx[NR_CPUS];
-int fki_x86_ibt_active;
-u64 fki_x86_linux_s_cet;
-int fki_x86_pcid_active;
+
+static inline void fki_x86_disarm_user_env(int cpu)
+{
+	struct fki_x86_user_ctx *ctx = (cpu >= 0 && cpu < NR_CPUS) ? fki_user_ctx[cpu] : NULL;
+
+	if (ctx && ctx->user_env_armed) {
+		*(u64 *)ctx->sp0_ptr = ctx->linux_sp0;
+		wrmsrl(MSR_LSTAR, ctx->linux_lstar);
+		wrmsrl(MSR_KERNEL_GS_BASE, ctx->linux_kgsbase);
+		ctx->user_env_armed = 0;
+	}
+}
 
 static void fki_x86_init_user_idt(void)
 {
@@ -796,6 +837,8 @@ int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *s
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, user_ds) != 0xeb0);
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, kern_cs) != 0xeb8);
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, kern_ds) != 0xec0);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, user_env_armed) != 0xec8);
+	BUILD_BUG_ON(offsetof(struct fki_x86_user_ctx, xsaveopt_en) != 0xed0);
 	BUILD_BUG_ON(sizeof(struct fki_x86_user_ctx) > PAGE_SIZE);
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, rip) != 0x80);
 	BUILD_BUG_ON(offsetof(struct fki_x86_user_regs, rflags) != 0x88);
@@ -844,7 +887,6 @@ int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *s
 	user_rflags = (regs->rflags & 0x00250dd5ULL) | 0x202ULL;
 	regs->rflags = user_rflags;
 
-	ctx->self = (u64)ctx;
 	ctx->regs_ptr = (u64)regs;
 	ctx->stop_ptr = (u64)stop;
 	ctx->linux_cr3 = __read_cr3();
@@ -860,19 +902,15 @@ int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *s
 	}
 	ctx->linux_gsbase = rdgsbase();
 	ctx->linux_fsbase = rdfsbase();
-	rdmsrl(MSR_KERNEL_GS_BASE, ctx->linux_kgsbase);
-	rdmsrl(MSR_LSTAR, ctx->linux_lstar);
-	ctx->sp0_ptr = (u64)&this_cpu_ptr(&cpu_tss_rw)->x86_tss.sp0;
-	ctx->linux_sp0 = *(u64 *)ctx->sp0_ptr;
-	store_idt(&ctx->linux_idtr);
-	ctx->linux_idt_table = ctx->linux_idtr.address;
-	ctx->user_idtr = fki_x86_user_idtr;
-	/* Encode XNU logical CPU number in IDTR.limit & 0xfff for _os_cpu_number() (sidt). */
-	ctx->user_idtr.size = (u16)(0x1000 + (fki_lcpu_to_xnu_cpu(cpu) & 0xfff));
-	ctx->user_cs = __USER_CS;
-	ctx->user_ds = __USER_DS;
-	ctx->kern_cs = __KERNEL_CS;
-	ctx->kern_ds = __KERNEL_DS;
+	if (!ctx->user_env_armed) {
+		rdmsrl(MSR_KERNEL_GS_BASE, ctx->linux_kgsbase);
+		rdmsrl(MSR_LSTAR, ctx->linux_lstar);
+		ctx->linux_sp0 = *(u64 *)ctx->sp0_ptr;
+		store_idt(&ctx->linux_idtr);
+		ctx->linux_idt_table = ctx->linux_idtr.address;
+		/* Encode XNU logical CPU number in IDTR.limit & 0xfff for _os_cpu_number() (sidt). */
+		ctx->user_idtr.size = (u16)(0x1000 + (fki_lcpu_to_xnu_cpu(cpu) & 0xfff));
+	}
 
 	return fki_x86_user_enter(ctx);
 }
@@ -982,6 +1020,15 @@ int fki_arch_init(void)
 	}
 #endif
 	fki_x86_pcid_active = (__read_cr4() & X86_CR4_PCIDE) ? 1 : 0;
+	fki_x86_xsaveopt_active = boot_cpu_has(X86_FEATURE_XSAVEOPT) ? 1 : 0;
+	{
+		u64 star = 0;
+
+		rdmsrl(MSR_STAR, star);
+		fki_x86_sysret_active = (((star >> 48) & 0xfffcUL) + 16 == (__USER_CS & ~3UL) &&
+					 ((star >> 48) & 0xfffcUL) + 8 == (__USER_DS & ~3UL) &&
+					 __USER_CS == 0x33 && __USER_DS == 0x2b) ? 1 : 0;
+	}
 	if (!cpu_feature_enabled(X86_FEATURE_FSGSBASE)) {
 		pr_err("fki: CPU/kernel lacks FSGSBASE support required for fast GSBASE world switch\n");
 		return -ENODEV;
@@ -998,6 +1045,7 @@ int fki_arch_init(void)
 	for_each_possible_cpu(cpu) {
 		struct page *pg = alloc_pages(GFP_KERNEL, FKI_ALT_STACK_ORDER);
 		struct page *upg;
+		struct fki_x86_user_ctx *ctx;
 
 		if (!pg) {
 			fki_free_alt_stacks();
@@ -1010,11 +1058,21 @@ int fki_arch_init(void)
 			fki_free_alt_stacks();
 			return -ENOMEM;
 		}
-		fki_user_ctx[cpu] = page_address(upg);
+		ctx = page_address(upg);
+		ctx->self = (u64)ctx;
+		ctx->sp0_ptr = (u64)&per_cpu(cpu_tss_rw, cpu).x86_tss.sp0;
+		ctx->user_idtr = fki_x86_user_idtr;
+		ctx->user_cs = __USER_CS;
+		ctx->user_ds = __USER_DS;
+		ctx->kern_cs = __KERNEL_CS;
+		ctx->kern_ds = __KERNEL_DS;
+		ctx->user_env_armed = 0;
+		ctx->xsaveopt_en = (u64)fki_x86_xsaveopt_active;
+		fki_user_ctx[cpu] = ctx;
 	}
 	fki_reserve();
-	pr_info("fki: x86_64 Ring 0/3 backend ready (tsc_khz=%u, 4-level paging, FSGSBASE, RDTSCP, pcid=%d, ibt=%d)\n",
-		tsc_khz, fki_x86_pcid_active, fki_x86_ibt_active);
+	pr_info("fki: x86_64 Ring 0/3 backend ready (tsc_khz=%u, 4-level paging, FSGSBASE, RDTSCP, pcid=%d, ibt=%d, xsaveopt=%d, sysret=%d)\n",
+		tsc_khz, fki_x86_pcid_active, fki_x86_ibt_active, fki_x86_xsaveopt_active, fki_x86_sysret_active);
 	return 0;
 }
 

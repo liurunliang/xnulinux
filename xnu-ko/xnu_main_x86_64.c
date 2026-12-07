@@ -154,6 +154,16 @@ _Static_assert(sizeof(struct fki_bus_req) == sizeof(struct linux64_bus_req) &&
 	       (int)FKI_BUS_OP_GPU_TAKE_READY == (int)LINUX64_BUS_OP_GPU_TAKE_READY,
 	       "fki bus ABI must match linux64_abi.h");
 
+_Static_assert(__builtin_offsetof(struct linux64_x86_user_req, rax) == 0 &&
+	       __builtin_offsetof(struct linux64_x86_user_req, xsave_mask) ==
+		       __builtin_offsetof(struct fki_x86_user_regs, xsave_mask) &&
+	       sizeof(struct fki_x86_user_regs) ==
+		       __builtin_offsetof(struct linux64_x86_user_req, stop_kind) &&
+	       (__builtin_offsetof(struct linux64_x86_user_req, cr2) -
+		__builtin_offsetof(struct linux64_x86_user_req, stop_kind)) ==
+		       __builtin_offsetof(struct fki_x86_user_stop, cr2),
+	       "linux64_x86_user_req must match fki_x86_user_regs + fki_x86_user_stop in-place");
+
 #define ACCT_N 64
 #define ACCT_BUS_OPS 18
 static unsigned long acct_ticks_slot[LINUX64_CPU_SLOTS][ACCT_N];
@@ -764,51 +774,28 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	upcalls_slot[slot]++;
 	if (call == LINUX64_CALL_X86_USER_RUN && a1) {
 		struct linux64_x86_user_req *q = (struct linux64_x86_user_req *)a1;
-		struct fki_x86_user_regs regs;
-		struct fki_x86_user_stop stop;
+		struct fki_x86_user_regs *regs = (struct fki_x86_user_regs *)&q->rax;
+		struct fki_x86_user_stop *stop = (struct fki_x86_user_stop *)&q->stop_kind;
 		int err;
 
 		user_run_slot[slot]++;
-		regs.rax    = q->rax;    regs.rbx    = q->rbx;
-		regs.rcx    = q->rcx;    regs.rdx    = q->rdx;
-		regs.rsi    = q->rsi;    regs.rdi    = q->rdi;
-		regs.rbp    = q->rbp;    regs.rsp    = q->rsp;
-		regs.r8     = q->r8;     regs.r9     = q->r9;
-		regs.r10    = q->r10;    regs.r11    = q->r11;
-		regs.r12    = q->r12;    regs.r13    = q->r13;
-		regs.r14    = q->r14;    regs.r15    = q->r15;
-		regs.rip    = q->rip;    regs.rflags = q->rflags;
-		regs.fsbase = q->fsbase; regs.gsbase = q->gsbase;
-		regs.cr3    = q->cr3;    regs.fx_ptr = q->fx_ptr;
-		regs.xsave_mask = q->xsave_mask;
-		x_zero(&stop, sizeof(stop));
+		q->stop_kind = 0;
+		q->vector    = 0;
+		q->err_code  = 0;
+		q->cr2       = 0;
 
-		err = fki_x86_run_user(&regs, &stop);
-		q->rax    = regs.rax;    q->rbx    = regs.rbx;
-		q->rcx    = regs.rcx;    q->rdx    = regs.rdx;
-		q->rsi    = regs.rsi;    q->rdi    = regs.rdi;
-		q->rbp    = regs.rbp;    q->rsp    = regs.rsp;
-		q->r8     = regs.r8;     q->r9     = regs.r9;
-		q->r10    = regs.r10;    q->r11    = regs.r11;
-		q->r12    = regs.r12;    q->r13    = regs.r13;
-		q->r14    = regs.r14;    q->r15    = regs.r15;
-		q->rip    = regs.rip;    q->rflags = regs.rflags;
-		q->fsbase = regs.fsbase; q->gsbase = regs.gsbase;
-		q->stop_kind = stop.kind;
-		q->vector    = stop.vector;
-		q->err_code  = stop.err_code;
-		q->cr2       = stop.cr2;
-		q->result    = err;
+		err = fki_x86_run_user(regs, stop);
+		q->result = err;
 		if (trace_user > 0 && user_run_slot[slot] >= (unsigned long)trace_user &&
 		    user_run_slot[slot] < (unsigned long)trace_user + 60) {
 			logkv("xnu: ustop #", user_run_slot[slot]);
-			logkv("xnu:   kind|vec", ((u64_t)(unsigned int)stop.kind << 32) | (unsigned int)stop.vector);
+			logkv("xnu:   kind|vec", ((u64_t)(unsigned int)stop->kind << 32) | (unsigned int)stop->vector);
 			logkv("xnu:   rax", q->rax);
 			logkv("xnu:   rdi", q->rdi);
 			logkv("xnu:   rip", q->rip);
-			if (stop.kind == LINUX64_STOP_PAGEFAULT || stop.kind == LINUX64_STOP_EXCEPTION) {
-				logkv("xnu:   cr2", stop.cr2);
-				logkv("xnu:   err", stop.err_code);
+			if (stop->kind == LINUX64_STOP_PAGEFAULT || stop->kind == LINUX64_STOP_EXCEPTION) {
+				logkv("xnu:   cr2", stop->cr2);
+				logkv("xnu:   err", stop->err_code);
 			}
 		}
 		return 0;
