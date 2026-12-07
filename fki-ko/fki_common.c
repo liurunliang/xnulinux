@@ -449,6 +449,140 @@ long fki_net_pending(void)
 }
 EXPORT_SYMBOL(fki_net_pending);
 
+struct fki_net_batch_io {
+	const struct fki_net_frame_desc *tx_descs;
+	struct fki_net_frame_desc *rx_descs;
+	unsigned int count;
+	const void *tx_arena;
+	void *rx_arena;
+	unsigned long arena_len;
+	long result;
+};
+
+static noinline void fki_net_tx_batch_body(void *p)
+{
+	struct fki_net_batch_io *io = p;
+	struct sk_buff *skbs[FKI_NET_BATCH_MAX];
+	unsigned int i, nskb = 0;
+	long err = -EINVAL;
+
+	if (!fki_netdev) {
+		io->result = -ENODEV;
+		return;
+	}
+	for (i = 0; i < io->count; i++) {
+		fki_u32 off = io->tx_descs[i].offset;
+		fki_u32 len = io->tx_descs[i].len;
+		struct sk_buff *skb;
+
+		if (len < ETH_HLEN || len > ETH_FRAME_LEN + 4 ||
+		    (unsigned long)off > io->arena_len ||
+		    (unsigned long)len > io->arena_len - (unsigned long)off) {
+			fki_netdev->stats.rx_dropped++;
+			err = -EINVAL;
+			continue;
+		}
+		skb = netdev_alloc_skb(fki_netdev, len + NET_IP_ALIGN);
+		if (!skb) {
+			fki_netdev->stats.rx_dropped++;
+			err = -ENOMEM;
+			break;
+		}
+		skb_reserve(skb, NET_IP_ALIGN);
+		skb_put_data(skb, (const char *)io->tx_arena + off, len);
+		skb->protocol = eth_type_trans(skb, fki_netdev);
+		fki_netdev->stats.rx_packets++;
+		fki_netdev->stats.rx_bytes += len;
+		skbs[nskb++] = skb;
+	}
+	if (!nskb) {
+		io->result = err;
+		return;
+	}
+	local_irq_enable();	/* deliver batched skbs with one IRQ toggle */
+	for (i = 0; i < nskb; i++)
+		netif_rx(skbs[i]);
+	local_irq_disable();
+	io->result = (long)nskb;
+}
+
+long fki_net_tx_batch(const struct fki_net_frame_desc *descs, unsigned int count,
+		      const void *arena, unsigned long arena_len)
+{
+	struct fki_net_batch_io io = {
+		.tx_descs = descs,
+		.count = count,
+		.tx_arena = arena,
+		.arena_len = arena_len,
+	};
+
+	if (!descs || !arena || !arena_len || !count || count > FKI_NET_BATCH_MAX)
+		return -EINVAL;
+	if (!fki_netdev)
+		return -ENODEV;
+	fki_linux_runs(fki_net_tx_batch_body, &io);
+	return io.result;
+}
+
+static void fki_net_rx_batch_body(void *p)
+{
+	struct fki_net_batch_io *io = p;
+	unsigned long off = 0;
+	unsigned int got = 0;
+	long err = 0;
+
+	while (got < io->count) {
+		struct sk_buff *skb = skb_dequeue(&fki_net_rxq);
+
+		if (!skb)
+			break;
+		if (skb->len < ETH_HLEN || skb->len > ETH_FRAME_LEN + 4) {
+			dev_consume_skb_any(skb);
+			continue;
+		}
+		if (off >= io->arena_len || (unsigned long)skb->len > io->arena_len - off) {
+			if (got == 0) {
+				dev_consume_skb_any(skb);
+				err = -EMSGSIZE;
+			} else {
+				skb_queue_head(&fki_net_rxq, skb);
+			}
+			break;
+		}
+		if (skb_copy_bits(skb, 0, (char *)io->rx_arena + off, skb->len) == 0) {
+			io->rx_descs[got].offset = (fki_u32)off;
+			io->rx_descs[got].len = skb->len;
+			got++;
+			off = ALIGN(off + skb->len, 8UL);
+			dev_consume_skb_any(skb);
+		} else {
+			dev_consume_skb_any(skb);
+			if (got == 0)
+				err = -EIO;
+			break;
+		}
+	}
+	io->result = got > 0 ? (long)got : err;
+}
+
+long fki_net_rx_batch(struct fki_net_frame_desc *descs, unsigned int max_frames,
+		      void *arena, unsigned long arena_len)
+{
+	struct fki_net_batch_io io = {
+		.rx_descs = descs,
+		.count = max_frames,
+		.rx_arena = arena,
+		.arena_len = arena_len,
+	};
+
+	if (!descs || !arena || !arena_len || !max_frames || max_frames > FKI_NET_BATCH_MAX)
+		return -EINVAL;
+	if (skb_queue_empty_lockless(&fki_net_rxq))
+		return 0;
+	fki_linux_runs(fki_net_rx_batch_body, &io);
+	return io.result;
+}
+
 /* ---- host file backing store ---- */
 
 void *fki_file_open(const char *path, int writable, fki_u64 *size)

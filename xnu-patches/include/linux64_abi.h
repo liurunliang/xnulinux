@@ -398,6 +398,13 @@ struct linux64_disk_sg_seg {
 	__UINT32_TYPE__ reserved;
 };
 
+#define LINUX64_NET_BATCH_MAX 64U
+
+struct linux64_net_frame_desc {
+	__UINT32_TYPE__ offset;
+	__UINT32_TYPE__ len;
+};
+
 enum linux64_bus_op_code {
 	LINUX64_BUS_OP_RESET           = 0,
 	LINUX64_BUS_OP_TABLE_READ      = 1,
@@ -418,6 +425,8 @@ enum linux64_bus_op_code {
 	LINUX64_BUS_OP_TELEM_READ      = 16,
 	LINUX64_BUS_OP_GPU_TAKE_READY  = 17,
 	LINUX64_BUS_OP_DISK_SG         = 18,
+	LINUX64_BUS_OP_NET_TX_BATCH    = 19,
+	LINUX64_BUS_OP_NET_RX_BATCH    = 20,
 };
 
 struct linux64_bus_req {

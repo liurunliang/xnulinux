@@ -157,6 +157,77 @@ long fki_file_rw_sg_unlocked(void *file, int write, const struct fki_disk_sg_seg
 	return (ret < 0 && !done) ? ret : (long)done;
 }
 
+#define TEST_NET_Q 128
+static struct {
+	uint8_t data[TEST_NET_Q][1600];
+	unsigned int len[TEST_NET_Q];
+	unsigned int head, tail, count;
+	int alloc_fail_next;
+} test_rxq, test_txq;
+
+static void test_net_reset(void)
+{
+	memset(&test_rxq, 0, sizeof(test_rxq));
+	memset(&test_txq, 0, sizeof(test_txq));
+}
+
+long fki_net_tx_batch(const struct fki_net_frame_desc *descs, unsigned int count,
+		      const void *arena, unsigned long arena_len)
+{
+	unsigned int sent = 0;
+
+	if (!descs || !arena || !arena_len || !count || count > FKI_NET_BATCH_MAX)
+		return -EINVAL;
+	host_runs_ext++;
+	for (unsigned int i = 0; i < count; i++) {
+		uint32_t off = descs[i].offset, flen = descs[i].len;
+		if (flen < 14 || flen > 1518 || (unsigned long)off > arena_len ||
+		    (unsigned long)flen > arena_len - (unsigned long)off)
+			continue;
+		if (test_txq.count >= TEST_NET_Q)
+			break;
+		unsigned int idx = (test_txq.tail++) % TEST_NET_Q;
+		memcpy(test_txq.data[idx], (const uint8_t *)arena + off, flen);
+		test_txq.len[idx] = flen;
+		test_txq.count++;
+		sent++;
+	}
+	return sent ? (long)sent : -EINVAL;
+}
+
+long fki_net_rx_batch(struct fki_net_frame_desc *descs, unsigned int max_frames,
+		      void *arena, unsigned long arena_len)
+{
+	unsigned long off = 0;
+	unsigned int got = 0;
+
+	if (!descs || !arena || !arena_len || !max_frames || max_frames > FKI_NET_BATCH_MAX)
+		return -EINVAL;
+	if (test_rxq.count == 0)
+		return 0; /* lockless empty fastpath: does not bump host_runs_ext */
+	host_runs_ext++;
+	while (got < max_frames && test_rxq.count > 0) {
+		unsigned int idx = test_rxq.head % TEST_NET_Q;
+		unsigned int flen = test_rxq.len[idx];
+		if (off >= arena_len || (unsigned long)flen > arena_len - off) {
+			if (got == 0) {
+				test_rxq.head++;
+				test_rxq.count--;
+				return -EMSGSIZE;
+			}
+			break; /* preserve remaining frame at head */
+		}
+		memcpy((uint8_t *)arena + off, test_rxq.data[idx], flen);
+		descs[got].offset = (fki_u32)off;
+		descs[got].len = flen;
+		got++;
+		off = (off + flen + 7UL) & ~7UL;
+		test_rxq.head++;
+		test_rxq.count--;
+	}
+	return (long)got;
+}
+
 static int bad;
 #define CK(ok, ...) do { if (!(ok)) { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); bad = 1; } } while (0)
 
@@ -836,6 +907,84 @@ static void t_disk_sg(void)
 	unlink(p2);
 }
 
+static void t_net_batch(void)
+{
+	uint8_t arena[4096];
+	struct fki_net_frame_desc descs[FKI_NET_BATCH_MAX];
+	struct fki_bus_req req;
+
+	test_net_reset();
+
+	/* Empty RX batch must short-circuit cleanly without invoking runtime switch. */
+	int before_runs = host_runs_ext;
+	req = (struct fki_bus_req){
+		.op = FKI_BUS_OP_NET_RX_BATCH,
+		.arg0 = (fki_u64)(uintptr_t)descs,
+		.arg1 = FKI_NET_BATCH_MAX,
+		.buf = arena,
+		.len = sizeof(arena),
+	};
+	CK(fki_bus_op(&req) == 0, "empty RX batch must return 0");
+	CK(host_runs_ext == before_runs, "empty RX batch must stay lockless");
+
+	/* Validation checks. */
+	struct fki_bus_req bad_cnt = {
+		.op = FKI_BUS_OP_NET_TX_BATCH,
+		.arg0 = (fki_u64)(uintptr_t)descs,
+		.arg1 = FKI_NET_BATCH_MAX + 1U,
+		.buf = arena,
+		.len = sizeof(arena),
+	};
+	CK(fki_bus_op(&bad_cnt) == -EINVAL, "TX count >64 must fail with -EINVAL");
+
+	/* TX batch of 4 varied-size Ethernet frames. */
+	size_t off = 0;
+	static const unsigned tx_lens[4] = { 60, 128, 300, 1024 };
+	for (unsigned i = 0; i < 4; i++) {
+		memset(arena + off, (int)(0x40 + i), tx_lens[i]);
+		descs[i].offset = (fki_u32)off;
+		descs[i].len = tx_lens[i];
+		off = (off + tx_lens[i] + 7U) & ~7U;
+	}
+	req = (struct fki_bus_req){
+		.op = FKI_BUS_OP_NET_TX_BATCH,
+		.arg0 = (fki_u64)(uintptr_t)descs,
+		.arg1 = 4,
+		.buf = arena,
+		.len = sizeof(arena),
+	};
+	CK(fki_bus_op(&req) == 4 && test_txq.count == 4, "TX batch expected 4 frames got %lld", (long long)req.result);
+	for (unsigned i = 0; i < 4; i++)
+		CK(test_txq.len[i] == tx_lens[i] && test_txq.data[i][0] == (uint8_t)(0x40 + i),
+		   "TX frame %u payload mismatch", i);
+
+	/* RX batch with small 1500B arena: pushes 5x 400B frames, delivers 3 first, preserves last 2 in order! */
+	for (unsigned i = 0; i < 5; i++) {
+		unsigned idx = (test_rxq.tail++) % TEST_NET_Q;
+		memset(test_rxq.data[idx], (int)(0x80 + i), 400);
+		test_rxq.len[idx] = 400;
+		test_rxq.count++;
+	}
+	uint8_t small_arena[1500];
+	req = (struct fki_bus_req){
+		.op = FKI_BUS_OP_NET_RX_BATCH,
+		.arg0 = (fki_u64)(uintptr_t)descs,
+		.arg1 = FKI_NET_BATCH_MAX,
+		.buf = small_arena,
+		.len = sizeof(small_arena),
+	};
+	CK(fki_bus_op(&req) == 3, "first RX batch expected 3 frames got %lld", (long long)req.result);
+	for (unsigned i = 0; i < 3; i++)
+		CK(descs[i].len == 400 && small_arena[descs[i].offset] == (uint8_t)(0x80 + i),
+		   "RX batch 1 frame %u mismatch", i);
+
+	CK(fki_bus_op(&req) == 2, "second RX batch expected 2 remaining frames got %lld", (long long)req.result);
+	for (unsigned i = 0; i < 2; i++)
+		CK(descs[i].len == 400 && small_arena[descs[i].offset] == (uint8_t)(0x83 + i),
+		   "RX batch 2 frame %u order mismatch", i);
+	CK(fki_bus_op(&req) == 0, "third RX batch expected empty");
+}
+
 int main(void)
 {
 	static const struct { const char *name; void (*fn)(void); } cases[] = {
@@ -848,6 +997,7 @@ int main(void)
 		{ "audio notify, telemetry & disk names", t_audio_telem_and_disk_names },
 		{ "gpu readiness bitmap & event", t_gpu_ready },
 		{ "disk scatter-gather", t_disk_sg },
+		{ "network tx/rx batch", t_net_batch },
 	};
 	int passed = 0;
 

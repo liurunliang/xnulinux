@@ -40,6 +40,9 @@
 #define WIFI_DNSMASQ_PIDFILE  "/run/dnsmasq-xnu-wifi0.pid"
 #define WIFI_MAX_PAYLOAD      2048
 #define WIFI_MAX_SCAN_APS     64
+#define WIFI_PARSE_BUF_CAP    32768U
+#define WIFI_TAP_COALESCE_MAX 16U
+#define WIFI_TAP_FRAME_MAX    1518U
 
 /* Binary wire protocol types matching XnuWifi.kext on FKI byte channel 3 */
 #define WIFI_MSG_INIT_REQ     0x0001
@@ -210,22 +213,26 @@ size_t xnud_wifi_frame_feed(struct xnud_wifi_frame_parser *p, const uint8_t *dat
 		p->len += take;
 		off += take;
 
-		while (p->len >= sizeof(struct wifi_wire_hdr)) {
+		size_t pos = 0;
+		while (p->len - pos >= sizeof(struct wifi_wire_hdr)) {
 			struct wifi_wire_hdr hdr;
-			memcpy(&hdr, p->buf, sizeof(hdr));
+			memcpy(&hdr, p->buf + pos, sizeof(hdr));
 			size_t total = sizeof(hdr) + hdr.len;
 			if (hdr.len > WIFI_MAX_PAYLOAD || total > p->cap) {
-				p->len = 0;
+				pos = p->len;
 				break;
 			}
-			if (p->len < total)
+			if (p->len - pos < total)
 				break;
 			if (cb)
-				cb(hdr.type, p->buf + sizeof(hdr), hdr.len, ctx);
+				cb(hdr.type, p->buf + pos + sizeof(hdr), hdr.len, ctx);
 			emitted++;
-			size_t rem = p->len - total;
+			pos += total;
+		}
+		if (pos > 0) {
+			size_t rem = p->len - pos;
 			if (rem > 0)
-				memmove(p->buf, p->buf + total, rem);
+				memmove(p->buf, p->buf + pos, rem);
 			p->len = rem;
 		}
 	}
@@ -1255,13 +1262,10 @@ static void on_guest_wifi_frame(uint16_t type, const uint8_t *payload, uint16_t 
 		handle_leave_req(ctx);
 		break;
 	case WIFI_MSG_ETH_TX:
-		if (ctx->tap_fd >= 0 && len >= 14 && len <= 1518) {
+		if (ctx->tap_fd >= 0 && len >= 14 && len <= WIFI_TAP_FRAME_MAX) {
 			ssize_t w = write(ctx->tap_fd, payload, len);
-			if (w > 0) {
-				pthread_mutex_lock(&ctx->wf->mu);
-				ctx->wf->tx_frames++;
-				pthread_mutex_unlock(&ctx->wf->mu);
-			}
+			if (w > 0)
+				__atomic_fetch_add(&ctx->wf->tx_frames, 1, __ATOMIC_RELAXED);
 		}
 		break;
 	default:
@@ -1274,14 +1278,18 @@ static void on_guest_wifi_frame(uint16_t type, const uint8_t *payload, uint16_t 
 static void *wifi_thread(void *arg)
 {
 	struct xnud_wifi *wf = (struct xnud_wifi *)arg;
-	uint8_t *parse_buf = malloc(sizeof(struct wifi_wire_hdr) + WIFI_MAX_PAYLOAD + 64);
-	if (!parse_buf) {
+	const size_t cob_cap = WIFI_TAP_COALESCE_MAX * (sizeof(struct wifi_wire_hdr) + WIFI_TAP_FRAME_MAX);
+	uint8_t *parse_buf = malloc(WIFI_PARSE_BUF_CAP);
+	uint8_t *tx_coalesce_buf = malloc(cob_cap);
+	if (!parse_buf || !tx_coalesce_buf) {
+		free(parse_buf);
+		free(tx_coalesce_buf);
 		xnud_err("wifi", "out of memory");
 		return NULL;
 	}
 
 	struct xnud_wifi_frame_parser parser;
-	xnud_wifi_frame_init(&parser, parse_buf, sizeof(struct wifi_wire_hdr) + WIFI_MAX_PAYLOAD + 64);
+	xnud_wifi_frame_init(&parser, parse_buf, WIFI_PARSE_BUF_CAP);
 
 	refresh_host_dev(wf);
 	int tap_fd = setup_wifi_tap(wf);
@@ -1340,7 +1348,7 @@ static void *wifi_thread(void *arg)
 
 		/* Guest (XnuWifi.kext) -> Host */
 		if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-			uint8_t chunk[4096];
+			uint8_t chunk[16384];
 			struct wifi_dispatch_ctx dctx = {
 				.wf = wf,
 				.chan_fd = chan_fd,
@@ -1375,10 +1383,12 @@ static void *wifi_thread(void *arg)
 				chan_reopen = true;
 		}
 
-		/* Host TAP (xnu-wifi0) -> Guest (XnuWifi.kext en1) */
+		/* Host TAP (xnu-wifi0) -> Guest (XnuWifi.kext en1), coalescing up to 16 frames per write */
 		if (!chan_reopen && tap_idx >= 0 && (pfds[tap_idx].revents & POLLIN)) {
 			uint8_t frame[2048];
 			bool active;
+			size_t cob_bytes = 0, cob_frames = 0;
+
 			pthread_mutex_lock(&wf->mu);
 			active = wf->peer_active;
 			pthread_mutex_unlock(&wf->mu);
@@ -1389,15 +1399,33 @@ static void *wifi_thread(void *arg)
 						continue;
 					break;
 				}
-				if (!active || r > 1518)
+				if (!active || r > (ssize_t)WIFI_TAP_FRAME_MAX)
 					continue;
-				if (!send_wire_msg(wf, chan_fd, WIFI_MSG_ETH_RX, frame, (uint16_t)r)) {
-					chan_reopen = true;
-					break;
+				struct wifi_wire_hdr hdr = {
+					.type = WIFI_MSG_ETH_RX,
+					.len = (uint16_t)r,
+				};
+				memcpy(tx_coalesce_buf + cob_bytes, &hdr, sizeof(hdr));
+				memcpy(tx_coalesce_buf + cob_bytes + sizeof(hdr), frame, (size_t)r);
+				cob_bytes += sizeof(hdr) + (size_t)r;
+				cob_frames++;
+				if (cob_frames >= WIFI_TAP_COALESCE_MAX) {
+					if (!write_all_chan(chan_fd, wf->wake[0], &wf->stop_flag,
+							    tx_coalesce_buf, cob_bytes)) {
+						chan_reopen = true;
+						break;
+					}
+					__atomic_fetch_add(&wf->rx_frames, cob_frames, __ATOMIC_RELAXED);
+					cob_bytes = 0;
+					cob_frames = 0;
 				}
-				pthread_mutex_lock(&wf->mu);
-				wf->rx_frames++;
-				pthread_mutex_unlock(&wf->mu);
+			}
+			if (!chan_reopen && cob_bytes > 0) {
+				if (!write_all_chan(chan_fd, wf->wake[0], &wf->stop_flag,
+						    tx_coalesce_buf, cob_bytes))
+					chan_reopen = true;
+				else
+					__atomic_fetch_add(&wf->rx_frames, cob_frames, __ATOMIC_RELAXED);
 			}
 		}
 
@@ -1418,6 +1446,7 @@ static void *wifi_thread(void *arg)
 		close(tap_fd);
 		stop_wifi_dnsmasq(wf);
 	}
+	free(tx_coalesce_buf);
 	free(parse_buf);
 	return NULL;
 }
@@ -1506,7 +1535,7 @@ void xnud_wifi_format_status(const struct xnud_wifi *wf, char *buf, size_t cap)
 		 wf->connected ? "ssid=" : "disconnected",
 		 wf->connected ? wf->cur_ssid : "",
 		 (unsigned long long)wf->scan_count,
-		 (unsigned long long)wf->tx_frames,
-		 (unsigned long long)wf->rx_frames);
+		 (unsigned long long)__atomic_load_n(&wf->tx_frames, __ATOMIC_RELAXED),
+		 (unsigned long long)__atomic_load_n(&wf->rx_frames, __ATOMIC_RELAXED));
 	pthread_mutex_unlock(&m->mu);
 }

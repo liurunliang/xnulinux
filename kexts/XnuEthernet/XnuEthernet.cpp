@@ -24,6 +24,7 @@
 extern "C" {
 long linux64_net_send(const void *frame, unsigned long length);
 long linux64_net_recv(void *buffer, unsigned long size);
+long linux64_bus_op(struct linux64_bus_req *q);
 int linux64_bus_present(void);
 typedef void (*linux64_event_handler_t)(unsigned int events, void *arg);
 int linux64_event_register(unsigned int bit, linux64_event_handler_t handler, void *arg);
@@ -32,6 +33,9 @@ void linux64_event_unregister(unsigned int bit);
 
 namespace {
 constexpr unsigned frameBytes = 1514;       // a full ethernet frame without the FCS
+constexpr unsigned kBatchMax = LINUX64_NET_BATCH_MAX;
+constexpr unsigned kSlotStride = 1536;
+constexpr size_t kArenaBytes = kBatchMax * kSlotStride;
 constexpr unsigned fastPollMs = 1, idlePollMs = 10, fastPollTicks = 1000;   // 1 ms polls for a second after any traffic
 constexpr UInt64 linkSpeed = 1000 * 1000000ULL;
 }
@@ -46,6 +50,9 @@ class XnuEthernet : public IOEthernetController {
     IOLock *fRxLock = nullptr;
     bool fRxWake = false;
     bool fEventDriven = false;
+    bool fBatchUnsupported = false;
+    uint8_t *fTxArena = nullptr;
+    uint8_t *fRxArena = nullptr;
     uint8_t fTx[frameBytes + 64], fRx[frameBytes + 64];
     volatile bool fEnabled = false, fActive = false, fStopping = false;
     UInt64 fRxPackets = 0, fTxPackets = 0, fRxDrops = 0, fTxDrops = 0;
@@ -79,7 +86,9 @@ bool XnuEthernet::start(IOService *provider)
         return false;
     fTxLock = IOLockAlloc();
     fRxLock = IOLockAlloc();
-    if (!fTxLock || !fRxLock)
+    fTxArena = static_cast<uint8_t *>(IOMallocData(kArenaBytes));
+    fRxArena = static_cast<uint8_t *>(IOMallocData(kArenaBytes));
+    if (!fTxLock || !fRxLock || !fTxArena || !fRxArena)
         return false;
     OSDictionary *media = OSDictionary::withCapacity(1);
     IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex), linkSpeed);
@@ -153,6 +162,12 @@ void XnuEthernet::stop(IOService *provider)
 
 void XnuEthernet::free()
 {
+    if (fRxArena)
+        IOFreeData(fRxArena, kArenaBytes);
+    fRxArena = nullptr;
+    if (fTxArena)
+        IOFreeData(fTxArena, kArenaBytes);
+    fTxArena = nullptr;
     if (fRxLock)
         IOLockFree(fRxLock);
     fRxLock = nullptr;
@@ -185,27 +200,103 @@ IOReturn XnuEthernet::disable(IONetworkInterface *interface)
 // dropped on the wire, 0; an output queue's kIOReturnOutputDropped (1) would be EPERM to the sender.
 UInt32 XnuEthernet::outputPacket(mbuf_t packet, void *param)
 {
-    size_t length = mbuf_pkthdr_len(packet);
-    if (!fEnabled || length < ETHER_HDR_LEN || length > frameBytes) {
-        ++fTxDrops;
-        freePacket(packet);
+    (void)param;
+    if (!fEnabled) {
+        for (mbuf_t m = packet; m;) {
+            mbuf_t next = mbuf_nextpkt(m);
+            mbuf_setnextpkt(m, nullptr);
+            ++fTxDrops;
+            freePacket(m);
+            m = next;
+        }
         return kIOReturnOutputSuccess;
     }
+
+    bool anySent = false;
     IOLockLock(fTxLock);
-    long sent = mbuf_copydata(packet, 0, length, fTx) == 0 ? linux64_net_send(fTx, length) : 0;
-    if (fStats)   // with no output queue the interface takes the output counts from here (IONetworkInterface::if_output)
-        ++(sent > 0 ? fStats->outputPackets : fStats->outputErrors);
-    IOLockUnlock(fTxLock);
-    freePacket(packet);
-    if (sent <= 0) {
-        ++fTxDrops;
-        return kIOReturnOutputSuccess;
+    for (mbuf_t m = packet; m;) {
+        struct linux64_net_frame_desc descs[kBatchMax];
+        unsigned count = 0;
+        size_t arenaOff = 0;
+        unsigned invalid = 0;
+
+        while (m && count < kBatchMax) {
+            mbuf_t cur = m;
+            m = mbuf_nextpkt(cur);
+            mbuf_setnextpkt(cur, nullptr);
+            size_t length = mbuf_pkthdr_len(cur);
+            if (length < ETHER_HDR_LEN || length > frameBytes) {
+                ++invalid;
+                freePacket(cur);
+                continue;
+            }
+            if (!fBatchUnsupported) {
+                size_t alignedLen = (length + 7U) & ~size_t(7U);
+                if (arenaOff + alignedLen <= kArenaBytes &&
+                    mbuf_copydata(cur, 0, length, fTxArena + arenaOff) == 0) {
+                    descs[count].offset = static_cast<uint32_t>(arenaOff);
+                    descs[count].len = static_cast<uint32_t>(length);
+                    arenaOff += alignedLen;
+                    ++count;
+                } else {
+                    ++invalid;
+                }
+            } else {
+                long sent = mbuf_copydata(cur, 0, length, fTx) == 0
+                            ? linux64_net_send(fTx, length) : 0;
+                if (sent > 0) {
+                    ++fTxPackets;
+                    anySent = true;
+                    if (fStats)
+                        ++fStats->outputPackets;
+                } else {
+                    ++fTxDrops;
+                    if (fStats)
+                        ++fStats->outputErrors;
+                }
+            }
+            freePacket(cur);
+        }
+
+        if (invalid)
+            fTxDrops += invalid;
+
+        if (count > 0) {
+            struct linux64_bus_req req = {};
+            req.op = LINUX64_BUS_OP_NET_TX_BATCH;
+            req.arg0 = reinterpret_cast<uint64_t>(descs);
+            req.arg1 = count;
+            req.buf = fTxArena;
+            req.len = arenaOff;
+            long sent = linux64_bus_op(&req);
+            if (sent == -38) {
+                fBatchUnsupported = true;
+                sent = 0;
+                for (unsigned i = 0; i < count; i++) {
+                    if (linux64_net_send(fTxArena + descs[i].offset, descs[i].len) > 0)
+                        ++sent;
+                }
+            }
+            unsigned ok = (sent > 0) ? static_cast<unsigned>(sent) : 0U;
+            unsigned fail = (ok <= count) ? (count - ok) : 0U;
+            fTxPackets += ok;
+            fTxDrops += fail;
+            if (ok > 0)
+                anySent = true;
+            if (fStats) {
+                fStats->outputPackets += ok;
+                fStats->outputErrors += fail;
+            }
+        }
     }
-    ++fTxPackets;
+    IOLockUnlock(fTxLock);
+
+    if (!anySent)
+        return kIOReturnOutputSuccess;
     fActive = true;
-    // Linux processes netif_rx() synchronously during linux64_net_send(); wake the RX loop
-    // immediately so replies (TCP/ICMP/WebDAV) do not wait out an idle sleep interval.
-    if (fRxLock) {
+    // Legacy hosts without event-driven RX wake need a TX->RX poll nudge; FKI-Bus
+    // hosts raise FKI_EVENT_NET from fki_net_xmit() directly.
+    if (!fEventDriven && fRxLock) {
         IOLockLock(fRxLock);
         fRxWake = true;
         IOLockWakeup(fRxLock, &fRxWake, true);
@@ -214,10 +305,56 @@ UInt32 XnuEthernet::outputPacket(mbuf_t packet, void *param)
     return kIOReturnOutputSuccess;
 }
 
-// Takes every frame the host has queued and hands it to the interface. One thread only, so the interface's inputPacket calls are
-// serialized as the family requires. The host's xnu0 delivers only what Linux routes to this guest: no filter here.
+// Takes batched frames from the host and enqueues them onto the interface queue.
 void XnuEthernet::pollReceive()
 {
+    if (!fBatchUnsupported) {
+        for (unsigned round = 0; round < 4; round++) {
+            struct linux64_net_frame_desc descs[kBatchMax];
+            struct linux64_bus_req req = {};
+            req.op = LINUX64_BUS_OP_NET_RX_BATCH;
+            req.arg0 = reinterpret_cast<uint64_t>(descs);
+            req.arg1 = kBatchMax;
+            req.buf = fRxArena;
+            req.len = kArenaBytes;
+            long got = linux64_bus_op(&req);
+            if (got == -38) {
+                fBatchUnsupported = true;
+                break;
+            }
+            if (got <= 0)
+                return;
+            bool queued = false;
+            for (long i = 0; i < got; i++) {
+                uint32_t off = descs[i].offset;
+                uint32_t length = descs[i].len;
+                mbuf_t packet = nullptr;
+                int copied = -1;
+                if (fEnabled && fInterface && length >= ETHER_HDR_LEN && length <= frameBytes &&
+                    off <= kArenaBytes && length <= kArenaBytes - off &&
+                    (packet = allocatePacket(length)) &&
+                    (copied = mbuf_copyback(packet, 0, length, fRxArena + off, MBUF_DONTWAIT)) == 0) {
+                    fInterface->inputPacket(packet, length, IONetworkInterface::kInputOptionQueuePacket);
+                    queued = true;
+                    ++fRxPackets;
+                } else {
+                    if (packet)
+                        freePacket(packet);
+                    if (++fRxDrops <= 3 && fEnabled)
+                        IOLog("XnuEthernet: frame of %u bytes dropped (packet %p, copyback %d)\n",
+                              length, packet, copied);
+                }
+                fActive = true;
+            }
+            if (queued && fInterface)
+                fInterface->flushInputQueue();
+            if (got < static_cast<long>(kBatchMax))
+                return;
+        }
+        if (!fBatchUnsupported)
+            return;
+    }
+
     for (unsigned n = 0; n < 256; n++) {
         long length = linux64_net_recv(fRx, sizeof(fRx));
         if (length < ETHER_HDR_LEN)

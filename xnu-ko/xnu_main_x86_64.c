@@ -154,7 +154,11 @@ _Static_assert(sizeof(struct fki_bus_req) == sizeof(struct linux64_bus_req) &&
 	       (int)FKI_BUS_OP_GPU_TAKE_READY == (int)LINUX64_BUS_OP_GPU_TAKE_READY &&
 	       (int)FKI_BUS_OP_DISK_SG == (int)LINUX64_BUS_OP_DISK_SG &&
 	       FKI_DISK_SG_MAX == LINUX64_DISK_SG_MAX &&
-	       sizeof(struct fki_disk_sg_seg) == sizeof(struct linux64_disk_sg_seg),
+	       sizeof(struct fki_disk_sg_seg) == sizeof(struct linux64_disk_sg_seg) &&
+	       (int)FKI_BUS_OP_NET_TX_BATCH == (int)LINUX64_BUS_OP_NET_TX_BATCH &&
+	       (int)FKI_BUS_OP_NET_RX_BATCH == (int)LINUX64_BUS_OP_NET_RX_BATCH &&
+	       FKI_NET_BATCH_MAX == LINUX64_NET_BATCH_MAX &&
+	       sizeof(struct fki_net_frame_desc) == sizeof(struct linux64_net_frame_desc),
 	       "fki bus ABI must match linux64_abi.h");
 
 _Static_assert(__builtin_offsetof(struct linux64_x86_user_req, rax) == 0 &&
@@ -168,7 +172,7 @@ _Static_assert(__builtin_offsetof(struct linux64_x86_user_req, rax) == 0 &&
 	       "linux64_x86_user_req must match fki_x86_user_regs + fki_x86_user_stop in-place");
 
 #define ACCT_N 64
-#define ACCT_BUS_OPS 19
+#define ACCT_BUS_OPS 21
 static unsigned long acct_ticks_slot[LINUX64_CPU_SLOTS][ACCT_N];
 static unsigned long acct_calls_slot[LINUX64_CPU_SLOTS][ACCT_N];
 static unsigned long acct_bus_slot[LINUX64_CPU_SLOTS][ACCT_BUS_OPS];
@@ -683,7 +687,7 @@ static int perf_fn(void *arg)
 				"rst", "tbl", "in", "pwr", "blg", "bls",
 				"xst", "xrw", "xsy", "xej", "xds", "shm",
 				"dgt", "dpr", "srg", "sun", "tlm", "gpu",
-				"dsg"
+				"dsg", "ntx", "nrx"
 			};
 			unsigned long bdelta[ACCT_BUS_OPS];
 			for (unsigned op = 0; op < ACCT_BUS_OPS; op++) {

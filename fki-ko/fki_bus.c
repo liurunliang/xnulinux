@@ -973,6 +973,26 @@ long fki_bus_op(struct fki_bus_req *req)
 		return a.ret;
 	}
 
+	case FKI_BUS_OP_NET_TX_BATCH:
+	case FKI_BUS_OP_NET_RX_BATCH: {
+		long r;
+
+		if (!req->arg0 || !req->buf || !req->len ||
+		    !req->arg1 || req->arg1 > FKI_NET_BATCH_MAX) {
+			req->result = -EINVAL;
+			return -EINVAL;
+		}
+		r = (req->op == FKI_BUS_OP_NET_TX_BATCH)
+			? fki_net_tx_batch((const struct fki_net_frame_desc *)(unsigned long)req->arg0,
+					   (unsigned int)req->arg1, req->buf,
+					   (unsigned long)req->len)
+			: fki_net_rx_batch((struct fki_net_frame_desc *)(unsigned long)req->arg0,
+					   (unsigned int)req->arg1, req->buf,
+					   (unsigned long)req->len);
+		req->result = r;
+		return r;
+	}
+
 	default:
 		req->result = -ENOSYS;
 		return -ENOSYS;

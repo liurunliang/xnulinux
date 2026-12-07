@@ -48,6 +48,10 @@ void fki_contig_note(void *va, unsigned long size, int page_backed);
 long fki_file_rw_unlocked(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 long fki_file_rw_sg_unlocked(void *file, int write, const struct fki_disk_sg_seg *segs,
 			     unsigned int nr_segs, fki_u64 off);
+long fki_net_tx_batch(const struct fki_net_frame_desc *descs, unsigned int count,
+		      const void *arena, unsigned long arena_len);
+long fki_net_rx_batch(struct fki_net_frame_desc *descs, unsigned int max_frames,
+		      void *arena, unsigned long arena_len);
 
 int fki_console_init(void);
 void fki_console_exit(void);

@@ -1146,6 +1146,29 @@ static void record_wifi_frame(uint16_t type, const uint8_t *payload, uint16_t le
 	log->count++;
 }
 
+struct wifi_burst_state {
+	size_t count;
+	bool ok;
+};
+
+static void verify_wifi_burst_frame(uint16_t type, const uint8_t *payload, uint16_t len, void *ctx)
+{
+	struct wifi_burst_state *st = (struct wifi_burst_state *)ctx;
+	uint8_t idx = (uint8_t)st->count;
+	uint16_t exp_len = (uint16_t)(64U + (idx % 7U) * 19U);
+	if (type != 0x0006 || len != exp_len) {
+		st->ok = false;
+	} else {
+		for (uint16_t j = 0; j < len; j++) {
+			if (payload[j] != (uint8_t)((idx * 17U + j) & 0xffU)) {
+				st->ok = false;
+				break;
+			}
+		}
+	}
+	st->count++;
+}
+
 static void test_wifi_bridge(const char *tmp)
 {
 	printf("=== test_wifi_bridge ===\n");
@@ -1169,6 +1192,29 @@ static void test_wifi_bridge(const char *tmp)
 	CHECK("Wi-Fi ETH_TX payload decoded intact",
 	      flog.types[2] == 6 && flog.lens[2] == 4 &&
 	      flog.payloads[2][0] == 0xde && flog.payloads[2][3] == 0xef);
+
+	/* 1b. Cursor-based parser under 32-frame coalesced burst + arbitrary chunk splits */
+	uint8_t burst_wire[8192];
+	size_t bw_len = 0;
+	for (uint8_t i = 0; i < 32; i++) {
+		uint16_t flen = (uint16_t)(64U + (i % 7U) * 19U);
+		uint16_t type = 0x0006;
+		memcpy(burst_wire + bw_len, &type, 2);
+		memcpy(burst_wire + bw_len + 2, &flen, 2);
+		bw_len += 4;
+		for (uint16_t j = 0; j < flen; j++)
+			burst_wire[bw_len + j] = (uint8_t)((i * 17U + j) & 0xffU);
+		bw_len += flen;
+	}
+	uint8_t big_fbuf[32768];
+	xnud_wifi_frame_init(&fp, big_fbuf, sizeof(big_fbuf));
+	struct wifi_burst_state bst = { .count = 0, .ok = true };
+	size_t total_emitted = 0;
+	size_t cut = bw_len / 3U + 3U; /* split mid-frame across two feeds */
+	total_emitted += xnud_wifi_frame_feed(&fp, burst_wire, cut, verify_wifi_burst_frame, &bst);
+	total_emitted += xnud_wifi_frame_feed(&fp, burst_wire + cut, bw_len - cut, verify_wifi_burst_frame, &bst);
+	CHECK("Wi-Fi cursor parser decodes 32-frame burst intact across unaligned split",
+	      total_emitted == 32 && bst.count == 32 && bst.ok && fp.len == 0);
 
 	/* 2. Rich nmcli scan parser (escaped BSSID colons, deduplication, open/WPA2/WPA3) */
 	const char *scan =

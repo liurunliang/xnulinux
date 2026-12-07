@@ -459,6 +459,13 @@ struct fki_disk_sg_seg {
 	fki_u32 reserved;
 };
 
+#define FKI_NET_BATCH_MAX 64U
+
+struct fki_net_frame_desc {
+	fki_u32 offset;
+	fki_u32 len;
+};
+
 enum fki_bus_op_code {
 	FKI_BUS_OP_RESET           = 0,  /* guest boot/shutdown reset (clears input ring & transient requests) */
 	FKI_BUS_OP_TABLE_READ      = 1,  /* buf = fki_bus_dev[], len = bytes; arg0 out = table gen; ret = count */
@@ -479,6 +486,8 @@ enum fki_bus_op_code {
 	FKI_BUS_OP_TELEM_READ      = 16, /* buf = fki_bus_telemetry, len = sizeof; ret = 0 or -errno */
 	FKI_BUS_OP_GPU_TAKE_READY  = 17, /* buf = u32[FKI_BUS_GPU_READY_WORDS], len >= sizeof; copies clients with bytes to read since the last take (bit n = client n) and clears them; ret = 0 or -errno */
 	FKI_BUS_OP_DISK_SG         = 18, /* unit = slot or FKI_BUS_NONE, flags = FKI_DISK_SG_*, arg0 = file_off, buf = fki_disk_sg_seg[], len = nr * sizeof; ret = bytes or -errno */
+	FKI_BUS_OP_NET_TX_BATCH    = 19, /* arg0 = fki_net_frame_desc[], arg1 = count (1..64), buf = arena, len = arena_bytes; ret = frames sent or -errno */
+	FKI_BUS_OP_NET_RX_BATCH    = 20, /* arg0 = fki_net_frame_desc[] out, arg1 = max_frames (1..64), buf = arena, len = arena_bytes; ret = frames received (0 if empty) or -errno */
 };
 
 struct fki_bus_req {
