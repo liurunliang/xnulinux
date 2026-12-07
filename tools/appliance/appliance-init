@@ -1,0 +1,114 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# PID 1 appliance init inside the immutable SquashFS/EROFS + OverlayFS rootfs.
+set -eu
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+if [ -r /run/xnulinux-appliance.env ]; then
+  . /run/xnulinux-appliance.env
+fi
+
+mkdir -p /proc /sys /dev /dev/pts /dev/shm /run /tmp /var/run
+mountpoint -q /dev/pts 2>/dev/null || mount -t devpts devpts /dev/pts 2>/dev/null || true
+mountpoint -q /dev/shm 2>/dev/null || mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+if [ -d /sys/firmware/efi/efivars ]; then
+  mountpoint -q /sys/firmware/efi/efivars 2>/dev/null || \
+    mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
+fi
+
+ln -sfn /run /var/run 2>/dev/null || true
+echo "xnulinux" > /proc/sys/kernel/hostname 2>/dev/null || true
+command -v ip >/dev/null 2>&1 && ip link set lo up 2>/dev/null || true
+
+# Coldplug hardware drivers (DRM GPU, NVMe/USB storage, HID input, ALSA, Wi-Fi/BT)
+if command -v udevd >/dev/null 2>&1 || [ -x /lib/systemd/systemd-udevd ] || [ -x /usr/lib/systemd/systemd-udevd ]; then
+  UDEVD=$(command -v udevd || echo /lib/systemd/systemd-udevd)
+  [ -x "$UDEVD" ] || UDEVD=/usr/lib/systemd/systemd-udevd
+  if [ -x "$UDEVD" ]; then
+    "$UDEVD" --daemon 2>/dev/null || true
+    if command -v udevadm >/dev/null 2>&1; then
+      udevadm trigger --action=add 2>/dev/null || true
+      udevadm settle --timeout=5 2>/dev/null || true
+    fi
+  fi
+fi
+
+if command -v modprobe >/dev/null 2>&1; then
+  find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u | \
+    xargs -r modprobe -abq 2>/dev/null || true
+fi
+
+CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
+
+# Automated QEMU / OVMF smoke-test mode: verify fki.ko + /dev/fki-bus + A/B mark-good, then power off cleanly.
+case " $CMDLINE " in
+  *" xnu.appliance_test=1 "*)
+    echo "xnu-appliance: running immutable base self-test (slot=${BOOTED_SLOT:-a} fstype=${RO_FSTYPE:-unknown})"
+    FKI_KO="/lib/modules/$(uname -r)/extra/xnulinux/fki.ko"
+    if ! [ -d /sys/module/fki ]; then
+      if [ -r "$FKI_KO" ]; then
+        insmod "$FKI_KO"
+      elif command -v modprobe >/dev/null 2>&1; then
+        modprobe fki
+      fi
+    fi
+    if [ -c /dev/fki-bus ]; then
+      if [ -r /var/lib/xnulinux/slots/ab-state.env ] && [ -x /usr/local/sbin/xnu-ab-ctl ]; then
+        if ! mountpoint -q /boot/efi 2>/dev/null && command -v blkid >/dev/null 2>&1; then
+          esp_dev=$(blkid 2>/dev/null | awk -F: '/LABEL="XNULINUX-ESP"/{print $1; exit}')
+          if [ -n "$esp_dev" ] && [ -b "$esp_dev" ]; then
+            mkdir -p /boot/efi
+            mount -o rw "$esp_dev" /boot/efi 2>/dev/null || true
+          fi
+        fi
+        if ! NO_SUDO=1 /usr/local/sbin/xnu-ab-ctl mark-good; then
+          echo "XNULINUX_APPLIANCE_BOOT_FAIL reason=mark_good_failed" >&2
+          sync || true
+          poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
+          exit 1
+        fi
+        sync || true
+      fi
+      echo "XNULINUX_APPLIANCE_BOOT_OK slot=${BOOTED_SLOT:-a} fstype=${RO_FSTYPE:-unknown}"
+      sync || true
+      poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
+      exit 0
+    fi
+    echo "XNULINUX_APPLIANCE_BOOT_FAIL reason=no_fki_bus" >&2
+    poweroff -f 2>/dev/null || halt -f 2>/dev/null || true
+    exit 1
+    ;;
+esac
+
+# Optional background wireless / D-Bus services when bundled in the full appliance profile
+if command -v dbus-daemon >/dev/null 2>&1; then
+  mkdir -p /run/dbus
+  dbus-daemon --system --fork 2>/dev/null || true
+fi
+if [ -x /usr/libexec/iwd ] || [ -x /usr/lib/iwd/iwd ]; then
+  IWD_BIN=$([ -x /usr/libexec/iwd ] && echo /usr/libexec/iwd || echo /usr/lib/iwd/iwd)
+  "$IWD_BIN" >/var/log/xnulinux/iwd.log 2>&1 &
+elif command -v NetworkManager >/dev/null 2>&1; then
+  NetworkManager >/var/log/xnulinux/nm.log 2>&1 &
+fi
+if [ -x /usr/libexec/bluetooth/bluetoothd ]; then
+  /usr/libexec/bluetooth/bluetoothd >/var/log/xnulinux/bluetoothd.log 2>&1 &
+fi
+
+# Resolve persistent config vs read-only base default
+if [ -z "${DIRECT_CONF:-}" ]; then
+  if [ -r /var/lib/xnulinux/xnulinux-direct.conf ]; then
+    export DIRECT_CONF=/var/lib/xnulinux/xnulinux-direct.conf
+  elif [ -r /etc/xnulinux-direct.conf ]; then
+    export DIRECT_CONF=/etc/xnulinux-direct.conf
+  fi
+fi
+
+export APPLIANCE_MODE=1
+if [ -x /usr/local/libexec/xnulinux/xnu-direct-boot.sh ]; then
+  exec /usr/local/libexec/xnulinux/xnu-direct-boot.sh run
+fi
+
+echo "xnu-appliance: missing /usr/local/libexec/xnulinux/xnu-direct-boot.sh; opening shell" >&2
+exec /bin/sh

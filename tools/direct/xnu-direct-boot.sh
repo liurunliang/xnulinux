@@ -114,6 +114,8 @@ XNUD_BIN=${XNUD_BIN:-$LIBEXEC_DIR/xnud}
 XM2V_SERVER_BIN=${XM2V_SERVER_BIN:-$LIBEXEC_DIR/xm2v-server}
 APFS_PROBE_BIN=${APFS_PROBE_BIN:-$LIBEXEC_DIR/apfs-probe.py}
 NET_UP_BIN=${NET_UP_BIN:-$LIBEXEC_DIR/vm-net-up.sh}
+AB_CTL_BIN=${AB_CTL_BIN:-/usr/local/sbin/xnu-ab-ctl}
+AB_STATE_FILE=${AB_STATE_FILE:-/var/lib/xnulinux/slots/ab-state.env}
 
 HOSTCPUS=""
 EFF_CPUS=1
@@ -1266,12 +1268,18 @@ rescue_menu() {
 
 do_poweroff() {
   sync || true
-  systemctl poweroff
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl poweroff && return 0
+  fi
+  poweroff -f
 }
 
 do_reboot() {
   sync || true
-  systemctl reboot
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl reboot && return 0
+  fi
+  reboot -f
 }
 
 do_reboot_default() {
@@ -1279,7 +1287,88 @@ do_reboot_default() {
     grub-reboot "$DEFAULT_GRUB_ENTRY" 2>/dev/null || true
   fi
   sync || true
-  systemctl reboot
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl reboot && return 0
+  fi
+  reboot -f
+}
+
+stage_firmware_blobs() {
+  local kc_fw="xnu/kc-x86_64.bin" tc_fw=""
+  if [ "$KC" = "$FIRMWARE_DIR/$kc_fw" ] && \
+     { [ -z "$TRUSTCACHE" ] || [ "$TRUSTCACHE" = "$FIRMWARE_DIR/xnu/macos26-os.tc" ]; }; then
+    [ -n "$TRUSTCACHE" ] && tc_fw="xnu/macos26-os.tc"
+    STAGE_KC_FW="$kc_fw"
+    STAGE_TC_FW="$tc_fw"
+    return 0
+  fi
+
+  if mkdir -p "$FIRMWARE_DIR/xnu" 2>/dev/null && \
+     { : > "$FIRMWARE_DIR/xnu/.write_probe"; } 2>/dev/null; then
+    rm -f "$FIRMWARE_DIR/xnu/.write_probe"
+    if [ "$KC" != "$FIRMWARE_DIR/$kc_fw" ]; then
+      cmp -s "$KC" "$FIRMWARE_DIR/$kc_fw" 2>/dev/null || cp "$KC" "$FIRMWARE_DIR/$kc_fw"
+    fi
+    if [ -n "$TRUSTCACHE" ]; then
+      tc_fw="xnu/macos26-os.tc"
+      if [ "$TRUSTCACHE" != "$FIRMWARE_DIR/$tc_fw" ]; then
+        cmp -s "$TRUSTCACHE" "$FIRMWARE_DIR/$tc_fw" 2>/dev/null || cp "$TRUSTCACHE" "$FIRMWARE_DIR/$tc_fw"
+      fi
+    fi
+    STAGE_KC_FW="$kc_fw"
+    STAGE_TC_FW="$tc_fw"
+    return 0
+  fi
+
+  # Read-only /lib/firmware (SquashFS/EROFS appliance): route kernel request_firmware()
+  # directly to persistent state directory via firmware_class.path.
+  local fw_param="$SYSFS_ROOT/module/firmware_class/parameters/path"
+  [ -w "$fw_param" ] || return 1
+
+  local kc_dir kc_parent alt_root=""
+  kc_dir=$(dirname "$KC")
+  kc_parent=$(dirname "$kc_dir")
+  if [ "$(basename "$kc_dir")" = "xnu" ] && \
+     { [ -z "$TRUSTCACHE" ] || [ "$(dirname "$TRUSTCACHE")" = "$kc_dir" ]; }; then
+    alt_root="$kc_parent"
+    kc_fw="xnu/$(basename "$KC")"
+    [ -n "$TRUSTCACHE" ] && tc_fw="xnu/$(basename "$TRUSTCACHE")"
+  else
+    alt_root="$RUN_DIR/firmware"
+    mkdir -p "$alt_root/xnu"
+    ln -sfn "$KC" "$alt_root/$kc_fw" 2>/dev/null || cp -f "$KC" "$alt_root/$kc_fw"
+    if [ -n "$TRUSTCACHE" ]; then
+      tc_fw="xnu/macos26-os.tc"
+      ln -sfn "$TRUSTCACHE" "$alt_root/$tc_fw" 2>/dev/null || cp -f "$TRUSTCACHE" "$alt_root/$tc_fw"
+    fi
+  fi
+
+  printf '%s' "$alt_root" > "$fw_param"
+  STAGE_KC_FW="$kc_fw"
+  STAGE_TC_FW="$tc_fw"
+  return 0
+}
+
+maybe_mark_ab_good() {
+  [ -r "$AB_STATE_FILE" ] || return 0
+  [ -x "$AB_CTL_BIN" ] || return 0
+  local pending=""
+  pending=$(awk -F= '$1=="PENDING_SLOT"{print $2; exit}' "$AB_STATE_FILE" 2>/dev/null || true)
+  [ -n "$pending" ] || return 0
+
+  # Wait briefly until xnu.ko has registered /sys/module/xnu and xnud stays alive
+  local i=0
+  while [ "$i" -lt 30 ]; do
+    if [ -d "$SYSFS_ROOT/module/xnu" ]; then
+      if [ -n "$XNUD_PID" ] && kill -0 "$XNUD_PID" 2>/dev/null; then
+        AB_STATE_FILE="$AB_STATE_FILE" PROC_ROOT="$PROC_ROOT" "$AB_CTL_BIN" mark-good >/dev/null 2>&1 || true
+      fi
+      return 0
+    fi
+    [ -n "$XNU_PID" ] && kill -0 "$XNU_PID" 2>/dev/null || return 0
+    i=$((i + 1))
+    sleep 0.1
+  done
 }
 
 print_plan() {
@@ -1359,19 +1448,16 @@ run_one_session() {
   fi
   log "resolved: cpus=$EFF_CPUS hostcpus=${HOSTCPUS:-none} ram=${EFF_RAM_MB}MiB carve=${ACTIVE_CARVE_MB}MiB@${ACTIVE_CARVE_BASE:-dynamic} model=$MAC_MODEL smc=$SMC_EFFECTIVE drm=${PROBED_DRM_CARD}:${PROBED_DRM_CONN}(${FB_WIDTH}x${FB_HEIGHT}@${FB_HZ}Hz) gpu=$EFF_GPU audio=$AUDIO_BACKEND"
 
-  # Ensure firmware files exist under /lib/firmware/xnu/ for request_firmware()
-  mkdir -p "$FIRMWARE_DIR/xnu"
-  local kc_fw="xnu/kc-x86_64.bin" tc_arg=""
-  if [ "$KC" != "$FIRMWARE_DIR/$kc_fw" ]; then
-    cmp -s "$KC" "$FIRMWARE_DIR/$kc_fw" 2>/dev/null || cp "$KC" "$FIRMWARE_DIR/$kc_fw"
+  # Stage Apple firmware blobs or point firmware_class.path to persistent state when read-only
+  STAGE_KC_FW=""
+  STAGE_TC_FW=""
+  if ! stage_firmware_blobs; then
+    LAST_REASON="firmware directory $FIRMWARE_DIR is read-only and firmware_class.path is unavailable"
+    log "ERROR: $LAST_REASON"
+    return 10
   fi
-  if [ -n "$TRUSTCACHE" ]; then
-    local tc_fw="xnu/macos26-os.tc"
-    if [ "$TRUSTCACHE" != "$FIRMWARE_DIR/$tc_fw" ]; then
-      cmp -s "$TRUSTCACHE" "$FIRMWARE_DIR/$tc_fw" 2>/dev/null || cp "$TRUSTCACHE" "$FIRMWARE_DIR/$tc_fw"
-    fi
-    tc_arg="trustcache=$tc_fw"
-  fi
+  local kc_fw="$STAGE_KC_FW" tc_arg=""
+  [ -n "$STAGE_TC_FW" ] && tc_arg="trustcache=$STAGE_TC_FW"
 
   dmesg -n "$CONLEVEL" 2>/dev/null || true
 
@@ -1464,6 +1550,7 @@ run_one_session() {
     "${xnu_extra[@]}" \
     > "$RUN_DIR/xnu-insmod.log" 2>&1 &
   XNU_PID=$!
+  maybe_mark_ab_good
 
   # Event-driven monitoring loop (zero polling): react immediately to xnu.ko, xnud, or SIGUSR1 hotkey.
   while true; do

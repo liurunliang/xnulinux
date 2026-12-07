@@ -1,0 +1,356 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Early-boot initramfs /init for the immutable xnulinux x86_64 appliance base.
+#
+# Resolves the A/B slot trial state on XNULINUX-STATE, mounts the inactive/active
+# read-only SquashFS or EROFS root filesystem with a RAM tmpfs OverlayFS upper
+# layer, bind-mounts persistent state (/var/lib/xnulinux, logs, shader cache,
+# Apple firmware/APFS payload storage), and switches root to /sbin/appliance-init.
+set -eu
+
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+CMD_SLOT="a"
+CMD_STATE="LABEL=XNULINUX-STATE"
+CMD_ROOT=""
+CMD_RO_FSTYPE="auto"
+CMD_INIT="/sbin/appliance-init"
+CMD_OVERLAY_MB="256"
+
+msg() {
+  echo "xnu-initramfs: $*" >&2
+}
+
+panic_shell() {
+  msg "FATAL: $*"
+  blkid 2>/dev/null >&2 || true
+  cat /proc/partitions 2>/dev/null >&2 || true
+  exec /bin/sh
+}
+
+parse_cmdline_kv() {
+  local line="$1" tok val
+  for tok in $line; do
+    case "$tok" in
+      xnu.slot=*)
+        val=${tok#xnu.slot=}
+        case "$val" in
+          a|A|0) CMD_SLOT="a" ;;
+          b|B|1) CMD_SLOT="b" ;;
+        esac
+        ;;
+      xnu.state=*)
+        CMD_STATE=${tok#xnu.state=}
+        ;;
+      xnu.root=*)
+        CMD_ROOT=${tok#xnu.root=}
+        ;;
+      xnu.ro_fstype=*)
+        CMD_RO_FSTYPE=${tok#xnu.ro_fstype=}
+        ;;
+      xnu.init=*)
+        CMD_INIT=${tok#xnu.init=}
+        ;;
+      xnu.overlay_mb=*)
+        val=${tok#xnu.overlay_mb=}
+        case "$val" in
+          ''|*[!0-9]*) ;;
+          *) CMD_OVERLAY_MB="$val" ;;
+        esac
+        ;;
+    esac
+  done
+}
+
+# Write A/B state file atomically to $state_file using write+sync+mv.
+write_ab_state_atomic() {
+  local state_file="$1"
+  local active="$2" last_good="$3" pending="$4" tries="$5"
+  local a_ver="$6" a_sha="$7" b_ver="$8" b_sha="$9"
+  local tmp="${state_file}.tmp.$$"
+
+  mkdir -p "$(dirname "$state_file")"
+  cat > "$tmp" <<EOF
+# SPDX-License-Identifier: GPL-2.0-only
+ACTIVE_SLOT=$active
+LAST_GOOD_SLOT=$last_good
+PENDING_SLOT=$pending
+TRIES_LEFT=$tries
+SLOT_A_VERSION=$a_ver
+SLOT_A_SHA256=$a_sha
+SLOT_B_VERSION=$b_ver
+SLOT_B_SHA256=$b_sha
+EOF
+  sync "$tmp" 2>/dev/null || sync || true
+  mv -f "$tmp" "$state_file"
+  sync "$(dirname "$state_file")" 2>/dev/null || true
+}
+
+# Read ab-state.env, enforce/decrement trial boot counter for pending upgrades,
+# and echo the effective slot ('a' or 'b') to stdout.
+ab_select_slot_and_decrement() {
+  local state_file="$1" req_slot="${2:-a}"
+  local ACTIVE_SLOT="$req_slot" LAST_GOOD_SLOT="$req_slot"
+  local PENDING_SLOT="" TRIES_LEFT="0"
+  local SLOT_A_VERSION="" SLOT_A_SHA256=""
+  local SLOT_B_VERSION="" SLOT_B_SHA256=""
+
+  if [ ! -r "$state_file" ]; then
+    echo "$req_slot"
+    return 0
+  fi
+
+  # shellcheck disable=SC1090
+  . "$state_file"
+  [ -n "$LAST_GOOD_SLOT" ] || LAST_GOOD_SLOT="${ACTIVE_SLOT:-a}"
+  [ -n "$TRIES_LEFT" ] || TRIES_LEFT="0"
+
+  if [ -n "$PENDING_SLOT" ] && [ "$PENDING_SLOT" = "$req_slot" ]; then
+    if [ "$TRIES_LEFT" -gt 0 ] 2>/dev/null; then
+      local next_tries=$((TRIES_LEFT - 1))
+      write_ab_state_atomic "$state_file" \
+        "$ACTIVE_SLOT" "$LAST_GOOD_SLOT" "$PENDING_SLOT" "$next_tries" \
+        "$SLOT_A_VERSION" "$SLOT_A_SHA256" "$SLOT_B_VERSION" "$SLOT_B_SHA256"
+      msg "trial boot for slot $req_slot (tries left: $next_tries)"
+      echo "$req_slot"
+      return 0
+    fi
+    msg "trial boot budget exhausted for slot $req_slot; falling back to $LAST_GOOD_SLOT"
+    write_ab_state_atomic "$state_file" \
+      "$LAST_GOOD_SLOT" "$LAST_GOOD_SLOT" "" "0" \
+      "$SLOT_A_VERSION" "$SLOT_A_SHA256" "$SLOT_B_VERSION" "$SLOT_B_SHA256"
+    echo "$LAST_GOOD_SLOT"
+    return 0
+  fi
+
+  echo "$req_slot"
+}
+
+detect_ro_fstype() {
+  local src="$1" hint="${2:-auto}"
+  if [ -n "$hint" ] && [ "$hint" != "auto" ]; then
+    echo "$hint"
+    return 0
+  fi
+  if [ -r "$src" ] || [ -b "$src" ]; then
+    local m_sq m_er
+    m_sq=$(dd if="$src" bs=4 count=1 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || true)
+    if [ "$m_sq" = "68737173" ]; then
+      echo "squashfs"
+      return 0
+    fi
+    m_er=$(dd if="$src" bs=1024 skip=1 count=1 2>/dev/null | dd bs=4 count=1 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || true)
+    if [ "$m_er" = "e2e1f5e0" ]; then
+      echo "erofs"
+      return 0
+    fi
+  fi
+  echo "squashfs"
+}
+
+find_partlabel_sysfs() {
+  local want="$1" ue devname partname
+  for ue in /sys/class/block/*/uevent; do
+    [ -r "$ue" ] || continue
+    partname=$(sed -n 's/^PARTNAME=//p' "$ue" 2>/dev/null || true)
+    if [ "$partname" = "$want" ]; then
+      devname=$(sed -n 's/^DEVNAME=//p' "$ue" 2>/dev/null || true)
+      if [ -n "$devname" ] && [ -b "/dev/$devname" ]; then
+        echo "/dev/$devname"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+probe_blkid_tag() {
+  local key="$1" val="$2"
+  command -v blkid >/dev/null 2>&1 || return 1
+  blkid 2>/dev/null | awk -v pat="${key}=\"${val}\"" '
+    index($0, pat) > 0 {
+      sub(/:.*/, "", $1)
+      print $1
+      exit 0
+    }
+  '
+}
+
+resolve_blk_spec_once() {
+  local spec="$1" tag val dev=""
+  case "$spec" in
+    /dev/*)
+      [ -b "$spec" ] && echo "$spec" && return 0
+      ;;
+    PARTLABEL=*)
+      val=${spec#PARTLABEL=}
+      if dev=$(find_partlabel_sysfs "$val" 2>/dev/null) && [ -n "$dev" ]; then
+        echo "$dev"
+        return 0
+      fi
+      dev=$(probe_blkid_tag "PARTLABEL" "$val" 2>/dev/null || true)
+      [ -n "$dev" ] && [ -b "$dev" ] && echo "$dev" && return 0
+      ;;
+    LABEL=*)
+      val=${spec#LABEL=}
+      [ -b "/dev/disk/by-label/$val" ] && echo "/dev/disk/by-label/$val" && return 0
+      if command -v findfs >/dev/null 2>&1; then
+        dev=$(findfs "LABEL=$val" 2>/dev/null || true)
+        [ -n "$dev" ] && [ -b "$dev" ] && echo "$dev" && return 0
+      fi
+      dev=$(probe_blkid_tag "LABEL" "$val" 2>/dev/null || true)
+      [ -n "$dev" ] && [ -b "$dev" ] && echo "$dev" && return 0
+      ;;
+    UUID=*)
+      val=${spec#UUID=}
+      [ -b "/dev/disk/by-uuid/$val" ] && echo "/dev/disk/by-uuid/$val" && return 0
+      if command -v findfs >/dev/null 2>&1; then
+        dev=$(findfs "UUID=$val" 2>/dev/null || true)
+        [ -n "$dev" ] && [ -b "$dev" ] && echo "$dev" && return 0
+      fi
+      dev=$(probe_blkid_tag "UUID" "$val" 2>/dev/null || true)
+      [ -n "$dev" ] && [ -b "$dev" ] && echo "$dev" && return 0
+      ;;
+  esac
+  return 1
+}
+
+wait_blk_spec() {
+  local spec="$1" tries="${2:-50}" i=0 dev=""
+  while [ "$i" -lt "$tries" ]; do
+    if dev=$(resolve_blk_spec_once "$spec"); then
+      echo "$dev"
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  return 1
+}
+
+load_early_modules() {
+  [ -r /etc/early-modules.list ] || return 0
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    case "$rel" in '#'*) continue ;; esac
+    local ko="/lib/modules/$rel"
+    [ -r "$ko" ] || continue
+    local bname="${ko##*/}"
+    bname=${bname%.ko}
+    bname=$(echo "$bname" | tr '-' '_')
+    [ -d "/sys/module/$bname" ] && continue
+    insmod "$ko" 2>/dev/null || true
+  done < /etc/early-modules.list
+}
+
+if [ "${XNU_INITRAMFS_LIB_ONLY:-0}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+# ---- PID 1 early boot sequence ----
+mkdir -p /proc /sys /dev /run /newroot
+mountpoint -q /proc 2>/dev/null || mount -t proc proc /proc
+mountpoint -q /sys  2>/dev/null || mount -t sysfs sysfs /sys
+mountpoint -q /dev  2>/dev/null || mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mountpoint -q /run  2>/dev/null || mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+mkdir -p /run/appliance/state /run/appliance/lower /run/appliance/rw
+
+parse_cmdline_kv "$(cat /proc/cmdline 2>/dev/null || true)"
+load_early_modules
+command -v mdev >/dev/null 2>&1 && mdev -s 2>/dev/null || true
+
+STATE_MOUNTED=0
+STATE_DEV=""
+EFF_SLOT="$CMD_SLOT"
+if [ "$CMD_STATE" != "none" ]; then
+  if STATE_DEV=$(wait_blk_spec "$CMD_STATE" 60); then
+    mount -o rw,noatime "$STATE_DEV" /run/appliance/state || panic_shell "failed mounting state volume $STATE_DEV"
+    STATE_MOUNTED=1
+    EFF_SLOT=$(ab_select_slot_and_decrement "/run/appliance/state/slots/ab-state.env" "$CMD_SLOT")
+  else
+    if [ -z "$CMD_ROOT" ]; then
+      panic_shell "cannot find persistent state volume ($CMD_STATE)"
+    fi
+    msg "warning: state volume $CMD_STATE not found; booting read-only without persistence"
+  fi
+fi
+
+SLOT_UPPER=$(echo "$EFF_SLOT" | tr 'ab' 'AB')
+LOWER_SRC=""
+LOWER_IS_FILE=0
+if [ -n "$CMD_ROOT" ]; then
+  case "$CMD_ROOT" in
+    file:*)
+      LOWER_SRC=${CMD_ROOT#file:}
+      LOWER_IS_FILE=1
+      [ -r "$LOWER_SRC" ] || panic_shell "missing loop root image $LOWER_SRC"
+      ;;
+    *)
+      LOWER_SRC=$(wait_blk_spec "$CMD_ROOT" 60) || panic_shell "missing explicit root device $CMD_ROOT"
+      ;;
+  esac
+elif LOWER_SRC=$(wait_blk_spec "PARTLABEL=XNULINUX-${SLOT_UPPER}" 15 2>/dev/null); then
+  LOWER_IS_FILE=0
+elif [ "$STATE_MOUNTED" = "1" ] && [ -r "/run/appliance/state/slots/rootfs-${EFF_SLOT}.img" ]; then
+  LOWER_SRC="/run/appliance/state/slots/rootfs-${EFF_SLOT}.img"
+  LOWER_IS_FILE=1
+else
+  panic_shell "no SquashFS/EROFS slot found for slot $EFF_SLOT (checked PARTLABEL=XNULINUX-${SLOT_UPPER} and state/slots/rootfs-${EFF_SLOT}.img)"
+fi
+
+RO_FS=$(detect_ro_fstype "$LOWER_SRC" "$CMD_RO_FSTYPE")
+msg "slot=$EFF_SLOT requested=$CMD_SLOT fstype=$RO_FS src=$LOWER_SRC"
+
+if [ "$LOWER_IS_FILE" = "1" ]; then
+  mount -t "$RO_FS" -o ro,loop "$LOWER_SRC" /run/appliance/lower || \
+    panic_shell "failed loop-mounting $LOWER_SRC ($RO_FS)"
+else
+  mount -t "$RO_FS" -o ro "$LOWER_SRC" /run/appliance/lower || \
+    panic_shell "failed mounting $LOWER_SRC ($RO_FS)"
+fi
+
+mount -t tmpfs -o "size=${CMD_OVERLAY_MB}m,mode=0755" tmpfs /run/appliance/rw || \
+  panic_shell "failed mounting OverlayFS tmpfs rw layer"
+mkdir -p /run/appliance/rw/upper /run/appliance/rw/work
+mount -t overlay overlay \
+  -o lowerdir=/run/appliance/lower,upperdir=/run/appliance/rw/upper,workdir=/run/appliance/rw/work \
+  /newroot || panic_shell "failed mounting OverlayFS /newroot"
+
+mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run /newroot/tmp
+chmod 1777 /newroot/tmp 2>/dev/null || true
+
+if [ "$STATE_MOUNTED" = "1" ]; then
+  mkdir -p /newroot/var/lib/xnulinux /newroot/var/cache/xnulinux /newroot/var/log/xnulinux
+  mount --move /run/appliance/state /newroot/var/lib/xnulinux
+  mkdir -p /newroot/var/lib/xnulinux/slots \
+           /newroot/var/lib/xnulinux/cache/m2v-cache \
+           /newroot/var/lib/xnulinux/log \
+           /newroot/var/lib/xnulinux/firmware/xnu \
+           /newroot/var/lib/xnulinux/network/iwd \
+           /newroot/var/lib/xnulinux/network/nm \
+           /newroot/var/lib/xnulinux/network/bluetooth
+  mount --bind /newroot/var/lib/xnulinux/cache /newroot/var/cache/xnulinux
+  mount --bind /newroot/var/lib/xnulinux/log   /newroot/var/log/xnulinux
+  if [ -d /newroot/var/lib/iwd ]; then
+    mount --bind /newroot/var/lib/xnulinux/network/iwd /newroot/var/lib/iwd
+  fi
+  if [ -d /newroot/var/lib/bluetooth ]; then
+    mount --bind /newroot/var/lib/xnulinux/network/bluetooth /newroot/var/lib/bluetooth
+  fi
+fi
+
+cat > /run/xnulinux-appliance.env <<EOF
+APPLIANCE_MODE=1
+BOOTED_SLOT=$EFF_SLOT
+REQUESTED_SLOT=$CMD_SLOT
+RO_FSTYPE=$RO_FS
+LOWER_SOURCE=$LOWER_SRC
+STATE_DEV=$STATE_DEV
+EOF
+
+mount --move /run  /newroot/run
+mount --move /dev  /newroot/dev
+mount --move /sys  /newroot/sys
+mount --move /proc /newroot/proc
+
+exec switch_root /newroot "$CMD_INIT"
