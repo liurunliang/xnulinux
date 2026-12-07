@@ -21,6 +21,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/graphics/IODisplay.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -64,6 +65,33 @@ constexpr uint32_t kDefaultClearBGRA = 0xff1a1d24U;
 constexpr uint32_t kMaxModes = 12;
 constexpr uint32_t kMaxDisplays = LINUX64_MAX_DISPLAYS;
 constexpr uint32_t kMaxDisplaySurfaces = 16;
+
+constexpr uint32_t kCursorShmMagic = 0x58435552U;   // 'XCUR'
+constexpr uint32_t kCursorShmVersion = 1U;
+constexpr uint32_t kCursorMaxDim = 256U;
+constexpr uint32_t kCursorHdrPageSize = 4096U;
+constexpr size_t kCursorPlanePixels = static_cast<size_t>(kCursorMaxDim) * kCursorMaxDim;
+constexpr size_t kCursorPlaneBytes = kCursorPlanePixels * sizeof(uint32_t);
+constexpr size_t kCursorShmBytes =
+    kCursorHdrPageSize + static_cast<size_t>(kMaxDisplays) * kCursorPlaneBytes;
+
+struct XnuCursorUnitHdr {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t pos_seq;
+  uint32_t img_seq;
+  int32_t x;
+  int32_t y;
+  uint32_t visible;
+  uint32_t width;
+  uint32_t height;
+  uint32_t hot_x;
+  uint32_t hot_y;
+  uint32_t fb_width;
+  uint32_t fb_height;
+  uint32_t reserved[3];
+};
+static_assert(sizeof(XnuCursorUnitHdr) == 64U, "XnuCursorUnitHdr must stay 64 bytes");
 
 struct HostBacklightInfo {
   uint32_t present;
@@ -428,14 +456,21 @@ class XnuDisplayPipeNub : public IOService {
 OSDefineMetaClassAndStructors(XnuDisplayPipeNub, IOService)
 
 class XnuIntelFramebuffer;
+class IOAccelDisplayPipeUserClient2;
 // Named XnuIntelFramebuffer so CoreDisplay's GetSystemGPUVendors substring check
 // for "Intel" enables both IsIOPEnabled=1 and IsMetalUsed=1 on x86_64.
 static XnuIntelFramebuffer *gXnuFramebuffers[kMaxDisplays] = {};
+static constexpr uint32_t kMaxPipeClients = 16;
+static IOAccelDisplayPipeUserClient2 *gPipeClients[kMaxPipeClients] = {};
 static IOLock *gFbLock = nullptr;
+static void notifyPipeFlipDone(uint32_t unit);
 static uint32_t gDisplaySurfIDs[kMaxDisplaySurfaces] = {};
 static uint32_t gDisplaySurfNext = 0;
 static uint32_t gDisplaySurfCount = 0;
 static uint32_t gDisplayDirectMask = 0;
+static IOBufferMemoryDescriptor *gCursorShmBuf = nullptr;
+static uint8_t *gCursorShmPtr = nullptr;
+static bool gCursorShmRegistered = false;
 
 static void syncDisplayNubDirectProp()
 {
@@ -490,6 +525,7 @@ class XnuIntelFramebuffer : public IOFramebuffer {
   bool fBuiltin = true;
   bool fDirectScanout = false;
   uint32_t fHostDispGen = 0;
+  uint32_t fHostFlipSeq = 0;
 
   IOBufferMemoryDescriptor *fDynBuf = nullptr;
   bool fDynShmRegistered = false;
@@ -529,11 +565,19 @@ class XnuIntelFramebuffer : public IOFramebuffer {
   uint64_t fSurfaceMapClock = 0;
   uint64_t fSurfaceMapHits = 0;
   uint64_t fSurfaceMapMisses = 0;
+  uint8_t *fCursorConvBuf = nullptr;
 
   IOTimerEventSource *fVblTimer = nullptr;
+  IOWorkLoop *fVblWorkLoop = nullptr;   // owned only if getWorkLoop() was null
+  IOWorkLoop *fVblOwnerWL = nullptr;    // non-owning workloop fVblTimer is attached to
+  uint64_t fNextVblAbs = 0;
+  uint64_t fLastHostVblankAbs = 0;
   XnuInterruptRec fVblIntr = {};
   XnuInterruptRec fConnectIntr = {};
 
+  IOTimerEventSource *ensureVblTimer();
+  void scheduleNextVbl(bool resetAnchor);
+  void teardownVblTimer();
   static void vblTimerFired(OSObject *owner, IOTimerEventSource *sender);
   void handleVblTick(IOTimerEventSource *sender);
   void buildModeTable();
@@ -550,7 +594,8 @@ public:
   UInt32 height() const { return fHeight; }
   UInt32 refreshHz() const { return fRefreshHz; }
   UInt32 vblPeriodUs() const { return fVblPeriodUs; }
-  bool presentIOSurface(IOSurface *surf, uint32_t surfID, bool forceLog = false);
+  bool presentIOSurface(IOSurface *surf, uint32_t surfID, bool forceLog = false,
+                        bool *outDirect = nullptr);
   bool blitIOSurface(IOSurface *surf, bool forceLog = false);
   void applyHostDisplay(const struct linux64_bus_display &d);
   void releaseSurfaceMaps();
@@ -607,9 +652,89 @@ public:
                                     void *ref, void **interruptRef) override;
   IOReturn unregisterInterrupt(void *interruptRef) override;
   IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
+  IOReturn setCursorImage(void *cursorImage) override;
+  IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
 };
 
 OSDefineMetaClassAndStructors(XnuIntelFramebuffer, IOFramebuffer)
+
+IOTimerEventSource *XnuIntelFramebuffer::ensureVblTimer()
+{
+  if (fVblTimer)
+    return fVblTimer;
+  // IOFramebuffer::getWorkLoop() returns null during enableController() because
+  // IOFramebuffer allocates its controller workloop afterwards; attach lazily here.
+  IOWorkLoop *wl = getWorkLoop();
+  if (!wl) {
+    if (!fVblWorkLoop)
+      fVblWorkLoop = IOWorkLoop::workLoop();
+    wl = fVblWorkLoop;
+  }
+  if (!wl)
+    return nullptr;
+  IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(this, vblTimerFired);
+  if (!timer)
+    return nullptr;
+  if (wl->addEventSource(timer) != kIOReturnSuccess) {
+    timer->release();
+    return nullptr;
+  }
+  fVblTimer = timer;
+  fVblOwnerWL = wl;
+  return fVblTimer;
+}
+
+void XnuIntelFramebuffer::teardownVblTimer()
+{
+  if (fVblTimer) {
+    fVblTimer->cancelTimeout();
+    if (fVblOwnerWL)
+      fVblOwnerWL->removeEventSource(fVblTimer);
+    fVblTimer->release();
+    fVblTimer = nullptr;
+    fVblOwnerWL = nullptr;
+  }
+  if (fVblWorkLoop) {
+    fVblWorkLoop->release();
+    fVblWorkLoop = nullptr;
+  }
+  fNextVblAbs = 0;
+}
+
+void XnuIntelFramebuffer::scheduleNextVbl(bool resetAnchor)
+{
+  IOTimerEventSource *timer = ensureVblTimer();
+  if (!timer)
+    return;
+  uint32_t hz = fRefreshHz ? fRefreshHz : kDefaultRefreshHz;
+  uint64_t periodNs = 1000000000ULL / hz;
+  uint64_t periodAbs = 0;
+  nanoseconds_to_absolutetime(periodNs, &periodAbs);
+  if (periodAbs == 0)
+    periodAbs = 1;
+  uint64_t now = mach_absolute_time();
+  if (resetAnchor || fNextVblAbs == 0 || fNextVblAbs + periodAbs <= now) {
+    fNextVblAbs = now + periodAbs;
+  } else {
+    uint64_t step = periodAbs;
+    uint64_t hostAbs = __atomic_load_n(&fLastHostVblankAbs, __ATOMIC_RELAXED);
+    if (hostAbs != 0 && now >= hostAbs && (now - hostAbs) < periodAbs * 4ULL) {
+      // Gently steer synthetic VBL phase toward recent host DRM VBlank (~3% max per tick).
+      uint64_t maxAdj = periodAbs >> 5;
+      uint64_t rem = (now - hostAbs) % periodAbs;
+      if (rem <= periodAbs / 2ULL) {
+        step = periodAbs - (rem < maxAdj ? rem : maxAdj);
+      } else {
+        uint64_t early = periodAbs - rem;
+        step = periodAbs + (early < maxAdj ? early : maxAdj);
+      }
+    }
+    fNextVblAbs += step;
+    if (fNextVblAbs <= now)
+      fNextVblAbs = now + periodAbs;
+  }
+  timer->wakeAtTime(kIOTimeOptionsWithLeeway, fNextVblAbs, 0);
+}
 
 void XnuIntelFramebuffer::vblTimerFired(OSObject *owner, IOTimerEventSource *sender)
 {
@@ -617,12 +742,12 @@ void XnuIntelFramebuffer::vblTimerFired(OSObject *owner, IOTimerEventSource *sen
     self->handleVblTick(sender);
 }
 
-void XnuIntelFramebuffer::handleVblTick(IOTimerEventSource *sender)
+void XnuIntelFramebuffer::handleVblTick(IOTimerEventSource *)
 {
   if (fVblIntr.enabled && fVblIntr.proc)
     fVblIntr.proc(fVblIntr.target, fVblIntr.ref);
-  if (fVblIntr.enabled && sender)
-    sender->setTimeoutUS(fVblPeriodUs);
+  if (fVblIntr.enabled)
+    scheduleNextVbl(false);
 }
 
 const XnuDisplayMode *XnuIntelFramebuffer::findMode(IODisplayModeID displayMode) const
@@ -789,8 +914,11 @@ void XnuIntelFramebuffer::releaseSurfaceMaps()
   }
 }
 
-bool XnuIntelFramebuffer::presentIOSurface(IOSurface *surf, uint32_t surfID, bool forceLog)
+bool XnuIntelFramebuffer::presentIOSurface(IOSurface *surf, uint32_t surfID,
+                                           bool forceLog, bool *outDirect)
 {
+  if (outDirect)
+    *outDirect = false;
   if (!surf || !fConnected || !fWidth || !fHeight)
     return false;
   if (fDirectScanout && surfID != 0) {
@@ -809,6 +937,8 @@ bool XnuIntelFramebuffer::presentIOSurface(IOSurface *surf, uint32_t surfID, boo
         setProperty("XnuDirectFrames", fDirectFrames, 64);
         setProperty("XnuPipeFrames", fPipeFrames, 64);
       }
+      if (outDirect)
+        *outDirect = true;
       return true;
     }
   }
@@ -1045,11 +1175,19 @@ void XnuIntelFramebuffer::applyHostDisplay(const struct linux64_bus_display &d)
   if (gFbLock)
     IOLockLock(gFbLock);
 
+  uint32_t prevDirectMask = gDisplayDirectMask;
   fDirectScanout = wantDirect;
   if (wantDirect)
     gDisplayDirectMask |= (1U << fUnit);
   else
     gDisplayDirectMask &= ~(1U << fUnit);
+  bool directMaskChanged = (gDisplayDirectMask != prevDirectMask);
+
+  bool flipDone = (d.flip_seq != fHostFlipSeq);
+  if (flipDone) {
+    fHostFlipSeq = d.flip_seq;
+    __atomic_store_n(&fLastHostVblankAbs, mach_absolute_time(), __ATOMIC_RELAXED);
+  }
 
   if (d.generation != fHostDispGen) {
     fHostDispGen = d.generation;
@@ -1105,9 +1243,63 @@ void XnuIntelFramebuffer::applyHostDisplay(const struct linux64_bus_display &d)
   if (gFbLock)
     IOLockUnlock(gFbLock);
 
-  syncDisplayNubDirectProp();
+  if (directMaskChanged)
+    syncDisplayNubDirectProp();
+  if (flipDone)
+    notifyPipeFlipDone(fUnit);
   if (connProc)
     connProc(connTarget, connRef);
+}
+
+static bool ensureCursorShm()
+{
+  if (__atomic_load_n(&gCursorShmPtr, __ATOMIC_ACQUIRE) &&
+      __atomic_load_n(&gCursorShmRegistered, __ATOMIC_ACQUIRE))
+    return true;
+  if (!gFbLock)
+    gFbLock = IOLockAlloc();
+  if (!gFbLock)
+    return false;
+  IOLockLock(gFbLock);
+  if (!gCursorShmPtr) {
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) |
+            static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        kCursorShmBytes, 0ULL);
+    if (buf && buf->prepare() == kIOReturnSuccess) {
+      IOByteCount segLen = 0;
+      IOPhysicalAddress gpa = buf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+      uint8_t *ptr = static_cast<uint8_t *>(buf->getBytesNoCopy());
+      if (gpa && segLen >= kCursorShmBytes && ptr) {
+        memset(ptr, 0, kCursorShmBytes);
+        for (uint32_t u = 0; u < kMaxDisplays; u++) {
+          auto *hdr = reinterpret_cast<XnuCursorUnitHdr *>(ptr + u * sizeof(XnuCursorUnitHdr));
+          hdr->magic = kCursorShmMagic;
+          hdr->version = kCursorShmVersion;
+        }
+        gCursorShmBuf = buf;
+        __atomic_store_n(&gCursorShmPtr, ptr, __ATOMIC_RELEASE);
+      } else {
+        buf->complete();
+        buf->release();
+      }
+    } else if (buf) {
+      buf->release();
+    }
+  }
+  if (gCursorShmPtr && !gCursorShmRegistered) {
+    IOByteCount segLen = 0;
+    IOPhysicalAddress gpa = gCursorShmBuf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    if (gpa && segLen >= kCursorShmBytes &&
+        linux64_shm_register(LINUX64_SHM_CURSOR, gpa, kCursorShmBytes,
+                             kCursorShmMagic, kMaxDisplays) == 0) {
+      __atomic_store_n(&gCursorShmRegistered, true, __ATOMIC_RELEASE);
+    }
+  }
+  bool ok = (gCursorShmPtr != nullptr && gCursorShmRegistered);
+  IOLockUnlock(gFbLock);
+  return ok;
 }
 
 IOReturn XnuIntelFramebuffer::enableController()
@@ -1155,13 +1347,7 @@ IOReturn XnuIntelFramebuffer::enableController()
       fConnected = false;
     }
     rebuildEdidAndModes();
-    if (!fVblTimer) {
-      if (IOWorkLoop *wl = getWorkLoop()) {
-        fVblTimer = IOTimerEventSource::timerEventSource(this, vblTimerFired);
-        if (fVblTimer)
-          wl->addEventSource(fVblTimer);
-      }
-    }
+    (void)ensureCursorShm();
     if (fConnected) {
       notifyHostFramebuffer(fUnit, fWidth, fHeight, fRowBytes);
       IOLog("XnuFramebuffer[%u]: secondary display ready (%ux%u@%uHz, dmabuf=%d)\n",
@@ -1261,14 +1447,7 @@ IOReturn XnuIntelFramebuffer::enableController()
     }
   }
 
-  if (!fVblTimer) {
-    if (IOWorkLoop *wl = getWorkLoop()) {
-      fVblTimer = IOTimerEventSource::timerEventSource(this, vblTimerFired);
-      if (fVblTimer)
-        wl->addEventSource(fVblTimer);
-    }
-  }
-
+  (void)ensureCursorShm();
   notifyHostFramebuffer(0, fWidth, fHeight, fRowBytes);
   IOLog("XnuFramebuffer[0]: %ux%u@%uHz (hidpi=%d, dmabuf=%d, mm=%ux%u, modes=%u, %u bpr, %llu bytes) at GPA 0x%llx\n",
         static_cast<unsigned>(fWidth), static_cast<unsigned>(fHeight),
@@ -1292,23 +1471,26 @@ void XnuIntelFramebuffer::stop(IOService *provider)
   } else {
     releaseSurfaceMaps();
   }
-  if (fVblTimer) {
-    fVblTimer->cancelTimeout();
-    if (IOWorkLoop *wl = getWorkLoop())
-      wl->removeEventSource(fVblTimer);
-    fVblTimer->release();
-    fVblTimer = nullptr;
-  }
+  teardownVblTimer();
   fVblIntr.enabled = false;
   fVblIntr.proc = nullptr;
   if (fUnit > 0)
     releaseSecondaryVram();
+  if (fCursorConvBuf) {
+    IOFreeData(fCursorConvBuf, kCursorPlaneBytes);
+    fCursorConvBuf = nullptr;
+  }
   super::stop(provider);
 }
 
 void XnuIntelFramebuffer::free()
 {
   releaseSurfaceMaps();
+  teardownVblTimer();
+  if (fCursorConvBuf) {
+    IOFreeData(fCursorConvBuf, kCursorPlaneBytes);
+    fCursorConvBuf = nullptr;
+  }
   if (fUnit > 0) {
     releaseSecondaryVram();
   } else {
@@ -1496,6 +1678,8 @@ IOReturn XnuIntelFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID displa
   dt.verticalSyncOffset = 3;
   dt.verticalSyncPulseWidth = 6;
   dt.pixelClock = static_cast<UInt64>(m->width + 160) * (m->height + 30) * m->refreshHz;
+  dt.minPixelClock = dt.pixelClock;
+  dt.maxPixelClock = dt.pixelClock;
   dt.horizontalSyncConfig = 1;
   dt.verticalSyncConfig = 1;
   return kIOReturnSuccess;
@@ -1519,7 +1703,7 @@ IOReturn XnuIntelFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value)
     return kIOReturnBadArgument;
   switch (attribute) {
   case kIOHardwareCursorAttribute:
-    *value = 0;
+    *value = ensureCursorShm() ? 1 : 0;
     return kIOReturnSuccess;
   case kIOPowerAttribute:
     *value = fPowerState;
@@ -1628,8 +1812,7 @@ IOReturn XnuIntelFramebuffer::registerForInterruptType(IOSelect interruptType,
   if (interruptType == kIOFBVBLInterruptType) {
     fVblIntr = {interruptType, proc, target, ref, true};
     *interruptRef = &fVblIntr;
-    if (fVblTimer)
-      fVblTimer->setTimeoutUS(fVblPeriodUs);
+    scheduleNextVbl(true);
     return kIOReturnSuccess;
   }
   if (interruptType == kIOFBConnectInterruptType) {
@@ -1645,6 +1828,7 @@ IOReturn XnuIntelFramebuffer::unregisterInterrupt(void *interruptRef)
   if (interruptRef == &fVblIntr) {
     fVblIntr.enabled = false;
     fVblIntr.proc = nullptr;
+    fNextVblAbs = 0;
     if (fVblTimer)
       fVblTimer->cancelTimeout();
     return kIOReturnSuccess;
@@ -1661,10 +1845,11 @@ IOReturn XnuIntelFramebuffer::setInterruptState(void *interruptRef, UInt32 state
 {
   if (interruptRef == &fVblIntr) {
     fVblIntr.enabled = (state != 0);
-    if (fVblTimer) {
-      if (fVblIntr.enabled)
-        fVblTimer->setTimeoutUS(fVblPeriodUs);
-      else
+    if (fVblIntr.enabled) {
+      scheduleNextVbl(true);
+    } else {
+      fNextVblAbs = 0;
+      if (fVblTimer)
         fVblTimer->cancelTimeout();
     }
     return kIOReturnSuccess;
@@ -1674,6 +1859,102 @@ IOReturn XnuIntelFramebuffer::setInterruptState(void *interruptRef, UInt32 state
     return kIOReturnSuccess;
   }
   return kIOReturnBadArgument;
+}
+
+IOReturn XnuIntelFramebuffer::setCursorImage(void *cursorImage)
+{
+  // IOFramebuffer::_setCursorImage(frame) passes (void *)(uintptr_t)frame (nullptr for frame 0).
+  if (fUnit >= kMaxDisplays || !ensureCursorShm())
+    return kIOReturnUnsupported;
+  if (!fCursorConvBuf) {
+    fCursorConvBuf = static_cast<uint8_t *>(IOMallocData(kCursorPlaneBytes));
+    if (!fCursorConvBuf)
+      return kIOReturnNoMemory;
+  }
+  memset(fCursorConvBuf, 0, kCursorPlaneBytes);
+
+  IOHardwareCursorDescriptor desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
+  desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
+  desc.width = kCursorMaxDim;
+  desc.height = kCursorMaxDim;
+  desc.bitDepth = kIO32ARGBPixelFormat;
+  desc.supportedSpecialEncodings = kInvertingEncodedPixel;
+  desc.specialEncodings[kInvertingEncoding] = 0xff000000U;
+
+  IOHardwareCursorInfo info;
+  memset(&info, 0, sizeof(info));
+  info.majorVersion = kHardwareCursorInfoMajorVersion;
+  info.minorVersion = kHardwareCursorInfoMinorVersion;
+  info.hardwareCursorData = fCursorConvBuf;
+
+  if (!convertCursorImage(cursorImage, &desc, &info))
+    return kIOReturnUnsupported;
+
+  uint32_t cw = info.cursorWidth <= kCursorMaxDim ? info.cursorWidth : kCursorMaxDim;
+  uint32_t ch = info.cursorHeight <= kCursorMaxDim ? info.cursorHeight : kCursorMaxDim;
+
+  uint8_t *base = __atomic_load_n(&gCursorShmPtr, __ATOMIC_ACQUIRE);
+  if (!base)
+    return kIOReturnNotReady;
+  auto *hdr = reinterpret_cast<XnuCursorUnitHdr *>(base + fUnit * sizeof(XnuCursorUnitHdr));
+  auto *dst = reinterpret_cast<uint32_t *>(base + kCursorHdrPageSize + fUnit * kCursorPlaneBytes);
+  const auto *src = reinterpret_cast<const uint32_t *>(fCursorConvBuf);
+
+  uint32_t seq = __atomic_load_n(&hdr->img_seq, __ATOMIC_RELAXED);
+  if (seq & 1U)
+    seq++;
+  __atomic_store_n(&hdr->img_seq, seq + 1U, __ATOMIC_RELEASE);
+
+  // convertCursorImage emits unpremultiplied 0xAARRGGBB; DRM AR24 cursor scanout expects premultiplied alpha.
+  memset(dst, 0, kCursorPlaneBytes);
+  for (uint32_t y = 0; y < ch; y++) {
+    const uint32_t *srow = src + static_cast<size_t>(y) * info.cursorWidth;
+    uint32_t *drow = dst + static_cast<size_t>(y) * kCursorMaxDim;
+    for (uint32_t x = 0; x < cw; x++) {
+      uint32_t p = srow[x];
+      uint32_t a = p >> 24;
+      if (a == 0U) {
+        drow[x] = 0U;
+      } else if (a == 255U) {
+        drow[x] = p;
+      } else {
+        uint32_t r = (((p >> 16) & 0xffU) * a + 127U) / 255U;
+        uint32_t g = (((p >> 8) & 0xffU) * a + 127U) / 255U;
+        uint32_t b = ((p & 0xffU) * a + 127U) / 255U;
+        drow[x] = (a << 24) | (r << 16) | (g << 8) | b;
+      }
+    }
+  }
+
+  hdr->width = cw;
+  hdr->height = ch;
+  hdr->hot_x = info.cursorHotSpotX;
+  hdr->hot_y = info.cursorHotSpotY;
+  hdr->fb_width = fWidth;
+  hdr->fb_height = fHeight;
+  __atomic_store_n(&hdr->img_seq, seq + 2U, __ATOMIC_RELEASE);
+  linux64_shm_notify(LINUX64_SHM_CURSOR, fUnit, 1ULL);
+  return kIOReturnSuccess;
+}
+
+IOReturn XnuIntelFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
+{
+  if (fUnit >= kMaxDisplays)
+    return kIOReturnBadArgument;
+  uint8_t *base = __atomic_load_n(&gCursorShmPtr, __ATOMIC_ACQUIRE);
+  if (!base)
+    return kIOReturnNotReady;
+  auto *hdr = reinterpret_cast<XnuCursorUnitHdr *>(base + fUnit * sizeof(XnuCursorUnitHdr));
+  hdr->x = x;
+  hdr->y = y;
+  hdr->visible = visible ? 1U : 0U;
+  hdr->fb_width = fWidth;
+  hdr->fb_height = fHeight;
+  __atomic_add_fetch(&hdr->pos_seq, 1U, __ATOMIC_RELEASE);
+  linux64_shm_notify(LINUX64_SHM_CURSOR, fUnit, 0ULL);
+  return kIOReturnSuccess;
 }
 
 // ---------------------------------------------------------------------------
@@ -1930,7 +2211,8 @@ IOReturn XnuAGDC::vendor_doDeviceAttribute(
     uint32_t queryType = *reinterpret_cast<const uint32_t *>(in + 0x04);
     if (pipeIdx >= kMaxDisplays)
       return kIOReturnBadArgument;
-    if (queryType != 0x01 && queryType != 0x02 && queryType != 0x04 && queryType != 0x10)
+    if (queryType != 0x01 && queryType != 0x02 && queryType != 0x04 &&
+        queryType != 0x10 && queryType != 0x8000)
       return kIOReturnUnsupported;
     memset(out, 0, 0x196c);
     *reinterpret_cast<uint32_t *>(out + 0x00) = pipeIdx;
@@ -1947,6 +2229,12 @@ IOReturn XnuAGDC::vendor_doDeviceAttribute(
       putU32(elem0 + 0x04, 0x1U);         // plane type: RGB
       putU64(elem0 + 0x1c, 1ULL);         // 1 pixel format group
       putU32(elem0 + 0x34, 0x00010001U);  // BGRA + BGRX
+    } else if (queryType == 0x8000) {
+      // Hardware cursor capability on this display pipe (256x256 ARGB8888).
+      // Bit 7 (0x80) signals CursorBlendIsPostSpatialScaler, which defers show_cursor.
+      putU32(elem0 + 0x00, 0x05U);
+      putU32(elem0 + 0x14, kCursorMaxDim);
+      putU32(elem0 + 0x18, kCursorMaxDim);
     } else if (queryType == 0x01) {
       // CSC (color space conversion matrix) on plane 0.
       putU32(elem0 + 0x00, 0x5U);         // flags: enabled (0x1) + supported/bypass (0x4)
@@ -1992,11 +2280,15 @@ class IOAccelDisplayPipeUserClient2 : public IOUserClient {
   task_t fTask = nullptr;
   IOWorkLoop *fWorkLoop = nullptr;
   IOTimerEventSource *fVblTimer = nullptr;
+  IOTimerEventSource *fTxWatchdog = nullptr;
   IOLock *fLock = nullptr;
   IOSurfaceRoot *fSurfaceRoot = nullptr;
   uint32_t fPipeIndex = 0;
+  bool fPipeBound = false;
   uint32_t fNextTxID = 0;
   uint64_t fClientFrames = 0;
+  uint64_t fLastVblNs = 0;
+  uint64_t fLastHostVblankNs = 0;
 
   bool fHasVblNotify = false;
   io_user_reference_t fVblAsyncRef[kOSAsyncRef64Count] = {};
@@ -2006,21 +2298,102 @@ class IOAccelDisplayPipeUserClient2 : public IOUserClient {
   bool fHasTxNotify = false;
   io_user_reference_t fTxAsyncRef[kOSAsyncRef64Count] = {};
 
+  bool fHasPendingTx = false;
+  uint64_t fPendingTxToken = 0;
+  uint32_t fPendingTxID = 0;
+
   static void vblTimerFired(OSObject *owner, IOTimerEventSource *sender);
+  static void txWatchdogFired(OSObject *owner, IOTimerEventSource *sender);
   void handleVblTimer();
+  void completePendingTx();
+  void sendTxComplete(uint64_t cbToken, uint32_t txID);
+  uint32_t currentVblPeriodUs() const;
+  void registerForPipe(uint32_t pipeIdx);
+  void unregisterFromPipes();
   IOSurfaceRoot *getSurfaceRoot();
 
 public:
+  uint32_t pipeIndex() const { return fPipeIndex; }
+  bool pipeBound() const { return fPipeBound; }
   bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
   bool start(IOService *provider) override;
   IOReturn clientClose() override;
   void free() override;
+  void onHostFlipDone();
   IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
                           IOExternalMethodDispatch *dispatch, OSObject *target,
                           void *reference) override;
 };
 
 OSDefineMetaClassAndStructors(IOAccelDisplayPipeUserClient2, IOUserClient)
+
+static void notifyPipeFlipDone(uint32_t unit)
+{
+  if (unit >= kMaxDisplays || !gFbLock)
+    return;
+  IOAccelDisplayPipeUserClient2 *targets[kMaxPipeClients] = {};
+  uint32_t n = 0;
+  IOLockLock(gFbLock);
+  for (uint32_t i = 0; i < kMaxPipeClients; i++) {
+    IOAccelDisplayPipeUserClient2 *c = gPipeClients[i];
+    if (c && c->pipeBound() && c->pipeIndex() == unit) {
+      c->retain();
+      targets[n++] = c;
+    }
+  }
+  IOLockUnlock(gFbLock);
+  for (uint32_t i = 0; i < n; i++) {
+    targets[i]->onHostFlipDone();
+    targets[i]->release();
+  }
+}
+
+void IOAccelDisplayPipeUserClient2::registerForPipe(uint32_t pipeIdx)
+{
+  if (!gFbLock || pipeIdx >= kMaxDisplays)
+    return;
+  IOLockLock(gFbLock);
+  fPipeIndex = pipeIdx;
+  fPipeBound = true;
+  bool present = false;
+  int32_t freeSlot = -1;
+  for (uint32_t i = 0; i < kMaxPipeClients; i++) {
+    if (gPipeClients[i] == this) {
+      present = true;
+      break;
+    }
+    if (!gPipeClients[i] && freeSlot < 0)
+      freeSlot = static_cast<int32_t>(i);
+  }
+  if (!present && freeSlot >= 0)
+    gPipeClients[freeSlot] = this;
+  IOLockUnlock(gFbLock);
+}
+
+void IOAccelDisplayPipeUserClient2::unregisterFromPipes()
+{
+  if (!gFbLock)
+    return;
+  IOLockLock(gFbLock);
+  fPipeBound = false;
+  for (uint32_t i = 0; i < kMaxPipeClients; i++) {
+    if (gPipeClients[i] == this)
+      gPipeClients[i] = nullptr;
+  }
+  IOLockUnlock(gFbLock);
+}
+
+uint32_t IOAccelDisplayPipeUserClient2::currentVblPeriodUs() const
+{
+  uint32_t periodUs = 16667;
+  if (gFbLock) {
+    IOLockLock(gFbLock);
+    if (fPipeIndex < kMaxDisplays && gXnuFramebuffers[fPipeIndex])
+      periodUs = gXnuFramebuffers[fPipeIndex]->vblPeriodUs();
+    IOLockUnlock(gFbLock);
+  }
+  return periodUs ? periodUs : 16667;
+}
 
 bool IOAccelDisplayPipeUserClient2::initWithTask(task_t owningTask, void *securityID, UInt32 type)
 {
@@ -2040,18 +2413,25 @@ bool IOAccelDisplayPipeUserClient2::start(IOService *provider)
     fVblTimer = IOTimerEventSource::timerEventSource(this, vblTimerFired);
     if (fVblTimer)
       fWorkLoop->addEventSource(fVblTimer);
+    fTxWatchdog = IOTimerEventSource::timerEventSource(this, txWatchdogFired);
+    if (fTxWatchdog)
+      fWorkLoop->addEventSource(fTxWatchdog);
   }
   return true;
 }
 
 IOReturn IOAccelDisplayPipeUserClient2::clientClose()
 {
+  unregisterFromPipes();
   if (fVblTimer)
     fVblTimer->cancelTimeout();
+  if (fTxWatchdog)
+    fTxWatchdog->cancelTimeout();
   if (fLock) {
     IOLockLock(fLock);
     fHasVblNotify = false;
     fHasTxNotify = false;
+    fHasPendingTx = false;
     IOLockUnlock(fLock);
   }
   if (gFbLock) {
@@ -2066,6 +2446,14 @@ IOReturn IOAccelDisplayPipeUserClient2::clientClose()
 
 void IOAccelDisplayPipeUserClient2::free()
 {
+  unregisterFromPipes();
+  if (fTxWatchdog) {
+    fTxWatchdog->cancelTimeout();
+    if (fWorkLoop)
+      fWorkLoop->removeEventSource(fTxWatchdog);
+    fTxWatchdog->release();
+    fTxWatchdog = nullptr;
+  }
   if (fVblTimer) {
     fVblTimer->cancelTimeout();
     if (fWorkLoop)
@@ -2114,11 +2502,91 @@ void IOAccelDisplayPipeUserClient2::vblTimerFired(OSObject *owner, IOTimerEventS
     self->handleVblTimer();
 }
 
+void IOAccelDisplayPipeUserClient2::txWatchdogFired(OSObject *owner, IOTimerEventSource *)
+{
+  if (auto *self = OSDynamicCast(IOAccelDisplayPipeUserClient2, owner))
+    self->completePendingTx();
+}
+
+void IOAccelDisplayPipeUserClient2::sendTxComplete(uint64_t cbToken, uint32_t txID)
+{
+  if (cbToken == 0 || !fLock)
+    return;
+  io_user_reference_t txRef[kOSAsyncRef64Count] = {};
+  bool hasTx = false;
+  IOLockLock(fLock);
+  if (fHasTxNotify) {
+    memcpy(txRef, fTxAsyncRef, sizeof(txRef));
+    hasTx = true;
+  }
+  IOLockUnlock(fLock);
+  if (hasTx) {
+    uint64_t now = mach_absolute_time();
+    io_user_reference_t doneArgs[11] = {};
+    doneArgs[0] = cbToken;
+    doneArgs[1] = static_cast<uint64_t>(txID) << 32;  // low32 = status (0), high32 = txID
+    doneArgs[2] = now;
+    doneArgs[3] = now;
+    doneArgs[8] = 1;  // completed
+    sendAsyncResult64(txRef, kIOReturnSuccess, doneArgs, 11);
+  }
+}
+
+void IOAccelDisplayPipeUserClient2::completePendingTx()
+{
+  if (!fLock)
+    return;
+  uint64_t tok = 0;
+  uint32_t txID = 0;
+  bool fire = false;
+  IOLockLock(fLock);
+  if (fHasPendingTx) {
+    tok = fPendingTxToken;
+    txID = fPendingTxID;
+    fHasPendingTx = false;
+    fPendingTxToken = 0;
+    fPendingTxID = 0;
+    fire = true;
+  }
+  IOLockUnlock(fLock);
+  if (fire) {
+    if (fTxWatchdog)
+      fTxWatchdog->cancelTimeout();
+    sendTxComplete(tok, txID);
+  }
+}
+
+void IOAccelDisplayPipeUserClient2::onHostFlipDone()
+{
+  uint64_t nowNs = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+  uint32_t periodUs = currentVblPeriodUs();
+  uint64_t periodNs = static_cast<uint64_t>(periodUs) * 1000ULL;
+
+  bool shouldFireVbl = false;
+  if (fLock) {
+    IOLockLock(fLock);
+    fLastHostVblankNs = nowNs;
+    if (fHasVblNotify && (fLastVblNs == 0 || nowNs >= fLastVblNs + (periodNs / 2ULL)))
+      shouldFireVbl = true;
+    IOLockUnlock(fLock);
+  }
+
+  completePendingTx();
+  if (shouldFireVbl) {
+    if (fVblTimer)
+      fVblTimer->cancelTimeout();
+    handleVblTimer();
+  }
+}
+
 void IOAccelDisplayPipeUserClient2::handleVblTimer()
 {
   io_user_reference_t ref[kOSAsyncRef64Count] = {};
   uint64_t r0 = 0, r1 = 0;
   bool fire = false;
+  uint64_t nowNs = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
   if (fLock) {
     IOLockLock(fLock);
     if (fHasVblNotify) {
@@ -2126,21 +2594,14 @@ void IOAccelDisplayPipeUserClient2::handleVblTimer()
       r0 = fVblRefcon0;
       r1 = fVblRefcon1;
       fHasVblNotify = false;
+      fLastVblNs = nowNs;
       fire = true;
     }
     IOLockUnlock(fLock);
   }
   if (!fire)
     return;
-  uint32_t periodUs = 16667;
-  if (gFbLock) {
-    IOLockLock(gFbLock);
-    if (fPipeIndex < kMaxDisplays && gXnuFramebuffers[fPipeIndex])
-      periodUs = gXnuFramebuffers[fPipeIndex]->vblPeriodUs();
-    IOLockUnlock(gFbLock);
-  }
-  uint64_t nowNs = 0;
-  absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+  uint32_t periodUs = currentVblPeriodUs();
   uint64_t nextNs = nowNs + static_cast<uint64_t>(periodUs) * 1000ULL;
   io_user_reference_t asyncArgs[6] = {
       r1,
@@ -2176,7 +2637,7 @@ IOReturn IOAccelDisplayPipeUserClient2::externalMethod(
     }
     if (!exists)
       return kIOReturnBadArgument;
-    fPipeIndex = pipeIdx;
+    registerForPipe(pipeIdx);
     args->scalarOutput[0] = pipeIdx + 1U;
     return kIOReturnSuccess;
   }
@@ -2250,16 +2711,24 @@ IOReturn IOAccelDisplayPipeUserClient2::externalMethod(
       fVblRefcon0 = r0;
       fVblRefcon1 = r1;
       fHasVblNotify = true;
+      uint64_t anchorNs = fLastHostVblankNs ? fLastHostVblankNs : fLastVblNs;
       IOLockUnlock(fLock);
       if (fVblTimer) {
-        uint32_t periodUs = 16667;
-        if (gFbLock) {
-          IOLockLock(gFbLock);
-          if (fPipeIndex < kMaxDisplays && gXnuFramebuffers[fPipeIndex])
-            periodUs = gXnuFramebuffers[fPipeIndex]->vblPeriodUs();
-          IOLockUnlock(gFbLock);
+        uint32_t periodUs = currentVblPeriodUs();
+        uint64_t periodNs = static_cast<uint64_t>(periodUs) * 1000ULL;
+        uint32_t waitUs = periodUs;
+        if (anchorNs != 0 && periodNs > 0) {
+          uint64_t nowNs = 0;
+          absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+          if (nowNs >= anchorNs) {
+            uint64_t rem = (nowNs - anchorNs) % periodNs;
+            uint64_t leftNs = periodNs - rem;
+            if (leftNs < 1000000ULL)
+              leftNs += periodNs;
+            waitUs = static_cast<uint32_t>(leftNs / 1000ULL);
+          }
         }
-        fVblTimer->setTimeoutUS(periodUs);
+        fVblTimer->setTimeoutUS(waitUs);
       }
     } else {
       memcpy(fTxAsyncRef, args->asyncReference, sizeof(fTxAsyncRef));
@@ -2287,11 +2756,26 @@ IOReturn IOAccelDisplayPipeUserClient2::externalMethod(
   case 8: {  // transactionEnd(struct[0x118])
     if (!args->structureInput || args->structureInputSize < 0x118)
       return kIOReturnBadArgument;
+    if (!fPipeBound)
+      registerForPipe(fPipeIndex);
     const uint8_t *in = static_cast<const uint8_t *>(args->structureInput);
     uint64_t dirtyBits = *reinterpret_cast<const uint64_t *>(in + 0x00);
     uint32_t txID = *reinterpret_cast<const uint32_t *>(in + 0x10);
     uint64_t cbToken = *reinterpret_cast<const uint64_t *>(in + 0x100);
 
+    bool armedPending = false;
+    if (cbToken != 0 && (dirtyBits & 1ULL) && fTxWatchdog && fLock) {
+      // Arm pending completion BEFORE waking host DRM so a fast flip/modeset cannot race ahead of it.
+      completePendingTx();
+      IOLockLock(fLock);
+      fHasPendingTx = true;
+      fPendingTxToken = cbToken;
+      fPendingTxID = txID;
+      IOLockUnlock(fLock);
+      armedPending = true;
+    }
+
+    bool usedDirect = false;
     if (dirtyBits & 1ULL) {
       uint32_t planeType = *reinterpret_cast<const uint32_t *>(in + 0x18);
       uint32_t surfID = *reinterpret_cast<const uint32_t *>(in + 0x20);
@@ -2302,7 +2786,8 @@ IOReturn IOAccelDisplayPipeUserClient2::externalMethod(
             if (gFbLock) {
               IOLockLock(gFbLock);
               if (fPipeIndex < kMaxDisplays && gXnuFramebuffers[fPipeIndex])
-                gXnuFramebuffers[fPipeIndex]->presentIOSurface(surf, surfID, fClientFrames == 0);
+                gXnuFramebuffers[fPipeIndex]->presentIOSurface(surf, surfID, fClientFrames == 0,
+                                                               &usedDirect);
               IOLockUnlock(gFbLock);
             }
             fClientFrames++;
@@ -2313,23 +2798,18 @@ IOReturn IOAccelDisplayPipeUserClient2::externalMethod(
     }
 
     if (cbToken != 0) {
-      io_user_reference_t txRef[kOSAsyncRef64Count] = {};
-      bool hasTx = false;
-      IOLockLock(fLock);
-      if (fHasTxNotify) {
-        memcpy(txRef, fTxAsyncRef, sizeof(txRef));
-        hasTx = true;
-      }
-      IOLockUnlock(fLock);
-      if (hasTx) {
-        uint64_t now = mach_absolute_time();
-        io_user_reference_t doneArgs[11] = {};
-        doneArgs[0] = cbToken;
-        doneArgs[1] = static_cast<uint64_t>(txID) << 32;  // low32 = status (0), high32 = txID
-        doneArgs[2] = now;
-        doneArgs[3] = now;
-        doneArgs[8] = 1;  // completed
-        sendAsyncResult64(txRef, kIOReturnSuccess, doneArgs, 11);
+      if (armedPending && usedDirect) {
+        // Host DRM on_page_flip completes this at exact hardware VBlank; 35ms watchdog prevents hangs.
+        bool stillPending = false;
+        IOLockLock(fLock);
+        stillPending = fHasPendingTx;
+        IOLockUnlock(fLock);
+        if (stillPending)
+          fTxWatchdog->setTimeoutMS(35);
+      } else if (armedPending) {
+        completePendingTx();
+      } else {
+        sendTxComplete(cbToken, txID);
       }
     }
     return kIOReturnSuccess;

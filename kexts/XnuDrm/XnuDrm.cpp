@@ -14,18 +14,27 @@
 //   0 call(in_ptr, in_len, out_ptr, out_max) -> reply_len   a message for xnudrmd (xnudrm_proto.h), client id filled in
 //   1 map(gem_handle, size) -> (user address, map id)        XNUDRM_MAP, then the pages mapped into the task
 //   2 unmap(map id)
+//   3 setCaps(blob)                                          caches GPU capabilities on the accelerator service
+//   4 waitReadable(seen_seq) -> ready_seq                    sleeps until host signals unread GPU reply bytes
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/thread.h>
 #include <mach/kmod.h>
 #include <sys/errno.h>
 #include <libkern/copyio.h>
 #include <sys/kauth.h>
+#include <linux64/linux64_abi.h>
 #include "../../gpu/xnu-drm/xnudrm_proto.h"
 
-extern "C" long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
+extern "C" {
+typedef void (*linux64_event_handler_t)(unsigned int events, void *arg);
+long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
+long linux64_bus_op(struct linux64_bus_req *q);
+int linux64_event_register(unsigned int bit, linux64_event_handler_t handler, void *arg);
+}
 
 static IOLock *gCallLock;	// one host call at a time (the bounce buffers are shared)
 static uint8_t *gIn, *gOut;	// XNUDRM_MAX_MSG + header each
@@ -51,15 +60,20 @@ class AGXDeviceUserClient : public IOUserClient {
 	struct Slot { uint64_t id; IOMemoryMap *map; IOMemoryDescriptor *md; };
 	Slot *fSlots = nullptr;
 	unsigned fNSlots = 0;
+	IOLock *fWaitLock = nullptr;
+	uint64_t fReadySeq = 0;
+	bool fClosing = false;
 	long simple(uint32_t op, uint64_t a0, uint64_t a1, xnudrm_hdr *reply);
 	IOReturn doCall(IOExternalMethodArguments *a);
 	IOReturn doMap(IOExternalMethodArguments *a);
 	IOReturn doUnmap(IOExternalMethodArguments *a);
 	IOReturn doSetCaps(IOExternalMethodArguments *a);
+	IOReturn doWaitReadable(IOExternalMethodArguments *a);
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
 	IOReturn clientClose() override;
 	void free() override;
+	void readyEvent();
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *dispatch,
 	    OSObject *target, void *reference) override;
 };
@@ -67,13 +81,54 @@ public:
 OSDefineMetaClassAndStructors(XnuDrm, IOService)
 OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient)
 
+static IOLock *gTableLock;
+static AGXDeviceUserClient *gByClient[LINUX64_BUS_GPU_CLIENTS];
+static bool gEventRegistered;
+
+static void gpuReadyEvent(unsigned int, void *)
+{
+	uint32_t ready[LINUX64_BUS_GPU_CLIENTS / 32U];
+	memset(ready, 0, sizeof(ready));
+	struct linux64_bus_req q = {};
+	q.op = LINUX64_BUS_OP_GPU_TAKE_READY;
+	q.buf = ready;
+	q.len = sizeof(ready);
+	long r = linux64_bus_op(&q);
+	if (r != 0) {
+		IOLog("XnuDrm: GPU_TAKE_READY failed (%ld)\n", r);
+		return;
+	}
+	if (!gTableLock) return;
+	IOLockLock(gTableLock);
+	for (uint32_t w = 0; w < LINUX64_BUS_GPU_CLIENTS / 32U; w++) {
+		uint32_t bits = ready[w];
+		while (bits) {
+			uint32_t b = (uint32_t)__builtin_ctz(bits);
+			bits &= bits - 1U;
+			uint32_t cid = (w << 5) | b;
+			if (AGXDeviceUserClient *uc = gByClient[cid]) uc->readyEvent();
+		}
+	}
+	IOLockUnlock(gTableLock);
+}
+
 static bool bridgeInit()
 {
-	if (gCallLock) return true;
-	gIn = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
-	gOut = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
-	gCallLock = gIn && gOut ? IOLockAlloc() : nullptr;
-	return gCallLock != nullptr;
+	if (gCallLock && gTableLock && gEventRegistered) return true;
+	if (!gIn) gIn = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
+	if (!gOut) gOut = (uint8_t *)IOMallocData(sizeof(xnudrm_hdr) + XNUDRM_MAX_MSG);
+	if (!gCallLock && gIn && gOut) gCallLock = IOLockAlloc();
+	if (!gTableLock) gTableLock = IOLockAlloc();
+	if (!gCallLock || !gTableLock) return false;
+	if (!gEventRegistered) {
+		int er = linux64_event_register(LINUX64_EVENT_BIT_GPU, gpuReadyEvent, nullptr);
+		if (er != 0) {
+			IOLog("XnuDrm: linux64_event_register(GPU) failed (%d)\n", er);
+			return false;
+		}
+		gEventRegistered = true;
+	}
+	return true;
 }
 
 bool XnuDrm::start(IOService *provider)
@@ -92,6 +147,8 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
 	if (type != XNUDRM_CONNECT_TYPE) return false;
 	if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
 	if (!bridgeInit()) return false;	// opened on the accelerator before XnuDrm started
+	fWaitLock = IOLockAlloc();
+	if (!fWaitLock) return false;
 	fTask = owningTask;
 	xnudrm_hdr r;
 	long n = simple(XNUDRM_OPEN, XNUDRM_VERSION, 0, &r);
@@ -100,6 +157,11 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
 		return false;
 	}
 	fClient = r.client;
+	if (fClient > 0 && fClient < LINUX64_BUS_GPU_CLIENTS) {
+		IOLockLock(gTableLock);
+		gByClient[fClient] = this;
+		IOLockUnlock(gTableLock);
+	}
 	return true;
 }
 
@@ -246,6 +308,34 @@ IOReturn AGXDeviceUserClient::doSetCaps(IOExternalMethodArguments *a)
 	return ret;
 }
 
+void AGXDeviceUserClient::readyEvent()
+{
+	if (!fWaitLock) return;
+	IOLockLock(fWaitLock);
+	fReadySeq++;
+	IOLockWakeup(fWaitLock, &fReadySeq, false);
+	IOLockUnlock(fWaitLock);
+}
+
+IOReturn AGXDeviceUserClient::doWaitReadable(IOExternalMethodArguments *a)
+{
+	if (!fWaitLock) return kIOReturnNotOpen;
+	uint64_t seen = a->scalarInput[0];
+	IOReturn ret = kIOReturnSuccess;
+	IOLockLock(fWaitLock);
+	while (fReadySeq == seen && !fClosing) {
+		int wr = IOLockSleep(fWaitLock, &fReadySeq, THREAD_INTERRUPTIBLE);
+		if (wr == THREAD_INTERRUPTED) {
+			ret = kIOReturnAborted;
+			break;
+		}
+	}
+	if (ret == kIOReturnSuccess && fClosing) ret = kIOReturnNotOpen;
+	a->scalarOutput[0] = fReadySeq;
+	IOLockUnlock(fWaitLock);
+	return ret;
+}
+
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
     OSObject *, void *)
 {
@@ -254,12 +344,24 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
 	case 1: if (a->scalarInputCount != 2 || a->scalarOutputCount != 2) return kIOReturnBadArgument; return doMap(a);
 	case 2: if (a->scalarInputCount != 1) return kIOReturnBadArgument; return doUnmap(a);
 	case 3: return doSetCaps(a);
+	case 4: if (a->scalarInputCount != 1 || a->scalarOutputCount != 1) return kIOReturnBadArgument; return doWaitReadable(a);
 	}
 	return kIOReturnUnsupported;
 }
 
 IOReturn AGXDeviceUserClient::clientClose()
 {
+	if (gTableLock && fClient > 0 && fClient < LINUX64_BUS_GPU_CLIENTS) {
+		IOLockLock(gTableLock);
+		if (gByClient[fClient] == this) gByClient[fClient] = nullptr;
+		IOLockUnlock(gTableLock);
+	}
+	if (fWaitLock) {
+		IOLockLock(fWaitLock);
+		fClosing = true;
+		IOLockWakeup(fWaitLock, &fReadySeq, false);
+		IOLockUnlock(fWaitLock);
+	}
 	for (unsigned i = 0; i < fNSlots; i++) {
 		if (fSlots[i].map) { fSlots[i].map->release(); fSlots[i].md->release(); fSlots[i] = (Slot){}; }
 	}
@@ -274,6 +376,15 @@ IOReturn AGXDeviceUserClient::clientClose()
 
 void AGXDeviceUserClient::free()
 {
+	if (gTableLock && fClient > 0 && fClient < LINUX64_BUS_GPU_CLIENTS) {
+		IOLockLock(gTableLock);
+		if (gByClient[fClient] == this) gByClient[fClient] = nullptr;
+		IOLockUnlock(gTableLock);
+	}
+	if (fWaitLock) {
+		IOLockFree(fWaitLock);
+		fWaitLock = nullptr;
+	}
 	if (fSlots) IOFreeData(fSlots, fNSlots * sizeof(Slot));
 	IOUserClient::free();
 }

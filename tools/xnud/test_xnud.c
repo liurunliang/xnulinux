@@ -28,6 +28,7 @@
 #include <drm/drm_mode.h>
 #include "../../fki-ko/fki_bus_uapi.h"
 #include "../hosted/xnu_audio_shm.h"
+#include "../hosted/xnu_cursor_shm.h"
 #include "dmabuf_proto.h"
 #include "xnud.h"
 
@@ -319,18 +320,34 @@ static void test_alsa_hotplug_selection(const char *tmp)
 	      strcmp(out, "plughw:0,0") == 0);
 }
 
-/* ---- 4. Non-blocking GPU async TX relay ---- */
+/* ---- 4. Non-blocking GPU async TX/RX relay ---- */
+static void test_gpu_ready_cb(void *ctx, uint32_t cid)
+{
+	int fd = *(int *)ctx;
+	ssize_t w = write(fd, &cid, sizeof(cid));
+	(void)w;
+}
+
+static bool test_wait_ready_cid(int rfd, uint32_t *out_cid)
+{
+	struct pollfd pfd = { .fd = rfd, .events = POLLIN };
+	if (poll(&pfd, 1, 5000) != 1 || !(pfd.revents & POLLIN))
+		return false;
+	return read(rfd, out_cid, sizeof(*out_cid)) == (ssize_t)sizeof(*out_cid);
+}
+
 static void test_gpu_async_tx_relay(void)
 {
-	printf("=== 4. Non-blocking GPU async TX relay ===\n");
-	int sv[2];
+	printf("=== 4. Non-blocking GPU async TX/RX relay ===\n");
+	int sv[2], rpipe[2];
 	assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0);
+	assert(pipe2(rpipe, O_NONBLOCK | O_CLOEXEC) == 0);
 	int small = 8192;
 	setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
 	setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
 
-	struct xnud_relay *r = xnud_relay_create();
-	CHECK("creates async TX relay", r != NULL);
+	struct xnud_relay *r = xnud_relay_create(test_gpu_ready_cb, &rpipe[1]);
+	CHECK("creates async TX/RX relay", r != NULL);
 	int cid = xnud_relay_add_client(r, sv[0]);
 	CHECK("registers client socket", cid > 0);
 
@@ -368,6 +385,37 @@ static void test_gpu_async_tx_relay(void)
 	CHECK("received full 2 MiB byte-for-byte intact", got == total && memcmp(tx, rx, total) == 0);
 	CHECK("TX queue drained to 0", xnud_relay_client_qlen(r, (uint32_t)cid) == 0);
 
+	/* Event-driven RX arming: empty recv arms, peer write fires ready once, re-arms cleanly. */
+	uint8_t rbuf[64];
+	size_t rlen = 99;
+	CHECK("empty recv returns 0 len and arms readiness",
+	      xnud_relay_recv(r, (uint32_t)cid, rbuf, sizeof(rbuf), &rlen) == 0 && rlen == 0);
+	const char msg1[] = "gpu-reply-1";
+	assert(send(sv[1], msg1, sizeof(msg1), 0) == (ssize_t)sizeof(msg1));
+	uint32_t ready_cid = 0;
+	CHECK("peer write fires ready callback with client id",
+	      test_wait_ready_cid(rpipe[0], &ready_cid) && ready_cid == (uint32_t)cid);
+	/* Armed bit must be one-shot: no duplicate notification pending. */
+	uint32_t dup_cid = 0;
+	CHECK("ready notification is one-shot (no duplicate before re-arm)",
+	      read(rpipe[0], &dup_cid, sizeof(dup_cid)) < 0 && errno == EAGAIN);
+	memset(rbuf, 0, sizeof(rbuf));
+	CHECK("recv after ready returns exact reply bytes",
+	      xnud_relay_recv(r, (uint32_t)cid, rbuf, sizeof(rbuf), &rlen) == 0 &&
+	      rlen == sizeof(msg1) && memcmp(rbuf, msg1, sizeof(msg1)) == 0);
+	/* Next empty recv re-arms and delivers again on a second peer write. */
+	CHECK("next empty recv re-arms readiness",
+	      xnud_relay_recv(r, (uint32_t)cid, rbuf, sizeof(rbuf), &rlen) == 0 && rlen == 0);
+	const char msg2[] = "gpu-reply-2";
+	assert(send(sv[1], msg2, sizeof(msg2), 0) == (ssize_t)sizeof(msg2));
+	ready_cid = 0;
+	CHECK("second peer write fires ready callback again",
+	      test_wait_ready_cid(rpipe[0], &ready_cid) && ready_cid == (uint32_t)cid);
+	memset(rbuf, 0, sizeof(rbuf));
+	CHECK("second recv returns exact reply bytes",
+	      xnud_relay_recv(r, (uint32_t)cid, rbuf, sizeof(rbuf), &rlen) == 0 &&
+	      rlen == sizeof(msg2) && memcmp(rbuf, msg2, sizeof(msg2)) == 0);
+
 	/* Peer disconnect must yield -EPIPE cleanly. */
 	close(sv[1]);
 	int epipe_rc = 0;
@@ -377,6 +425,8 @@ static void test_gpu_async_tx_relay(void)
 
 	CHECK("closes client cleanly", xnud_relay_close_client(r, (uint32_t)cid) == 0);
 	xnud_relay_destroy(r);
+	close(rpipe[0]);
+	close(rpipe[1]);
 	free(tx);
 	free(rx);
 }
@@ -521,15 +571,79 @@ static void test_drm_dmabuf_and_multidisplay(void)
 	CHECK("SOCK_SEQPACKET recvmsg restores exact message + SCM_RIGHTS fd",
 	      rn == (ssize_t)sizeof(rx) &&
 	      rx.magic == XM2V_DMABUF_MAGIC &&
+	      rx.version == XM2V_DMABUF_VERSION &&
 	      rx.surface_id == 0x42 &&
 	      rx.width == 1920 && rx.height == 1080 &&
 	      got_fd >= 0);
+
+	/* Verify v2 ping-pong reply fields (active_gen, pending_gen) over SOCK_SEQPACKET. */
+	struct xm2v_dmabuf_reply rep_tx = {
+		.magic = XM2V_DMABUF_MAGIC,
+		.status = 0,
+		.active_gen = 7,
+		.pending_gen = 8,
+	};
+	struct xm2v_dmabuf_reply rep_rx;
+	memset(&rep_rx, 0, sizeof(rep_rx));
+	CHECK("SOCK_SEQPACKET v2 reply carries active_gen and pending_gen",
+	      send(sv[1], &rep_tx, sizeof(rep_tx), 0) == (ssize_t)sizeof(rep_tx) &&
+	      recv(sv[0], &rep_rx, sizeof(rep_rx), 0) == (ssize_t)sizeof(rep_rx) &&
+	      rep_rx.magic == XM2V_DMABUF_MAGIC &&
+	      rep_rx.status == 0 &&
+	      rep_rx.active_gen == 7 &&
+	      rep_rx.pending_gen == 8);
 
 	if (got_fd >= 0) close(got_fd);
 	close(pfd[0]);
 	close(pfd[1]);
 	close(sv[0]);
 	close(sv[1]);
+
+	/* Verify hardware cursor SHM header parse, negative hotspot scaling, and premul blend. */
+	size_t cshm_sz = XNU_CURSOR_HEADER_SIZE +
+			 (size_t)FKI_BUS_UAPI_DISPLAYS * XNU_CURSOR_PLANE_BYTES;
+	uint8_t *cshm = calloc(1, cshm_sz);
+	assert(cshm != NULL);
+	struct xnu_cursor_unit_hdr *uh = (struct xnu_cursor_unit_hdr *)cshm;
+	uh->magic = XNU_CURSOR_SHM_MAGIC;
+	uh->version = XNU_CURSOR_SHM_VERSION;
+	uh->pos_seq = 5;
+	uh->img_seq = 2;
+	uh->x = -4;
+	uh->y = 100;
+	uh->visible = 1;
+	uh->width = 32;
+	uh->height = 32;
+	uh->fb_width = 1920;
+	uh->fb_height = 1080;
+
+	struct xnu_cursor_unit_hdr parsed;
+	int px = 0, py = 0;
+	CHECK("read_cursor_hdr parses unit 0 and preserves negative top-left coords",
+	      xnud_drm_read_cursor_hdr(cshm, cshm_sz, 0, 1920, 1080, &parsed, &px, &py) &&
+	      px == -4 && py == 100 && parsed.visible == 1 && parsed.img_seq == 2);
+	CHECK("read_cursor_hdr scales coordinates when fb_width differs from output",
+	      xnud_drm_read_cursor_hdr(cshm, cshm_sz, 0, 3840, 2160, &parsed, &px, &py) &&
+	      px == -8 && py == 200);
+	uh->magic = 0;
+	CHECK("read_cursor_hdr rejects invalid magic",
+	      !xnud_drm_read_cursor_hdr(cshm, cshm_sz, 0, 1920, 1080, &parsed, &px, &py));
+	free(cshm);
+
+	uint32_t *cur_plane = calloc((size_t)XNU_CURSOR_MAX_DIM * 2U, sizeof(uint32_t));
+	assert(cur_plane != NULL);
+	/* Premultiplied cursor pixels: opaque white at x=0, 50% semi-red at x=1, transparent at x=2 */
+	cur_plane[0] = 0xffffffffU;
+	cur_plane[1] = 0x80800000U;
+	cur_plane[2] = 0x00000000U;
+	uint8_t row[8 * 3];
+	memset(row, 100, sizeof(row));
+	/* Place cursor at x=-1, y=10 so col 0 is clipped offscreen, col 1 lands at x=0, col 2 at x=1 */
+	xnud_drm_blend_cursor_row(row, 8, 10, cur_plane, 3, 1, -1, 10);
+	CHECK("blend_cursor_row clips negative x and blends premultiplied alpha",
+	      row[0 * 3 + 0] > 160 && row[0 * 3 + 1] < 60 && row[0 * 3 + 2] < 60 &&
+	      row[1 * 3 + 0] == 100 && row[1 * 3 + 1] == 100 && row[1 * 3 + 2] == 100);
+	free(cur_plane);
 }
 
 /* ---- 7. Host Control Bridge (Wi-Fi parsers, ALSA list, telemetry, NDJSON RPC) ---- */

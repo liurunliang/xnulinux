@@ -58,3 +58,6 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - Mesa ANV's native `ShaderFloat16` path on Intel Gen9/Gen9.5 iGPUs (Skylake through Comet Lake, e.g. UHD 620) and
   pre-Mesa-26 ANV produces NaN/saturated pixel speckles in macOS 26 Tahoe Liquid Glass and IconServices shaders;
   `patches/metal2vulkan/0009` withholds `ShaderFloat16`/`ShaderFmaFloat16` there so `half` math lowers via `f32`.
+- Lowering `half` math via `f32` pushes macOS 26 WindowServer's large fragment shader slightly past ANV's 99,109
+  `COMPILED_STAGE_WEIGHT` (~100,408), dropping draws and re-running full compilation on every draw;
+  `patches/metal2vulkan/0010` raises the bound to 131,072 and caches permanent `Unsupported` variant refusals.

@@ -311,9 +311,10 @@ unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long 
 #define FKI_EVENT_NET      (1U << 20)
 #define FKI_EVENT_DISPLAY  (1U << 21)
 #define FKI_EVENT_AUDIO    (1U << 22)
+#define FKI_EVENT_GPU      (1U << 23) /* host: armed GPU bridge client has reply bytes ready */
 #define FKI_EVENT_BUS_MASK (FKI_EVENT_BUS | FKI_EVENT_INPUT | FKI_EVENT_POWER | \
 			    FKI_EVENT_EXTDISK | FKI_EVENT_NET | FKI_EVENT_DISPLAY | \
-			    FKI_EVENT_AUDIO)
+			    FKI_EVENT_AUDIO | FKI_EVENT_GPU)
 unsigned int fki_events(void);
 /*
  * Unified shared-memory slots (fki_shm): register physically contiguous ranges inside the foreign kernel's carve-out
@@ -326,14 +327,15 @@ unsigned int fki_events(void);
  *   FKI_SHM_CLIP  (2): meta0 = 0, meta1 = 0
  */
 enum fki_shm_slot {
-	FKI_SHM_FB    = 0,
-	FKI_SHM_FB0   = 0,
-	FKI_SHM_AUDIO = 1,
-	FKI_SHM_CLIP  = 2,
-	FKI_SHM_FB1   = 3,
-	FKI_SHM_FB2   = 4,
-	FKI_SHM_FB3   = 5,
-	FKI_SHM_SLOTS = 8,
+	FKI_SHM_FB     = 0,
+	FKI_SHM_FB0    = 0,
+	FKI_SHM_AUDIO  = 1,
+	FKI_SHM_CLIP   = 2,
+	FKI_SHM_FB1    = 3,
+	FKI_SHM_FB2    = 4,
+	FKI_SHM_FB3    = 5,
+	FKI_SHM_CURSOR = 6,
+	FKI_SHM_SLOTS  = 8,
 };
 #define FKI_MAX_DISPLAYS    4U
 #define FKI_SHM_FB_UNIT(u)  ((u) == 0U ? (unsigned int)FKI_SHM_FB0 : (unsigned int)(FKI_SHM_FB1 + ((u) - 1U)))
@@ -360,8 +362,10 @@ enum fki_dev_type {
 #define FKI_DEV_FLAG_READONLY (1U << 1)
 #define FKI_DEV_FLAG_ACTIVE   (1U << 2)
 #define FKI_BUS_NONE          0xffffffffU
-#define FKI_BUS_MAX_DEVS      32
-#define FKI_EXTDISK_SLOTS     8
+#define FKI_BUS_MAX_DEVS        32
+#define FKI_EXTDISK_SLOTS       8
+#define FKI_BUS_GPU_CLIENTS     1024
+#define FKI_BUS_GPU_READY_WORDS (FKI_BUS_GPU_CLIENTS / 32)
 
 struct fki_bus_dev {
 	fki_u32 type;
@@ -441,7 +445,7 @@ struct fki_bus_display {
 	fki_u32 mm_height;
 	fki_u32 flags;
 	fki_u32 generation;
-	fki_u32 reserved;
+	fki_u32 flip_seq;
 };
 
 enum fki_bus_op_code {
@@ -462,6 +466,7 @@ enum fki_bus_op_code {
 	FKI_BUS_OP_SHM_REGISTER    = 14, /* handled by xnu.ko: unit = FB1..3, arg0 = gpa, arg1 = size, buf = u64 meta[2] */
 	FKI_BUS_OP_SHM_UNREGISTER  = 15, /* handled by xnu.ko: unit = FB1..3 */
 	FKI_BUS_OP_TELEM_READ      = 16, /* buf = fki_bus_telemetry, len = sizeof; ret = 0 or -errno */
+	FKI_BUS_OP_GPU_TAKE_READY  = 17, /* buf = u32[FKI_BUS_GPU_READY_WORDS], len >= sizeof; copies clients with bytes to read since the last take (bit n = client n) and clears them; ret = 0 or -errno */
 };
 
 struct fki_bus_req {

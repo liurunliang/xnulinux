@@ -154,6 +154,13 @@ case "$mod" in
   *xnu.ko*)
     mkdir -p "$T/env/sys/module/xnu/parameters"
     : > "$T/env/sys/module/xnu/parameters/stop_run"
+    if [ -r "$T/env/sys/class/drm/card0/gt/gt0/rps_up_threshold_pct" ] && \
+       [ -r "$T/env/sys/class/drm/card0/gt/gt0/rps_down_threshold_pct" ]; then
+      printf '%s %s\n' \
+        "$(tr -d '[:space:]' < "$T/env/sys/class/drm/card0/gt/gt0/rps_up_threshold_pct")" \
+        "$(tr -d '[:space:]' < "$T/env/sys/class/drm/card0/gt/gt0/rps_down_threshold_pct")" \
+        > "$T/rps_during_run"
+    fi
     mode=$(cat "$T/xnu_mode" 2>/dev/null || echo halt)
     if [ "$mode" = "wait-hotkey" ]; then
       # Stay alive until xnud receives SIGUSR1 re-attach signal, then halt cleanly
@@ -282,6 +289,27 @@ check "clean macOS halt exits 0" test "$rc" -eq 0
 check "clean macOS halt triggers systemctl poweroff" called '^systemctl poweroff$'
 check "unified xnud launched with --early-black and --audio-backend alsa" called '^xnud --early-black .*--audio-backend alsa'
 check "unified xnud supervises local-vk xm2v-server directly" called '^xnud .*--gpu-mode local-vk --gpu-server-bin '
+
+# ---- 2b. Intel i915 RPS threshold tuning + restore ----
+mk_base_env "$T/env"
+echo 4 > "$T/nproc"
+mkdir -p "$T/env/sys/class/drm/card0/gt/gt0"
+printf '95\n' > "$T/env/sys/class/drm/card0/gt/gt0/rps_up_threshold_pct"
+printf '85\n' > "$T/env/sys/class/drm/card0/gt/gt0/rps_down_threshold_pct"
+: > "$T/calls"; rm -f "$T/guest_done" "$T/klog" "$T/rps_during_run"
+echo halt > "$T/xnu_mode"; echo wait > "$T/xnud_mode"
+rc=0; run_direct "$T/env" run || rc=$?
+check "i915 RPS tuning lowers thresholds to 25/10 while running" test "$(cat "$T/rps_during_run" 2>/dev/null)" = "25 10"
+check_rps_restored() {
+  [ "$(tr -d '[:space:]' < "$T/env/sys/class/drm/card0/gt/gt0/rps_up_threshold_pct")" = "95" ] &&
+  [ "$(tr -d '[:space:]' < "$T/env/sys/class/drm/card0/gt/gt0/rps_down_threshold_pct")" = "85" ] &&
+  [ ! -e "$T/env/run/i915-rps" ]
+}
+check "host_tuning_restore restores original 95/85 i915 RPS thresholds" check_rps_restored
+
+: > "$T/calls"; rm -f "$T/guest_done" "$T/klog" "$T/rps_during_run"
+rc=0; GPU=off run_direct "$T/env" run || rc=$?
+check "GPU=off leaves i915 RPS thresholds untouched at 95/85" test "$(cat "$T/rps_during_run" 2>/dev/null)" = "95 85"
 
 # ---- 3. Lifecycle: clean restart -> reboot ----
 mk_base_env "$T/env"

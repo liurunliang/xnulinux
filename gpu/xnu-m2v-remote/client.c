@@ -32,8 +32,8 @@
 static io_connect_t xr_conn;	// the bridge's user client, when that is the way to the renderer (a sandbox has no sockets)
 static uint8_t *xr_kout, *xr_kin; static size_t xr_kpos, xr_klen;
 enum { XR_KCHUNK = 4 << 20 };
-// One message through kexts/XnuDrm to xm2v-relay: arg0 1 sends n bytes, 2 receives non-blocking into xr_kin,
-// 3 receives with short bounded wait (high 32 bits of arg1 = timeout us). Returns payload length, -2 on ENOSYS, or -1.
+// One message through kexts/XnuDrm to the host relay: arg0 1 sends n bytes, 2 receives non-blocking into xr_kin and
+// arms the host's readiness event when empty; selector 4 sleeps in XnuDrm until that event fires.
 static long xr_kcall(uint8_t *buf, uint64_t nr, uint64_t arg1, const void *p, size_t n) {
     struct xnudrm_hdr *h = (void *)buf;
     *h = (struct xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = XNUDRM_IOCTL, .arg0 = nr, .arg1 = arg1 };
@@ -218,42 +218,35 @@ static uint64_t xr_wait_u64(uint64_t req) {
 
 static void xr_took_status_id(uint64_t id, uint64_t serial, uint8_t *d, uint64_t len);
 static void *xr_notify_thread(void *p) { struct notify *n = p; n->fn(n->ctx, n->value); free(n); return 0; }
+#ifdef __APPLE__
+static uint64_t xr_ready_seq;
+static bool xr_wait_ready(uint64_t seen) {
+    for (;;) {
+        uint64_t out = seen;
+        uint32_t nout = 1;
+        kern_return_t kr = IOConnectCallScalarMethod(xr_conn, 4, &seen, 1, &out, &nout);
+        if (kr == KERN_SUCCESS) { xr_ready_seq = out; return true; }
+        if (kr == kIOReturnAborted) { if (xr_dead) return false; continue; }
+        return false;
+    }
+}
+#endif
 static bool xr_read(void *p, size_t n, bool mid_msg) {
 #ifdef __APPLE__
-    static bool use_wait_recv = true;
-    unsigned idle = 0;
     while (xr_conn && n) {
-        if (xr_kpos < xr_klen) { size_t k = xr_klen - xr_kpos < n ? xr_klen - xr_kpos : n; memcpy(p, xr_kin + sizeof(struct xnudrm_hdr) + xr_kpos, k); xr_kpos += k; p = (char *)p + k; n -= k; xm2v_remote_bytes_in += k; idle = 0; continue; }
-        bool has_wait = false, has_status = false, has_notify = false, dead = false;
+        if (xr_kpos < xr_klen) { size_t k = xr_klen - xr_kpos < n ? xr_klen - xr_kpos : n; memcpy(p, xr_kin + sizeof(struct xnudrm_hdr) + xr_kpos, k); xr_kpos += k; p = (char *)p + k; n -= k; xm2v_remote_bytes_in += k; continue; }
+        bool dead = false;
         pthread_mutex_lock(&rp_mu);
-        while (!mid_msg && !xr_dead && xr_nwait == 0 && xr_nstatus == 0 && xr_nnotifies == 0) {
-            idle = 0;
+        while (!mid_msg && !xr_dead && xr_nwait == 0 && xr_nstatus == 0 && xr_nnotifies == 0)
             pthread_cond_wait(&rp_active, &rp_mu);
-        }
         dead = xr_dead;
-        has_wait = xr_nwait > 0;
-        has_status = xr_nstatus > 0;
-        has_notify = xr_nnotifies > 0;
         pthread_mutex_unlock(&rp_mu);
         if (dead) return false;
-        long r;
-        if (use_wait_recv && (has_wait || mid_msg) && idle < 8) {
-            uint64_t arg1 = ((uint64_t)150 << 32) | (uint64_t)(XNUDRM_MAX_MSG - 4096);
-            r = xr_kcall(xr_kin, 3, arg1, 0, 0);
-            if (r == -2) {
-                use_wait_recv = false;
-                r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
-            }
-        } else {
-            r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
-        }
+        uint64_t seq = xr_ready_seq;
+        long r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
         if (r < 0) return false;
         xr_kpos = 0; xr_klen = (size_t)r;
-        if (!r) {
-            if (has_wait || mid_msg) usleep(idle++ < 32 ? 50 : 250);
-            else if (has_status) usleep(idle++ < 16 ? 250 : 1000);
-            else if (has_notify) usleep(4000);
-        }
+        if (!r && !xr_wait_ready(seq)) return false;
     }
     if (xr_conn) return true;
 #else
@@ -925,6 +918,84 @@ void xm2v_dmabuf_release_surface(Xm2vDevice *dev, uint32_t surface_id) {
     m = xr_u64(m, XID(dev)); m = xr_u64(m, surface_id);
     xr_end(m);
     xr_unlock();
+}
+
+/* ---- shared IOSurface textures & manual texture release ---- */
+
+void xm2v_texture_release(Xm2vTexture *tex) {
+    if (!tex) return;
+    xr_lock();
+    uint8_t *m = xr_begin(OP_xm2v_texture_release, 0);
+    m = xr_u64(m, XID(tex));
+    xr_end(m);
+    xr_free((struct xh *)tex);
+    xr_unlock();
+}
+
+Xm2vTexture *xm2v_texture_new_iosurface(Xm2vDevice *dev, const Xm2vTextureDesc *desc,
+                                        uint32_t surface_id, uint32_t plane,
+                                        uint32_t flags, uint32_t *out_state) {
+    uint32_t seed_hint = out_state ? *out_state : 0;
+    if (out_state) *out_state = 0;
+    if (!dev || !desc || !surface_id) return 0;
+    xr_lock();
+    if (xr_dead) { xr_unlock(); return 0; }
+    struct xh *nh = xr_new(K_Xm2vTexture, (struct xh *)dev);
+    nh->fmt = desc->pixel_format;
+    uint8_t *m = xr_begin(OP_xm2v_texture_new_iosurface, xr_req());
+    uint64_t req = xr_cur_req;
+    m = xr_u64(m, nh->id);
+    m = xr_u64(m, XID(dev));
+    m = xr_bytes(m, desc, sizeof *desc);
+    m = xr_u64(m, (uint64_t)surface_id);
+    m = xr_u64(m, (uint64_t)plane);
+    m = xr_u64(m, (uint64_t)flags);
+    m = xr_u64(m, (uint64_t)seed_hint);
+    xr_end(m);
+    uint64_t ans = xr_wait_u64(req);
+    if (!ans) { xr_lock(); xr_free(nh); xr_unlock(); return 0; }
+    if (out_state) *out_state = (uint32_t)(ans >> 1);
+    return (Xm2vTexture *)nh;
+}
+
+uint64_t xm2v_iosurface_query(Xm2vDevice *dev, uint32_t surface_id, uint32_t plane) {
+    if (!dev || !surface_id) return 0;
+    xr_lock();
+    if (xr_dead) { xr_unlock(); return 0; }
+    uint8_t *m = xr_begin(OP_xm2v_iosurface_query, xr_req());
+    uint64_t req = xr_cur_req;
+    m = xr_u64(m, XID(dev));
+    m = xr_u64(m, (uint64_t)surface_id);
+    m = xr_u64(m, (uint64_t)plane);
+    xr_end(m);
+    return xr_wait_u64(req);
+}
+
+bool xm2v_iosurface_mark_gpu_seed(Xm2vDevice *dev, uint32_t surface_id, uint32_t plane,
+                                  uint32_t seed, bool sync_barrier) {
+    if (!dev || !surface_id) return false;
+    xr_lock();
+    if (xr_dead) { xr_unlock(); return false; }
+    if (sync_barrier) {
+        uint8_t *m = xr_begin(OP_xm2v_iosurface_mark_gpu_seed, xr_req());
+        uint64_t req = xr_cur_req;
+        m = xr_u64(m, XID(dev));
+        m = xr_u64(m, (uint64_t)surface_id);
+        m = xr_u64(m, (uint64_t)plane);
+        m = xr_u64(m, (uint64_t)seed);
+        m = xr_u64(m, 1ULL);
+        xr_end(m);
+        return xr_wait_u64(req) != 0;
+    }
+    uint8_t *m = xr_begin(OP_xm2v_iosurface_mark_gpu_seed, 0);
+    m = xr_u64(m, XID(dev));
+    m = xr_u64(m, (uint64_t)surface_id);
+    m = xr_u64(m, (uint64_t)plane);
+    m = xr_u64(m, (uint64_t)seed);
+    m = xr_u64(m, 0ULL);
+    xr_end(m);
+    xr_unlock();
+    return true;
 }
 
 #include "gen_client.inc"

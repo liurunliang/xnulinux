@@ -29,6 +29,7 @@
 #include <xf86drmMode.h>
 
 #include "../../fki-ko/fki_bus_uapi.h"
+#include "../hosted/xnu_cursor_shm.h"
 #include "dmabuf_proto.h"
 #include "xnud.h"
 
@@ -91,7 +92,10 @@ struct probed_output {
 	drmModeModeInfo mode;
 };
 
+struct xnud_drm;
+
 struct drm_output {
+	struct xnud_drm *drm;
 	uint32_t unit;
 	bool connected;
 	bool is_builtin;
@@ -136,6 +140,17 @@ struct drm_output {
 	uint32_t want_surf_id;
 	uint32_t want_surf_w;
 	uint32_t want_surf_h;
+
+	struct drm_buf cursor_bos[2];
+	int cursor_back;
+	int active_cursor_idx;
+	bool cursor_shown;
+	uint32_t last_cursor_img_seq;
+	uint32_t last_cursor_pos_seq;
+	int cursor_x;
+	int cursor_y;
+	uint32_t cursor_w;
+	uint32_t cursor_h;
 };
 
 struct dmabuf_entry {
@@ -153,6 +168,7 @@ struct dmabuf_entry {
 	uint64_t modifier;
 	uint32_t gem_handle;
 	uint32_t fb_id;
+	uint64_t ready_seq;
 };
 
 struct xnud_drm {
@@ -192,6 +208,11 @@ struct xnud_drm {
 	int dmabuf_listen_fd;
 	int dmabuf_conns[XNUD_DMABUF_MAX_CONNS];
 	struct dmabuf_entry dmabufs[XNUD_DMABUF_MAX];
+	uint64_t dmabuf_ready_clock;
+
+	int cursor_fd;
+	uint8_t *cursor_map;
+	size_t cursor_map_size;
 
 	uint64_t dmabuf_flips;
 	uint64_t shm_blits;
@@ -227,6 +248,93 @@ bool xnud_drm_dmabuf_can_reap(uint32_t fb_id, const uint32_t *active_fbs,
 			return false;
 	}
 	return true;
+}
+
+bool xnud_drm_read_cursor_hdr(const void *shm_base, size_t shm_size, uint32_t unit,
+			      uint32_t out_w, uint32_t out_h,
+			      struct xnu_cursor_unit_hdr *out_hdr,
+			      int *out_x, int *out_y)
+{
+	const size_t min_sz = (size_t)XNU_CURSOR_HEADER_SIZE +
+			      (size_t)FKI_BUS_UAPI_DISPLAYS * XNU_CURSOR_PLANE_BYTES;
+	if (!shm_base || shm_size < min_sz || unit >= FKI_BUS_UAPI_DISPLAYS || !out_hdr)
+		return false;
+	const volatile struct xnu_cursor_unit_hdr *src =
+		(const volatile struct xnu_cursor_unit_hdr *)
+		((const uint8_t *)shm_base + (size_t)unit * sizeof(struct xnu_cursor_unit_hdr));
+	struct xnu_cursor_unit_hdr h;
+	h.pos_seq = __atomic_load_n(&src->pos_seq, __ATOMIC_ACQUIRE);
+	h.img_seq = __atomic_load_n(&src->img_seq, __ATOMIC_ACQUIRE);
+	h.magic = src->magic;
+	h.version = src->version;
+	h.x = src->x;
+	h.y = src->y;
+	h.visible = src->visible;
+	h.width = src->width;
+	h.height = src->height;
+	h.hot_x = src->hot_x;
+	h.hot_y = src->hot_y;
+	h.fb_width = src->fb_width;
+	h.fb_height = src->fb_height;
+	memset(h.reserved, 0, sizeof(h.reserved));
+	if (h.magic != XNU_CURSOR_SHM_MAGIC || h.version != XNU_CURSOR_SHM_VERSION)
+		return false;
+	*out_hdr = h;
+	if (out_x) {
+		int cx = h.x;
+		if (h.fb_width > 0 && out_w > 0 && h.fb_width != out_w)
+			cx = (int)(((int64_t)h.x * (int64_t)out_w) / (int64_t)h.fb_width);
+		*out_x = cx;
+	}
+	if (out_y) {
+		int cy = h.y;
+		if (h.fb_height > 0 && out_h > 0 && h.fb_height != out_h)
+			cy = (int)(((int64_t)h.y * (int64_t)out_h) / (int64_t)h.fb_height);
+		*out_y = cy;
+	}
+	return true;
+}
+
+void xnud_drm_blend_cursor_row(uint8_t *rgb_row, uint32_t row_w, int32_t dst_y,
+			       const uint32_t *cursor_argb, uint32_t cur_w, uint32_t cur_h,
+			       int32_t cur_x, int32_t cur_y)
+{
+	if (!rgb_row || !cursor_argb || cur_w == 0 || cur_h == 0)
+		return;
+	if (cur_w > XNU_CURSOR_MAX_DIM)
+		cur_w = XNU_CURSOR_MAX_DIM;
+	if (cur_h > XNU_CURSOR_MAX_DIM)
+		cur_h = XNU_CURSOR_MAX_DIM;
+	if (dst_y < cur_y || dst_y >= cur_y + (int32_t)cur_h)
+		return;
+	uint32_t sy = (uint32_t)(dst_y - cur_y);
+	const uint32_t *crow = cursor_argb + (size_t)sy * XNU_CURSOR_MAX_DIM;
+	for (uint32_t sx = 0; sx < cur_w; sx++) {
+		int32_t dx = cur_x + (int32_t)sx;
+		if (dx < 0 || dx >= (int32_t)row_w)
+			continue;
+		uint32_t c = crow[sx];
+		uint32_t a = c >> 24;
+		if (a == 0)
+			continue;
+		uint8_t *dst = rgb_row + (size_t)dx * 3U;
+		uint32_t cr = (c >> 16) & 0xffU;
+		uint32_t cg = (c >> 8) & 0xffU;
+		uint32_t cb = c & 0xffU;
+		if (a == 255U) {
+			dst[0] = (uint8_t)cr;
+			dst[1] = (uint8_t)cg;
+			dst[2] = (uint8_t)cb;
+		} else {
+			uint32_t inv = 255U - a;
+			uint32_t or = cr + ((uint32_t)dst[0] * inv + 127U) / 255U;
+			uint32_t og = cg + ((uint32_t)dst[1] * inv + 127U) / 255U;
+			uint32_t ob = cb + ((uint32_t)dst[2] * inv + 127U) / 255U;
+			dst[0] = (uint8_t)(or > 255U ? 255U : or);
+			dst[1] = (uint8_t)(og > 255U ? 255U : og);
+			dst[2] = (uint8_t)(ob > 255U ? 255U : ob);
+		}
+	}
 }
 
 static const char *conn_type_name(uint32_t type)
@@ -675,6 +783,36 @@ static void destroy_dumb_buf(int fd, struct drm_buf *b)
 	memset(b, 0, sizeof(*b));
 }
 
+static bool create_dumb_cursor_buf(int fd, struct drm_buf *b)
+{
+	memset(b, 0, sizeof(*b));
+	struct drm_mode_create_dumb creq = {
+		.width = XNU_CURSOR_MAX_DIM,
+		.height = XNU_CURSOR_MAX_DIM,
+		.bpp = 32,
+	};
+	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0)
+		return false;
+	b->handle = creq.handle;
+	b->pitch = creq.pitch;
+	b->size = creq.size;
+
+	struct drm_mode_map_dumb mreq = { .handle = b->handle };
+	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0)
+		goto err_destroy;
+	b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)mreq.offset);
+	if (b->map == MAP_FAILED) {
+		b->map = NULL;
+		goto err_destroy;
+	}
+	memset(b->map, 0, b->size);
+	return true;
+
+err_destroy:
+	destroy_dumb_buf(fd, b);
+	return false;
+}
+
 static void ensure_bus_fd(struct xnud_drm *drm)
 {
 	if (drm->bus_fd >= 0 || !drm->bus_dev_path || !drm->bus_dev_path[0])
@@ -779,15 +917,41 @@ static void release_all_dmabufs(struct xnud_drm *drm)
 		if (drm->dmabufs[i].used)
 			destroy_dmabuf_entry(drm, &drm->dmabufs[i]);
 	}
+	/* Close renderer DMA-BUF sockets so xm2v-server drops stale slots and re-registers on resume. */
+	for (int i = 0; i < XNUD_DMABUF_MAX_CONNS; i++) {
+		if (drm->dmabuf_conns[i] >= 0) {
+			if (drm->epfd >= 0)
+				xnud_ep_del(drm->epfd, drm->dmabuf_conns[i]);
+			close(drm->dmabuf_conns[i]);
+			drm->dmabuf_conns[i] = -1;
+		}
+	}
 }
 
 static struct dmabuf_entry *find_dmabuf_by_surface(struct xnud_drm *drm, uint32_t surf_id)
 {
 	if (!surf_id)
 		return NULL;
+	struct dmabuf_entry *best = NULL;
 	for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
 		struct dmabuf_entry *e = &drm->dmabufs[i];
-		if (e->used && !e->zombie && e->surface_id == surf_id)
+		if (!e->used || e->zombie || e->surface_id != surf_id)
+			continue;
+		if (!best || e->ready_seq > best->ready_seq ||
+		    (e->ready_seq == best->ready_seq && e->generation > best->generation))
+			best = e;
+	}
+	return best;
+}
+
+static struct dmabuf_entry *find_dmabuf_by_surface_gen(struct xnud_drm *drm,
+						       uint32_t surf_id, uint32_t gen)
+{
+	if (!surf_id || !gen)
+		return NULL;
+	for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
+		struct dmabuf_entry *e = &drm->dmabufs[i];
+		if (e->used && !e->zombie && e->surface_id == surf_id && e->generation == gen)
 			return e;
 	}
 	return NULL;
@@ -803,6 +967,31 @@ static struct dmabuf_entry *find_dmabuf_by_fb(struct xnud_drm *drm, uint32_t fb_
 			return e;
 	}
 	return NULL;
+}
+
+static void dmabuf_busy_gens(struct xnud_drm *drm, uint32_t surf_id,
+			     uint32_t *out_active, uint32_t *out_pending)
+{
+	uint32_t ag = 0, pg = 0;
+	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
+		const struct drm_output *o = &drm->outputs[u];
+		if (!o->connected)
+			continue;
+		if (o->active_fb_id && o->active_dmabuf_surf_id == surf_id) {
+			const struct dmabuf_entry *e = find_dmabuf_by_fb(drm, o->active_fb_id);
+			if (e && e->surface_id == surf_id)
+				ag = e->generation;
+		}
+		if (o->pending_fb_id && o->pending_dmabuf_surf_id == surf_id) {
+			const struct dmabuf_entry *e = find_dmabuf_by_fb(drm, o->pending_fb_id);
+			if (e && e->surface_id == surf_id)
+				pg = e->generation;
+		}
+	}
+	if (out_active)
+		*out_active = ag;
+	if (out_pending)
+		*out_pending = pg;
 }
 
 static int test_atomic_plane_fb(struct xnud_drm *drm, const struct drm_output *o,
@@ -834,6 +1023,8 @@ static int test_atomic_plane_fb(struct xnud_drm *drm, const struct drm_output *o
 	drmModeAtomicFree(req);
 	return ret;
 }
+
+static void notify_bus_flip_done(struct xnud_drm *drm, uint32_t unit);
 
 static int commit_output_fb(struct xnud_drm *drm, struct drm_output *o,
 			    uint32_t fb_id, uint32_t src_w, uint32_t src_h,
@@ -895,6 +1086,7 @@ static int commit_output_fb(struct xnud_drm *drm, struct drm_output *o,
 				o->active_dmabuf_surf_id = dmabuf_surf_id;
 				o->pending_dmabuf_surf_id = 0;
 				reap_zombie_dmabufs(drm);
+				notify_bus_flip_done(drm, o->unit);
 			} else {
 				o->flip_pending = true;
 				o->pending_fb_id = fb_id;
@@ -944,6 +1136,7 @@ static int commit_output_fb(struct xnud_drm *drm, struct drm_output *o,
 	o->active_dmabuf_surf_id = dmabuf_surf_id;
 	o->pending_dmabuf_surf_id = 0;
 	reap_zombie_dmabufs(drm);
+	notify_bus_flip_done(drm, o->unit);
 	return 0;
 }
 
@@ -966,6 +1159,10 @@ static void disable_output_crtc(struct xnud_drm *drm, struct drm_output *o)
 	} else {
 		(void)drmModeSetCrtc(drm->card_fd, o->crtc_id, 0, 0, 0, NULL, 0, NULL);
 	}
+	if (o->cursor_shown)
+		(void)drmModeSetCursor(drm->card_fd, o->crtc_id, 0, 0, 0);
+	o->cursor_shown = false;
+	o->active_cursor_idx = -1;
 	o->modeset_done = false;
 	o->flip_pending = false;
 	o->active_fb_id = 0;
@@ -1117,6 +1314,20 @@ static bool acquire_output_buffers(struct xnud_drm *drm, struct drm_output *o, b
 			return false;
 		}
 	}
+	if (!o->cursor_bos[0].handle) {
+		if (!create_dumb_cursor_buf(drm->card_fd, &o->cursor_bos[0]) ||
+		    !create_dumb_cursor_buf(drm->card_fd, &o->cursor_bos[1])) {
+			destroy_dumb_buf(drm->card_fd, &o->cursor_bos[0]);
+			destroy_dumb_buf(drm->card_fd, &o->cursor_bos[1]);
+			xnud_log("drm", "warning: hardware cursor dumb BO allocation failed on %s",
+				 o->conn_name);
+		}
+	}
+	o->cursor_back = 0;
+	o->active_cursor_idx = -1;
+	o->cursor_shown = false;
+	o->last_cursor_img_seq = 0;
+	o->last_cursor_pos_seq = 0;
 	o->can_flip = true;
 	o->flip_pending = false;
 	o->back = 1;
@@ -1152,6 +1363,15 @@ static void release_output_drm(struct xnud_drm *drm, struct drm_output *o, bool 
 	}
 	destroy_dumb_buf(drm->card_fd, &o->bufs[0]);
 	destroy_dumb_buf(drm->card_fd, &o->bufs[1]);
+	if (drm->card_fd >= 0 && o->crtc_id && o->cursor_shown)
+		(void)drmModeSetCursor(drm->card_fd, o->crtc_id, 0, 0, 0);
+	destroy_dumb_buf(drm->card_fd, &o->cursor_bos[0]);
+	destroy_dumb_buf(drm->card_fd, &o->cursor_bos[1]);
+	o->cursor_back = 0;
+	o->active_cursor_idx = -1;
+	o->cursor_shown = false;
+	o->last_cursor_img_seq = 0;
+	o->last_cursor_pos_seq = 0;
 	o->modeset_done = false;
 	o->flip_pending = false;
 	o->active_fb_id = 0;
@@ -1264,12 +1484,24 @@ static bool present_output_dmabuf(struct xnud_drm *drm, struct drm_output *o,
 		o->need_dmabuf_present = false;
 		return false;
 	}
+	/* Flush display/FBC/PSR cache on drivers (notably Intel Gen9/9.5 i915) when
+	 * re-presenting the same FB ID without an intervening flip. */
+	if (e->fb_id == o->active_fb_id && drm->card_fd >= 0)
+		(void)drmModeDirtyFB(drm->card_fd, e->fb_id, NULL, 0);
 	int rc = commit_output_fb(drm, o, e->fb_id, e->width, e->height, e->surface_id, force_modeset);
 	if (rc == 0) {
 		drm->dmabuf_flips++;
 		o->last_present_ms = now;
 		o->need_dmabuf_present = false;
+		o->need_shm_present = false;
 		o->pipe_driven = true;
+		if (o->use_dev && o->fb_fd >= 0) {
+			struct xnu_fb_info cur;
+			if (read_fb_info_fd(o->fb_fd, o->use_bus, o->unit, &cur)) {
+				o->fb_info = cur;
+				o->last_seq = cur.seq;
+			}
+		}
 		return true;
 	}
 	if (rc == -EBUSY)
@@ -1288,7 +1520,7 @@ static bool present_output_shm(struct xnud_drm *drm, struct drm_output *o,
 		return false;
 
 	bool skip_blit = false;
-	if (o->use_dev && !force_modeset) {
+	if (o->use_dev) {
 		struct xnu_fb_info cur;
 		if (read_fb_info_fd(o->fb_fd, o->use_bus, o->unit, &cur)) {
 			if (!(cur.flags & XNU_FB_FLAG_ACTIVE))
@@ -1302,7 +1534,7 @@ static bool present_output_shm(struct xnud_drm *drm, struct drm_output *o,
 					 o->unit, o->prev_w, o->prev_h, cur.width, cur.height);
 				o->prev_w = cur.width;
 				o->prev_h = cur.height;
-			} else if (o->pipe_driven && cur.seq == o->last_seq) {
+			} else if (!force_modeset && o->pipe_driven && cur.seq == o->last_seq) {
 				skip_blit = true;
 			}
 			o->fb_info = cur;
@@ -1328,6 +1560,14 @@ static bool present_output_shm(struct xnud_drm *drm, struct drm_output *o,
 	return false;
 }
 
+static void notify_bus_flip_done(struct xnud_drm *drm, uint32_t unit)
+{
+	if (!drm || drm->bus_fd < 0 || unit >= FKI_BUS_UAPI_DISPLAYS)
+		return;
+	__u32 u = unit;
+	(void)ioctl(drm->bus_fd, FKI_BUS_DISPLAY_FLIP_DONE, &u);
+}
+
 static void on_page_flip(int fd, unsigned int frame, unsigned int sec,
 			 unsigned int usec, void *data)
 {
@@ -1340,6 +1580,7 @@ static void on_page_flip(int fd, unsigned int frame, unsigned int sec,
 	o->pending_fb_id = 0;
 	o->active_dmabuf_surf_id = o->pending_dmabuf_surf_id;
 	o->pending_dmabuf_surf_id = 0;
+	notify_bus_flip_done(o->drm, o->unit);
 }
 
 static void try_open_secondary_fb(struct xnud_drm *drm, uint32_t u)
@@ -1374,6 +1615,137 @@ static void try_open_secondary_fb(struct xnud_drm *drm, uint32_t u)
 				(void)xnud_ep_add(drm->epfd, bfd, EPOLLIN, XNUD_EP_FB);
 			xnud_log("drm", "display[%u] SHM fallback bound (%ux%u, %llu bytes)",
 				 u, info.width, info.height, (unsigned long long)info.size);
+			return;
+		}
+	}
+	close(bfd);
+}
+
+static void close_cursor_shm(struct xnud_drm *drm)
+{
+	if (!drm)
+		return;
+	if (drm->cursor_map) {
+		munmap(drm->cursor_map, drm->cursor_map_size);
+		drm->cursor_map = NULL;
+		drm->cursor_map_size = 0;
+	}
+	if (drm->cursor_fd >= 0) {
+		if (drm->epfd >= 0)
+			xnud_ep_del(drm->epfd, drm->cursor_fd);
+		close(drm->cursor_fd);
+		drm->cursor_fd = -1;
+	}
+}
+
+static void sync_output_cursor(struct xnud_drm *drm, struct drm_output *o)
+{
+	if (!drm || !o || !drm->cursor_map || !drm->display_ready || !o->connected ||
+	    drm->suspended || drm->card_fd < 0 || !o->crtc_id || !o->cursor_bos[0].handle)
+		return;
+	struct xnu_cursor_unit_hdr hdr;
+	int cx = 0, cy = 0;
+	if (!xnud_drm_read_cursor_hdr(drm->cursor_map, drm->cursor_map_size, o->unit,
+				      o->dw, o->dh, &hdr, &cx, &cy))
+		return;
+
+	bool force_move = false;
+	if (hdr.img_seq != 0 && hdr.img_seq != o->last_cursor_img_seq) {
+		const volatile struct xnu_cursor_unit_hdr *shm_hdr =
+			(const volatile struct xnu_cursor_unit_hdr *)
+			(drm->cursor_map + (size_t)o->unit * sizeof(struct xnu_cursor_unit_hdr));
+		uint32_t seq_before = __atomic_load_n(&shm_hdr->img_seq, __ATOMIC_ACQUIRE);
+		if (seq_before & 1U)
+			return;
+		int idx = o->cursor_back;
+		struct drm_buf *bo = &o->cursor_bos[idx];
+		if (!bo->map)
+			return;
+		const uint8_t *src = drm->cursor_map + XNU_CURSOR_HEADER_SIZE +
+				     (size_t)o->unit * XNU_CURSOR_PLANE_BYTES;
+		size_t row_bytes = (size_t)XNU_CURSOR_MAX_DIM * 4U;
+		if (bo->pitch == row_bytes) {
+			memcpy(bo->map, src, XNU_CURSOR_PLANE_BYTES);
+		} else {
+			for (uint32_t y = 0; y < XNU_CURSOR_MAX_DIM; y++)
+				memcpy(bo->map + (size_t)y * bo->pitch, src + (size_t)y * row_bytes, row_bytes);
+		}
+		uint32_t seq_after = __atomic_load_n(&shm_hdr->img_seq, __ATOMIC_ACQUIRE);
+		if (seq_after != seq_before || (seq_after & 1U))
+			return;
+		o->active_cursor_idx = idx;
+		o->cursor_back ^= 1;
+		o->last_cursor_img_seq = seq_after;
+		o->cursor_w = hdr.width <= XNU_CURSOR_MAX_DIM ? hdr.width : XNU_CURSOR_MAX_DIM;
+		o->cursor_h = hdr.height <= XNU_CURSOR_MAX_DIM ? hdr.height : XNU_CURSOR_MAX_DIM;
+		if (hdr.visible) {
+			if (drmModeSetCursor(drm->card_fd, o->crtc_id, bo->handle,
+					     XNU_CURSOR_MAX_DIM, XNU_CURSOR_MAX_DIM) == 0) {
+				o->cursor_shown = true;
+				force_move = true;
+			}
+		}
+	}
+
+	if (hdr.visible) {
+		if (!o->cursor_shown && o->active_cursor_idx >= 0) {
+			uint32_t hnd = o->cursor_bos[o->active_cursor_idx].handle;
+			if (hnd && drmModeSetCursor(drm->card_fd, o->crtc_id, hnd,
+						    XNU_CURSOR_MAX_DIM, XNU_CURSOR_MAX_DIM) == 0) {
+				o->cursor_shown = true;
+				force_move = true;
+			}
+		}
+		if (o->cursor_shown && (hdr.pos_seq != o->last_cursor_pos_seq || force_move)) {
+			if (drmModeMoveCursor(drm->card_fd, o->crtc_id, cx, cy) == 0) {
+				o->cursor_x = cx;
+				o->cursor_y = cy;
+				o->last_cursor_pos_seq = hdr.pos_seq;
+			}
+		}
+	} else {
+		if (o->cursor_shown) {
+			(void)drmModeSetCursor(drm->card_fd, o->crtc_id, 0, 0, 0);
+			o->cursor_shown = false;
+		}
+		o->last_cursor_pos_seq = hdr.pos_seq;
+	}
+}
+
+static void sync_all_cursors(struct xnud_drm *drm)
+{
+	if (!drm || !drm->cursor_map)
+		return;
+	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++)
+		sync_output_cursor(drm, &drm->outputs[u]);
+}
+
+static void try_open_cursor_shm(struct xnud_drm *drm)
+{
+	if (!drm || drm->cursor_map || !drm->bus_dev_path || !drm->bus_dev_path[0])
+		return;
+	int bfd = open(drm->bus_dev_path, O_RDONLY | O_CLOEXEC);
+	if (bfd < 0)
+		return;
+	__u32 slot = FKI_BUS_SHM_CURSOR;
+	struct fki_bus_uapi_shm_info sh;
+	memset(&sh, 0, sizeof(sh));
+	const size_t min_sz = (size_t)XNU_CURSOR_HEADER_SIZE +
+			      (size_t)FKI_BUS_UAPI_DISPLAYS * XNU_CURSOR_PLANE_BYTES;
+	if (ioctl(bfd, FKI_BUS_BIND_SHM, &slot) == 0 &&
+	    ioctl(bfd, FKI_BUS_SHM_INFO, &sh) == 0 &&
+	    (sh.flags & FKI_SHM_FLAG_ACTIVE) &&
+	    sh.size >= min_sz) {
+		uint8_t *p = mmap(NULL, (size_t)sh.size, PROT_READ, MAP_SHARED, bfd, 0);
+		if (p != MAP_FAILED) {
+			drm->cursor_fd = bfd;
+			drm->cursor_map = p;
+			drm->cursor_map_size = (size_t)sh.size;
+			if (drm->epfd >= 0)
+				(void)xnud_ep_add(drm->epfd, bfd, EPOLLIN, XNUD_EP_FB);
+			xnud_log("drm", "hardware cursor plane bound via SHM slot %u (%llu bytes)",
+				 (unsigned)slot, (unsigned long long)sh.size);
+			sync_all_cursors(drm);
 			return;
 		}
 	}
@@ -1446,12 +1818,43 @@ static int handle_dmabuf_register(struct xnud_drm *drm, int conn_fd,
 	    msg->alloc_size < (uint64_t)msg->stride * msg->height)
 		return -EINVAL;
 
-	/* Retire any previous registration for the same surface_id cleanly. */
-	struct dmabuf_entry *old = find_dmabuf_by_surface(drm, msg->surface_id);
-	if (old) {
-		notify_bus_dmabuf(drm, msg->surface_id, false, 0, 0);
-		old->zombie = true;
-		old->surface_id = 0;
+	/* Retire previous registrations for surface_id, keeping 1 sibling when PINGPONG is set. */
+	bool pingpong = (msg->flags & XM2V_DMABUF_FLAG_PINGPONG) != 0;
+	if (!pingpong) {
+		bool retired = false;
+		for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
+			struct dmabuf_entry *e = &drm->dmabufs[i];
+			if (e->used && !e->zombie && e->surface_id == msg->surface_id) {
+				e->zombie = true;
+				e->surface_id = 0;
+				retired = true;
+			}
+		}
+		if (retired)
+			notify_bus_dmabuf(drm, msg->surface_id, false, 0, 0);
+		reap_zombie_dmabufs(drm);
+	} else {
+		int kept = 0;
+		struct dmabuf_entry *oldest = NULL;
+		for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
+			struct dmabuf_entry *e = &drm->dmabufs[i];
+			if (!e->used || e->zombie || e->surface_id != msg->surface_id)
+				continue;
+			if (e->generation == msg->generation ||
+			    e->width != msg->width || e->height != msg->height ||
+			    e->drm_format != msg->drm_format) {
+				e->zombie = true;
+				e->surface_id = 0;
+				continue;
+			}
+			kept++;
+			if (!oldest || e->ready_seq < oldest->ready_seq)
+				oldest = e;
+		}
+		if (kept >= 2 && oldest) {
+			oldest->zombie = true;
+			oldest->surface_id = 0;
+		}
 		reap_zombie_dmabufs(drm);
 	}
 
@@ -1534,11 +1937,12 @@ static int handle_dmabuf_register(struct xnud_drm *drm, int conn_fd,
 	slot->modifier = msg->modifier;
 	slot->gem_handle = handle;
 	slot->fb_id = fb_id;
+	slot->ready_seq = 0; /* becomes ready on XM2V_DMABUF_OP_PRESENT (or fallback by generation) */
 
 	notify_bus_dmabuf(drm, msg->surface_id, true, msg->width, msg->height);
-	xnud_log("drm", "DMA-BUF imported surf=0x%x (%ux%u stride=%u fmt=0x%08x -> fb=%u handle=%u)",
-		 msg->surface_id, msg->width, msg->height, msg->stride,
-		 msg->drm_format, fb_id, handle);
+	xnud_log("drm", "DMA-BUF imported surf=0x%x gen=%u (%ux%u stride=%u fmt=0x%08x -> fb=%u handle=%u%s)",
+		 msg->surface_id, msg->generation, msg->width, msg->height, msg->stride,
+		 msg->drm_format, fb_id, handle, pingpong ? " pingpong" : "");
 	return 0;
 }
 
@@ -1621,23 +2025,53 @@ void xnud_drm_on_dmabuf_conn(struct xnud_drm *drm, int fd, uint32_t events)
 		struct xm2v_dmabuf_reply rep = {
 			.magic = XM2V_DMABUF_MAGIC,
 			.status = -EINVAL,
+			.active_gen = 0,
+			.pending_gen = 0,
 		};
 		if ((size_t)r == sizeof(msg) &&
 		    msg.magic == XM2V_DMABUF_MAGIC &&
 		    msg.version == XM2V_DMABUF_VERSION) {
 			if (msg.op == XM2V_DMABUF_OP_REGISTER) {
 				rep.status = handle_dmabuf_register(drm, fd, &msg, got_fd);
-				if (rep.status == 0)
+				if (rep.status == 0) {
 					got_fd = -1; /* ownership transferred to cache */
+					dmabuf_busy_gens(drm, msg.surface_id,
+							 &rep.active_gen, &rep.pending_gen);
+				}
 			} else if (msg.op == XM2V_DMABUF_OP_UNREGISTER) {
-				struct dmabuf_entry *e = find_dmabuf_by_surface(drm, msg.surface_id);
-				if (e) {
-					notify_bus_dmabuf(drm, e->surface_id, false, 0, 0);
+				for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
+					struct dmabuf_entry *e = &drm->dmabufs[i];
+					if (!e->used || e->zombie || e->surface_id != msg.surface_id)
+						continue;
+					if (msg.generation != 0 && e->generation != msg.generation)
+						continue;
 					e->zombie = true;
 					e->surface_id = 0;
-					reap_zombie_dmabufs(drm);
 				}
+				if (!find_dmabuf_by_surface(drm, msg.surface_id))
+					notify_bus_dmabuf(drm, msg.surface_id, false, 0, 0);
+				reap_zombie_dmabufs(drm);
 				rep.status = 0;
+			} else if (msg.op == XM2V_DMABUF_OP_ACQUIRE) {
+				if (!drm->has_prime || drm->card_fd < 0 ||
+				    !drm->drm_master || drm->suspended || !drm->display_ready) {
+					rep.status = -EAGAIN;
+				} else {
+					dmabuf_busy_gens(drm, msg.surface_id,
+							 &rep.active_gen, &rep.pending_gen);
+					rep.status = 0;
+				}
+			} else if (msg.op == XM2V_DMABUF_OP_PRESENT) {
+				struct dmabuf_entry *e = find_dmabuf_by_surface_gen(
+					drm, msg.surface_id, msg.generation);
+				if (e) {
+					e->ready_seq = ++drm->dmabuf_ready_clock;
+					dmabuf_busy_gens(drm, msg.surface_id,
+							 &rep.active_gen, &rep.pending_gen);
+					rep.status = 0;
+				} else {
+					rep.status = -ENOENT;
+				}
 			} else {
 				rep.status = -EOPNOTSUPP;
 			}
@@ -1653,6 +2087,7 @@ void xnud_drm_on_bus_event(struct xnud_drm *drm)
 {
 	if (!drm)
 		return;
+	try_open_cursor_shm(drm);
 	ensure_bus_fd(drm);
 	if (drm->bus_fd < 0)
 		return;
@@ -1673,6 +2108,7 @@ void xnud_drm_on_bus_event(struct xnud_drm *drm)
 		o->want_surf_w = pres.width[u];
 		o->want_surf_h = pres.height[u];
 		o->need_dmabuf_present = true;
+		o->need_shm_present = false;
 		o->pipe_driven = true;
 		if (!drm->suspended && !o->flip_pending)
 			(void)present_output_dmabuf(drm, o, now, !o->modeset_done);
@@ -1701,10 +2137,13 @@ struct xnud_drm *xnud_drm_create(int epfd, const struct xnud_config *cfg,
 	drm->card_fd = -1;
 	drm->tty_fd = -1;
 	drm->bus_fd = -1;
+	drm->cursor_fd = -1;
 	drm->dmabuf_listen_fd = -1;
 	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
+		drm->outputs[u].drm = drm;
 		drm->outputs[u].unit = u;
 		drm->outputs[u].fb_fd = -1;
+		drm->outputs[u].active_cursor_idx = -1;
 		drm->outputs[u].can_flip = true;
 		drm->outputs[u].frame_interval_ms = 16ULL;
 	}
@@ -1785,6 +2224,7 @@ void xnud_drm_destroy(struct xnud_drm *drm)
 			unlink(drm->dmabuf_sock_path);
 	}
 	release_display_resources(drm);
+	close_cursor_shm(drm);
 	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++)
 		close_output_fb(drm, &drm->outputs[u]);
 	if (drm->bus_fd >= 0) {
@@ -1920,6 +2360,7 @@ ready:
 	xnud_drm_push_displays(drm);
 	for (uint32_t u = 1; u < FKI_BUS_UAPI_DISPLAYS; u++)
 		try_open_secondary_fb(drm, u);
+	try_open_cursor_shm(drm);
 
 	xnud_log("drm", "scanning out %s (%ux%u) -> %s %s (%ux%u@%uHz, atomic=%d, dmabuf=%d, outputs=%u)",
 		 o0->use_dev ? drm->fb_dev_path : drm->fb_file_path,
@@ -1962,6 +2403,15 @@ bool xnud_drm_on_fb_fd(struct xnud_drm *drm, int fd, uint32_t events)
 {
 	if (!drm)
 		return false;
+	if (!drm->cursor_map)
+		try_open_cursor_shm(drm);
+	if (drm->cursor_fd >= 0 && fd == drm->cursor_fd) {
+		if (events & (EPOLLHUP | EPOLLERR))
+			close_cursor_shm(drm);
+		else if (events & EPOLLIN)
+			sync_all_cursors(drm);
+		return false;
+	}
 	struct drm_output *o = NULL;
 	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
 		if (drm->outputs[u].fb_fd == fd) {
@@ -1981,8 +2431,19 @@ bool xnud_drm_on_fb_fd(struct xnud_drm *drm, int fd, uint32_t events)
 		return false;
 	}
 	if (events & EPOLLIN) {
+		if (drm->suspended) {
+			if (o->use_dev && o->fb_fd >= 0) {
+				struct xnu_fb_info cur;
+				if (read_fb_info_fd(o->fb_fd, o->use_bus, o->unit, &cur)) {
+					o->fb_info = cur;
+					o->last_seq = cur.seq;
+				}
+			}
+			o->need_shm_present = false;
+			return false;
+		}
 		o->need_shm_present = true;
-		if (!drm->suspended && !o->flip_pending)
+		if (!o->flip_pending)
 			return present_output_shm(drm, o, xnud_now_ms(), false);
 	}
 	return false;
@@ -1992,6 +2453,7 @@ bool xnud_drm_on_tick(struct xnud_drm *drm, uint64_t now)
 {
 	if (!drm || !drm->outputs[0].fb_map || drm->suspended)
 		return false;
+	try_open_cursor_shm(drm);
 	for (uint32_t u = 1; u < FKI_BUS_UAPI_DISPLAYS; u++)
 		try_open_secondary_fb(drm, u);
 	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
@@ -2143,9 +2605,16 @@ bool xnud_drm_resume(struct xnud_drm *drm)
 	xnud_drm_push_displays(drm);
 	uint64_t now = xnud_now_ms();
 	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
+		drm->outputs[u].need_shm_present = false;
+		drm->outputs[u].need_dmabuf_present = false;
+		drm->outputs[u].last_cursor_img_seq = 0;
+		drm->outputs[u].last_cursor_pos_seq = 0;
+		drm->outputs[u].cursor_shown = false;
+		drm->outputs[u].active_cursor_idx = -1;
 		if (drm->outputs[u].connected && drm->outputs[u].fb_map)
 			(void)present_output_shm(drm, &drm->outputs[u], now, true);
 	}
+	sync_all_cursors(drm);
 	xnud_log("drm", "resumed scanout on %s (%u output(s), primary=%s %ux%u@%uHz, atomic=%d)",
 		 drm->card_path, drm->connected_count,
 		 drm->outputs[0].conn_name, drm->outputs[0].dw, drm->outputs[0].dh,
@@ -2154,7 +2623,9 @@ bool xnud_drm_resume(struct xnud_drm *drm)
 }
 
 static int write_ppm_rgb(const char *path, const uint8_t *src, uint32_t w, uint32_t h,
-			 uint32_t stride, bool is_xbgr, char *errbuf, size_t errcap)
+			 uint32_t stride, bool is_xbgr,
+			 const struct drm_output *cursor_o,
+			 char *errbuf, size_t errcap)
 {
 	FILE *fp = fopen(path, "wb");
 	if (!fp) {
@@ -2166,6 +2637,22 @@ static int write_ppm_rgb(const char *path, const uint8_t *src, uint32_t w, uint3
 		fclose(fp);
 		snprintf(errbuf, errcap, "out of memory");
 		return -1;
+	}
+	const uint32_t *cur_argb = NULL;
+	uint32_t cur_w = 0, cur_h = 0;
+	int32_t cur_x = 0, cur_y = 0;
+	if (cursor_o && cursor_o->cursor_shown && cursor_o->active_cursor_idx >= 0 &&
+	    cursor_o->cursor_bos[cursor_o->active_cursor_idx].map &&
+	    cursor_o->cursor_w > 0 && cursor_o->cursor_h > 0) {
+		cur_argb = (const uint32_t *)cursor_o->cursor_bos[cursor_o->active_cursor_idx].map;
+		cur_w = cursor_o->cursor_w;
+		cur_h = cursor_o->cursor_h;
+		cur_x = cursor_o->cursor_x;
+		cur_y = cursor_o->cursor_y;
+		if (cursor_o->dw > 0 && cursor_o->dh > 0 && (w != cursor_o->dw || h != cursor_o->dh)) {
+			cur_x = (int32_t)(((int64_t)cur_x * (int64_t)w) / (int64_t)cursor_o->dw);
+			cur_y = (int32_t)(((int64_t)cur_y * (int64_t)h) / (int64_t)cursor_o->dh);
+		}
 	}
 	fprintf(fp, "P6\n%u %u\n255\n", w, h);
 	for (uint32_t y = 0; y < h; y++) {
@@ -2183,6 +2670,8 @@ static int write_ppm_rgb(const char *path, const uint8_t *src, uint32_t w, uint3
 				row[x * 3 + 2] = p[x * 4 + 0];
 			}
 		}
+		if (cur_argb)
+			xnud_drm_blend_cursor_row(row, w, (int32_t)y, cur_argb, cur_w, cur_h, cur_x, cur_y);
 		if (fwrite(row, 1, (size_t)w * 3, fp) != (size_t)w * 3) {
 			free(row);
 			fclose(fp);
@@ -2222,7 +2711,7 @@ int xnud_drm_screenshot_ppm(struct xnud_drm *drm, uint32_t unit, const char *pat
 				(void)ioctl(e->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_start);
 				bool is_xbgr = (e->drm_format == DRM_FORMAT_XBGR8888);
 				int rc = write_ppm_rgb(path, p, e->width, e->height, e->stride,
-						       is_xbgr, errbuf, errcap);
+						       is_xbgr, o, errbuf, errcap);
 				(void)ioctl(e->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
 				munmap(p, (size_t)e->alloc_size);
 				return rc;
@@ -2231,12 +2720,12 @@ int xnud_drm_screenshot_ppm(struct xnud_drm *drm, uint32_t unit, const char *pat
 	}
 	if (o->fb_map && o->fb_info.width && o->fb_info.height && o->fb_info.stride) {
 		return write_ppm_rgb(path, o->fb_map, o->fb_info.width, o->fb_info.height,
-				     o->fb_info.stride, false, errbuf, errcap);
+				     o->fb_info.stride, false, o, errbuf, errcap);
 	}
 	int front = o->back ^ 1;
 	if (o->bufs[front].map) {
 		return write_ppm_rgb(path, o->bufs[front].map, o->dw, o->dh,
-				     o->bufs[front].pitch, false, errbuf, errcap);
+				     o->bufs[front].pitch, false, o, errbuf, errcap);
 	}
 	snprintf(errbuf, errcap, "no active framebuffer on display[%u]", unit);
 	return -1;

@@ -64,6 +64,9 @@ static struct bus_dmabuf_entry bus_dmabufs[BUS_DMABUF_MAX];
 static struct bus_disp_present_entry bus_disp_present[FKI_MAX_DISPLAYS];
 static u32 bus_disp_present_mask;
 
+_Static_assert(FKI_BUS_UAPI_GPU_CLIENTS == FKI_BUS_GPU_CLIENTS, "GPU client bitmap size mismatch");
+static u32 bus_gpu_ready[FKI_BUS_GPU_READY_WORDS];
+
 static DECLARE_WAIT_QUEUE_HEAD(bus_waitq);
 static atomic64_t bus_host_ev_seq = ATOMIC64_INIT(0);
 static u32 bus_host_events;
@@ -620,6 +623,7 @@ long fki_bus_op(struct fki_bus_req *req)
 		bus_telem_req_ns = 0;
 		memset(bus_dmabufs, 0, sizeof(bus_dmabufs));
 		memset(bus_disp_present, 0, sizeof(bus_disp_present));
+		memset(bus_gpu_ready, 0, sizeof(bus_gpu_ready));
 		raw_spin_unlock_irqrestore(&bus_lock, flags);
 		req->result = 0;
 		return 0;
@@ -880,6 +884,19 @@ long fki_bus_op(struct fki_bus_req *req)
 		raw_spin_unlock_irqrestore(&bus_lock, flags);
 		if (need_refresh)
 			bus_wake_host(FKI_BUS_HOST_EV_TELEM);
+		req->result = 0;
+		return 0;
+	}
+
+	case FKI_BUS_OP_GPU_TAKE_READY: {
+		if (!req->buf || req->len < sizeof(bus_gpu_ready)) {
+			req->result = -EINVAL;
+			return -EINVAL;
+		}
+		raw_spin_lock_irqsave(&bus_lock, flags);
+		memcpy(req->buf, bus_gpu_ready, sizeof(bus_gpu_ready));
+		memset(bus_gpu_ready, 0, sizeof(bus_gpu_ready));
+		raw_spin_unlock_irqrestore(&bus_lock, flags);
 		req->result = 0;
 		return 0;
 	}
@@ -1320,6 +1337,20 @@ static long bus_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return copy_to_user((void __user *)arg, &out, sizeof(out)) ? -EFAULT : 0;
 	}
 
+	case FKI_BUS_DISPLAY_FLIP_DONE: {
+		__u32 unit = 0;
+
+		if (copy_from_user(&unit, (void __user *)arg, sizeof(unit)))
+			return -EFAULT;
+		if (unit >= FKI_MAX_DISPLAYS)
+			return -EINVAL;
+		raw_spin_lock_irqsave(&bus_lock, flags);
+		bus_displays[unit].flip_seq++;
+		raw_spin_unlock_irqrestore(&bus_lock, flags);
+		fki_event_raise(FKI_EVENT_DISPLAY);
+		return 0;
+	}
+
 	case FKI_BUS_AUDIO_NOTIFY:
 		fki_event_raise(FKI_EVENT_AUDIO);
 		return 0;
@@ -1346,6 +1377,20 @@ static long bus_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		bus_telem_req_ns = 0;
 		bus_host_events &= ~FKI_BUS_HOST_EV_TELEM;
 		raw_spin_unlock_irqrestore(&bus_lock, flags);
+		return 0;
+	}
+
+	case FKI_BUS_GPU_READY: {
+		__u32 cid = 0;
+
+		if (copy_from_user(&cid, (void __user *)arg, sizeof(cid)))
+			return -EFAULT;
+		if (cid >= FKI_BUS_GPU_CLIENTS)
+			return -EINVAL;
+		raw_spin_lock_irqsave(&bus_lock, flags);
+		bus_gpu_ready[cid >> 5] |= (1U << (cid & 31U));
+		raw_spin_unlock_irqrestore(&bus_lock, flags);
+		fki_event_raise(FKI_EVENT_GPU);
 		return 0;
 	}
 

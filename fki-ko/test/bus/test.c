@@ -490,6 +490,17 @@ static void t_multidisplay_and_dmabuf(void)
 	   "FB1 shm info");
 	fki_shm_unregister(FKI_SHM_FB1);
 
+	/* Hardware cursor plane SHM slot. */
+	CK(fki_shm_register(FKI_SHM_CURSOR, 0x31000000ULL, 4096U + 4U * 256U * 256U * 4U, 0x58435552ULL, 4ULL) == 0,
+	   "CURSOR register");
+	fki_shm_notify(FKI_SHM_CURSOR, 0ULL, 1ULL);
+	struct fki_bus_uapi_shm_info csh = { .slot = FKI_BUS_SHM_CURSOR };
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_SHM_INFO, (unsigned long)&csh) == 0 &&
+	   (csh.flags & (FKI_SHM_FLAG_ACTIVE | FKI_SHM_FLAG_NOTIFIED)) == (FKI_SHM_FLAG_ACTIVE | FKI_SHM_FLAG_NOTIFIED) &&
+	   csh.size == 4096ULL + 4ULL * 256ULL * 256ULL * 4ULL,
+	   "CURSOR shm info");
+	fki_shm_unregister(FKI_SHM_CURSOR);
+
 	/* Hot-unplug display 1. */
 	d1.connected = 0;
 	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DISPLAY_SET, (unsigned long)&d1) == 0, "display 1 disconnect");
@@ -500,6 +511,19 @@ static void t_multidisplay_and_dmabuf(void)
 	db.present = 0;
 	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DMABUF_STATE, (unsigned long)&db) == 0, "dmabuf clear");
 	CK(fki_bus_op(&p0) == 0, "cleared dmabuf must return 0");
+
+	/* Flip completion bumps flip_seq without changing topology generation and raises FKI_EVENT_DISPLAY. */
+	struct fki_bus_display gd0 = {};
+	struct fki_bus_req gf = { .op = FKI_BUS_OP_DISPLAY_GET, .unit = 0, .buf = &gd0, .len = sizeof(gd0) };
+	CK(fki_bus_op(&gf) == 0, "display 0 get before flip");
+	u32 gen_before = gd0.generation;
+	u32 flip_before = gd0.flip_seq;
+	take_events();
+	__u32 fu = 0;
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DISPLAY_FLIP_DONE, (unsigned long)&fu) == 0, "display 0 flip done");
+	CK((take_events() & FKI_EVENT_DISPLAY) == FKI_EVENT_DISPLAY, "flip done raises FKI_EVENT_DISPLAY");
+	CK(fki_bus_op(&gf) == 0 && gd0.generation == gen_before && gd0.flip_seq == flip_before + 1U,
+	   "flip done increments flip_seq without bumping topology generation");
 
 	bus_fops.release(&dummy_ino, &bf);
 }
@@ -597,6 +621,51 @@ static void t_audio_telem_and_disk_names(void)
 	bus_fops.release(&dummy_ino, &bf);
 }
 
+static void t_gpu_ready(void)
+{
+	struct file bf = {};
+	struct inode dummy_ino = {};
+	CK(bus_fops.open(&dummy_ino, &bf) == 0, "open /dev/fki-bus");
+
+	/* Reset clears any stale GPU ready bits. */
+	struct fki_bus_req rrst = { .op = FKI_BUS_OP_RESET };
+	CK(fki_bus_op(&rrst) == 0, "bus reset");
+	take_events();
+
+	__u32 cid = 5;
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_GPU_READY, (unsigned long)&cid) == 0, "gpu ready cid=5");
+	CK((take_events() & FKI_EVENT_GPU) == FKI_EVENT_GPU, "cid=5 raises FKI_EVENT_GPU");
+
+	cid = 1023;
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_GPU_READY, (unsigned long)&cid) == 0, "gpu ready cid=1023");
+	CK((take_events() & FKI_EVENT_GPU) == FKI_EVENT_GPU, "cid=1023 raises FKI_EVENT_GPU");
+
+	cid = 1024;
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_GPU_READY, (unsigned long)&cid) == -EINVAL, "cid=1024 rejected with -EINVAL");
+	CK(take_events() == 0, "invalid cid raises no event");
+
+	u32 bits[FKI_BUS_GPU_READY_WORDS];
+	memset(bits, 0xaa, sizeof(bits));
+	struct fki_bus_req rt = { .op = FKI_BUS_OP_GPU_TAKE_READY, .buf = bits, .len = sizeof(bits) };
+	CK(fki_bus_op(&rt) == 0, "take gpu ready bitmap");
+	for (unsigned i = 0; i < FKI_BUS_GPU_READY_WORDS; i++) {
+		u32 exp = 0;
+		if (i == (5U >> 5))
+			exp |= (1U << (5U & 31U));
+		if (i == (1023U >> 5))
+			exp |= (1U << (1023U & 31U));
+		CK(bits[i] == exp, "word %u expected 0x%08x got 0x%08x", i, exp, bits[i]);
+	}
+
+	/* Second take returns all zeros. */
+	memset(bits, 0xaa, sizeof(bits));
+	CK(fki_bus_op(&rt) == 0, "second take gpu ready bitmap");
+	for (unsigned i = 0; i < FKI_BUS_GPU_READY_WORDS; i++)
+		CK(bits[i] == 0, "second take word %u expected 0 got 0x%08x", i, bits[i]);
+
+	bus_fops.release(&dummy_ino, &bf);
+}
+
 int main(void)
 {
 	static const struct { const char *name; void (*fn)(void); } cases[] = {
@@ -607,6 +676,7 @@ int main(void)
 		{ "extdisk multi-slot 0..7", t_extdisk_multislot },
 		{ "multi-display & dmabuf direct present", t_multidisplay_and_dmabuf },
 		{ "audio notify, telemetry & disk names", t_audio_telem_and_disk_names },
+		{ "gpu readiness bitmap & event", t_gpu_ready },
 	};
 	int passed = 0;
 

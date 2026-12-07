@@ -15,6 +15,7 @@ SCALARS = {'uint64_t', 'uint32_t', 'int64_t', 'bool', 'uint8_t', 'size_t', 'floa
 MANUAL = set('''xm2v_last_error xm2v_device_open xm2v_device_open_direct xm2v_device_release xm2v_device_name
 xm2v_device_max_threads_per_threadgroup xm2v_buffer_new xm2v_buffer_new_page_aligned xm2v_buffer_new_no_copy
 xm2v_buffer_new_no_copy_dealloc xm2v_buffer_release xm2v_buffer_contents xm2v_buffer_length xm2v_buffer_did_modify_range
+xm2v_texture_release xm2v_texture_new_iosurface xm2v_iosurface_query xm2v_iosurface_mark_gpu_seed
 xm2v_texture_replace_region xm2v_texture_get_bytes xm2v_library_new_with_data xm2v_library_function_name_at
 xm2v_library_extern_function_name_at xm2v_library_new_function_specialized xm2v_library_new_function_specialized_zero_rest
 xm2v_library_new_function_with_descriptor xm2v_argument_encoder_constant_data xm2v_compute_pipeline_new_with_linked
@@ -26,9 +27,9 @@ xm2v_argument_encoder_set_argument_buffer xm2v_argument_encoder_set_argument_buf
 xm2v_argument_encoder_set_texture xm2v_argument_encoder_set_sampler xm2v_argument_encoder_set_compute_pipeline
 xm2v_argument_encoder_set_render_pipeline xm2v_dmabuf_present xm2v_dmabuf_release_surface'''.split())
 # creations answered (ok or not): rare, and their callers act on a failure
-SYNC_NEW = set('''xm2v_library_new_function xm2v_library_new_extern_function xm2v_compute_pipeline_new xm2v_function_new_argument_encoder
+SYNC_NEW = set('''xm2v_texture_new xm2v_library_new_function xm2v_library_new_extern_function xm2v_compute_pipeline_new xm2v_function_new_argument_encoder
 xm2v_argument_encoder_new_nested xm2v_shared_event_new_with_handle xm2v_shared_event_new_handle'''.split())
-SYNC_BOOL = set('''xm2v_device_supports_family xm2v_device_supports_texture_sample_count'''.split())
+SYNC_BOOL = set('''xm2v_device_supports_family xm2v_device_supports_texture_sample_count xm2v_device_has_unified_memory'''.split())
 # buffers the GPU may write: (function, parameter)
 WRITES = {('xm2v_blit_encoder_copy_buffer_to_buffer', 'dst'), ('xm2v_blit_encoder_copy_texture_to_buffer', 'dst'),
           ('xm2v_blit_encoder_fill_buffer', 'buf'), ('xm2v_blit_encoder_synchronize_buffer', 'buf'),
@@ -124,7 +125,7 @@ for ret, name, params in protos:
     call = f'{name}({", ".join(args)})'
     s.append(f'    if (sv_bad) {{ sv_short(h.op); {"sv_set(nid, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}')
     if isnew:
-        s.append(f'    void *o = {call}; sv_set(nid, o); if (!o) sv_fail(h.op);')
+        s.append(f'    void *o = {call}; sv_set_kind(nid, o, K_{rbase}); if (!o) sv_fail(h.op);')
         if sync: s.append('    sv_answer_u64(h.req, o != 0);')
     elif sync: s.append(f'    sv_answer_u64(h.req, (uint64_t){call});')
     elif ret == 'bool': s.append(f'    if (!{call}) sv_fail(h.op);')

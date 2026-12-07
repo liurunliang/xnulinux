@@ -6,7 +6,7 @@ use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::metal::{
-    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType,
+    BarrierScope, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType,
     DepthClipMode, FunctionOptions, IndexType, PixelFormat, PrimitiveTopologyClass, PrimitiveType,
     RenderStages, ResourceUsage, TriangleFillMode,
     SamplerAddressMode, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
@@ -30,10 +30,11 @@ use metal2vulkan_runtime::{
     VisibilityResultMode, VkBufferMemory,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 thread_local! {
@@ -416,9 +417,144 @@ pub extern "C" fn xm2v_device_open_direct(
     })
 }
 
+#[cfg(unix)]
+fn dmabuf_queues() -> &'static Mutex<HashMap<usize, CommandQueue>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, CommandQueue>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn dmabuf_queue_for(dev_ptr: *const Device, dev: &Device) -> Result<CommandQueue, String> {
+    let key = dev_ptr as usize;
+    let mut map = dmabuf_queues().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(q) = map.get(&key) {
+        return Ok(q.clone());
+    }
+    let q = dev
+        .new_command_queue()
+        .map_err(|e| format!("dmabuf command queue: {e:?}"))?;
+    map.insert(key, q.clone());
+    Ok(q)
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_device_release(dev: *mut Device) {
+    #[cfg(unix)]
+    if !dev.is_null() {
+        let mut map = dmabuf_queues().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&(dev as usize));
+    }
     release(dev);
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_device_recommended_working_set_size(dev: *const Device) -> u64 {
+    guard(0, || {
+        let dev = get(dev)?;
+        let raw = unsafe { dev.raw() };
+        let mem_props = unsafe {
+            raw.instance
+                .get_physical_device_memory_properties(raw.physical_device)
+        };
+        let heap_count = (mem_props.memory_heap_count as usize).min(vk::MAX_MEMORY_HEAPS);
+        let heaps = &mem_props.memory_heaps[..heap_count];
+        let mut heap_idx: Option<usize> = None;
+        let mut max_heap_size: u64 = 0;
+        for (i, heap) in heaps.iter().enumerate() {
+            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) && heap.size > max_heap_size {
+                max_heap_size = heap.size;
+                heap_idx = Some(i);
+            }
+        }
+        if max_heap_size == 0 {
+            for (i, heap) in heaps.iter().enumerate() {
+                if heap.size > max_heap_size {
+                    max_heap_size = heap.size;
+                    heap_idx = Some(i);
+                }
+            }
+        }
+
+        let mut working = max_heap_size;
+        let mut is_host_backed = false;
+        if let Some(idx) = heap_idx {
+            let type_count = (mem_props.memory_type_count as usize).min(vk::MAX_MEMORY_TYPES);
+            is_host_backed = mem_props.memory_types[..type_count].iter().any(|mt| {
+                mt.heap_index as usize == idx
+                    && mt.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            });
+            if dev.enables_extension(ash::ext::memory_budget::NAME) {
+                let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+                let mut props2 =
+                    vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+                unsafe {
+                    raw.instance
+                        .get_physical_device_memory_properties2(raw.physical_device, &mut props2);
+                }
+                let hb = budget.heap_budget[idx];
+                if hb > 0 {
+                    working = working.min(hb);
+                }
+            }
+        }
+
+        if is_host_backed {
+            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+                for line in meminfo.lines() {
+                    if let Some(rest) = line.strip_prefix("MemTotal:") {
+                        if let Some(kb_str) = rest.split_whitespace().next() {
+                            if let Ok(kb) = kb_str.parse::<u64>() {
+                                let host_cap = (kb.saturating_mul(1024)).saturating_mul(45) / 100;
+                                if host_cap > 0 {
+                                    working = working.min(host_cap);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        } else {
+            working = working.saturating_mul(3) / 4;
+        }
+        Ok(working.max(256 << 20))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_texture_new_iosurface(
+    _dev: *mut Device,
+    _desc: *const Xm2vTextureDesc,
+    _surface_id: u32,
+    _plane: u32,
+    _flags: u32,
+    out_state: *mut u32,
+) -> *mut Texture {
+    if !out_state.is_null() {
+        unsafe { *out_state = 0 };
+    }
+    set_error("xm2v_texture_new_iosurface is only supported by xm2v-remote");
+    std::ptr::null_mut()
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_iosurface_query(
+    _dev: *mut Device,
+    _surface_id: u32,
+    _plane: u32,
+) -> u64 {
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_iosurface_mark_gpu_seed(
+    _dev: *mut Device,
+    _surface_id: u32,
+    _plane: u32,
+    _seed: u32,
+    _sync_barrier: bool,
+) -> bool {
+    false
 }
 
 #[no_mangle]
@@ -468,6 +604,12 @@ pub extern "C" fn xm2v_device_supports_texture_sample_count(dev: *const Device, 
             .supports_texture_sample_count(count)
             .map_err(|e| format!("supports_texture_sample_count: {e:?}"))
     })
+}
+
+/// `hasUnifiedMemory`
+#[no_mangle]
+pub extern "C" fn xm2v_device_has_unified_memory(dev: *const Device) -> bool {
+    guard(true, || Ok(get(dev)?.properties().has_unified_memory))
 }
 
 /* ---- Buffers ---- */
@@ -1980,6 +2122,18 @@ pub extern "C" fn xm2v_compute_encoder_wait_fence(
 }
 
 #[no_mangle]
+pub extern "C" fn xm2v_compute_encoder_memory_barrier_with_scope(
+    enc: *mut ComputeCommandEncoder,
+    scope: u64,
+) -> bool {
+    guard(false, || {
+        let scope = raw_enum::<BarrierScope>(scope, "BarrierScope")?;
+        get_mut(enc)?.memory_barrier_with_scope(scope);
+        Ok(true)
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_end(enc: *mut ComputeCommandEncoder) -> bool {
     guard(false, || {
         take_box(enc)?
@@ -2660,6 +2814,22 @@ pub extern "C" fn xm2v_render_encoder_wait_fence(
 }
 
 #[no_mangle]
+pub extern "C" fn xm2v_render_encoder_memory_barrier_with_scope(
+    enc: *mut RenderCommandEncoder,
+    scope: u64,
+    after_stages: u64,
+    before_stages: u64,
+) -> bool {
+    guard(false, || {
+        let scope = raw_enum::<BarrierScope>(scope, "BarrierScope")?;
+        let after = raw_enum::<RenderStages>(after_stages, "RenderStages")?;
+        let before = raw_enum::<RenderStages>(before_stages, "RenderStages")?;
+        get_mut(enc)?.memory_barrier_with_scope(scope, after, before);
+        Ok(true)
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn xm2v_render_encoder_end(enc: *mut RenderCommandEncoder) -> bool {
     guard(false, || {
         take_box(enc)?
@@ -3192,6 +3362,7 @@ pub extern "C" fn xm2v_host_dmabuf_new(
     out_info: *mut Xm2vDmaBufInfo,
 ) -> *mut HostDmaBuf {
     guard(std::ptr::null_mut(), || {
+        let dev_ptr = dev as *const Device;
         let dev = get(dev)?;
         let out = get_mut(out_info)?;
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
@@ -3320,7 +3491,7 @@ pub extern "C" fn xm2v_host_dmabuf_new(
             }
         };
 
-        let queue = match dev.new_command_queue() {
+        let queue = match dmabuf_queue_for(dev_ptr, dev) {
             Ok(q) => q,
             Err(e) => {
                 unsafe { libc::close(fd) };
@@ -3329,7 +3500,7 @@ pub extern "C" fn xm2v_host_dmabuf_new(
                     raw.device.destroy_buffer(vk_buffer, None);
                     raw.device.free_memory(vk_memory, None);
                 }
-                return Err(format!("dmabuf command queue: {e:?}"));
+                return Err(e);
             }
         };
 

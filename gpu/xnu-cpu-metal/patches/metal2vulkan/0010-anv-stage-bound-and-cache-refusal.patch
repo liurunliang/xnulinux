@@ -1,0 +1,73 @@
+Upstream: steelbrain/metal2vulkan (d9236a8a11d3b90a1aa27b54e2d74d3891c4d2e5)
+Upstream-License: GPL-2.0-or-later OR LGPL-3.0-or-later
+Patch-License: GPL-2.0-or-later OR LGPL-3.0-or-later (provided under the same license as upstream)
+Subject: Raise ANV compiled stage weight bound to 131072 and cache permanent variant refusals
+
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/render.rs b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+--- a/crates/metal2vulkan-runtime/src/pipeline/render.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+@@ -284,8 +284,9 @@ pub(crate) struct Program {
+     /// `base` was compiled under stand-ins: it plans draws, which run on the variant their plans
+     /// name, never on it.
+     stand_in: bool,
+-    /// The other variants draws needed.
+-    others: Mutex<Lru<VariantKey, Arc<RenderVariant>>>,
++    /// The other variants draws needed (and permanent `Unsupported` refusals so repeated draws do
++    /// not re-run a full compile on every frame).
++    others: Mutex<Lru<VariantKey, Result<Arc<RenderVariant>, Error>>>,
+     /// The variant in the large-buffer form, compiled at creation for a state that supports
+     /// indirect command buffers ([`large_form`]), held while the state lives: what a host step's
+     /// draw of a command the GPU may write runs on, which its commit then only looks up.
+@@ -2731,10 +2732,10 @@ impl GraphicsState {
+         }
+         let mut others = lock(&self.0.others);
+         if let Some(found) = others.get(key) {
+-            return Ok(Arc::clone(found));
++            return found.clone();
+         }
+         let sources = Sources::later(&self.0.device);
+-        let found = match &self.0.descriptor {
++        let compiled = match &self.0.descriptor {
+             StateDescriptor::Vertex(descriptor) => RenderVariant::compiled(
+                 &sources,
+                 descriptor,
+@@ -2751,10 +2752,19 @@ impl GraphicsState {
+                 .compile_mesh_variant(descriptor, key, &sources.budget())
+                 .map(|pipeline| CompiledVariant::found(Remembered::Compiled(Arc::new(pipeline)))),
+         }
+-        .map_err(|error| compile_error(&self.0.device, error))?;
++        .map_err(|error| compile_error(&self.0.device, error));
++        let found = match compiled {
++            Ok(found) => found,
++            Err(error) => {
++                if matches!(error, Error::Unsupported(_)) {
++                    others.insert(key.clone(), Err(error.clone()), 1);
++                }
++                return Err(error);
++            }
++        };
+         let names = || pipeline_names(self.0.descriptor.stages());
+         let variant = RenderVariant::of(&self.0.device, key.clone(), found, names)?;
+-        others.insert(key.clone(), Arc::clone(&variant), 1);
++        others.insert(key.clone(), Ok(Arc::clone(&variant)), 1);
+         Ok(variant)
+     }
+ }
+diff --git a/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs b/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs
+--- a/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/stage_bound.rs
+@@ -61,9 +61,11 @@ use crate::lower::simd::WidestPin;
+ pub(crate) const SERIALIZED_STAGE_WEIGHT: u64 = 3 << 18;
+ 
+ /// The heaviest entry ([`crate::spirv::roll::entry_weight`]) a profile with
+-/// `DriverWorkaround::CompilerMemoryGrowsWithStageSize` is handed: the largest measured to compile
+-/// (the module docs' compiled bound).
+-pub(crate) const COMPILED_STAGE_WEIGHT: u64 = 99_109;
++/// `DriverWorkaround::CompilerMemoryGrowsWithStageSize` is handed: raised from 99,109 to 131,072
++/// so FP16-emulated graphics stages (e.g. macOS 26 WindowServer fragment shaders at ~100,408 when
++/// `ShaderFloat16` is withheld on Intel Gen9/Gen9.5 and pre-Mesa-26 ANV) compile instead of
++/// dropping draws while staying well below the 532,213 OOM threshold.
++pub(crate) const COMPILED_STAGE_WEIGHT: u64 = 131_072;
+ 
+ /// The entry weights past which a profile with each defect is not handed a module: the measured
+ /// ones in production ([`StageBounds::MEASURED`]), others in a test, so it reaches each bound with

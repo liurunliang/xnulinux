@@ -906,6 +906,32 @@ print(','.join(reversed([h[max(i - 8, 0):i] for i in range(len(h), 0, -8)])))
     done
   done
 
+  if [ "$EFF_GPU" != "off" ]; then
+    local gt cur_up cur_down want_up want_down save_rps=0
+    [ ! -s "$RUN_DIR/i915-rps" ] && save_rps=1
+    for gt in "$SYSFS_ROOT"/class/drm/card*/gt/gt*; do
+      [ -w "$gt/rps_up_threshold_pct" ] && [ -w "$gt/rps_down_threshold_pct" ] || continue
+      cur_up=$(tr -d '[:space:]' < "$gt/rps_up_threshold_pct" 2>/dev/null || true)
+      cur_down=$(tr -d '[:space:]' < "$gt/rps_down_threshold_pct" 2>/dev/null || true)
+      [[ "$cur_up" =~ ^[0-9]+$ && "$cur_down" =~ ^[0-9]+$ ]] || continue
+      want_up=25
+      want_down=10
+      [ "$cur_up" -lt "$want_up" ] && want_up="$cur_up"
+      [ "$cur_down" -lt "$want_down" ] && want_down="$cur_down"
+      [ "$want_down" -gt "$want_up" ] && want_down="$want_up"
+      if [ "$cur_up" -gt "$want_up" ] || [ "$cur_down" -gt "$want_down" ]; then
+        if [ "$save_rps" = 1 ]; then
+          # Save up before down so restore preserves down <= up.
+          printf '%s %s\n' "$gt/rps_up_threshold_pct" "$cur_up" >> "$RUN_DIR/i915-rps"
+          printf '%s %s\n' "$gt/rps_down_threshold_pct" "$cur_down" >> "$RUN_DIR/i915-rps"
+        fi
+        # Write down before up so lowering preserves down <= up.
+        echo "$want_down" > "$gt/rps_down_threshold_pct" 2>/dev/null || true
+        echo "$want_up" > "$gt/rps_up_threshold_pct" 2>/dev/null || true
+      fi
+    done
+  fi
+
   if [ -d "$SYSFS_ROOT/bus/acpi/devices/APP0001:00" ] && [ "$SMC_EFFECTIVE" != "none" ] && [ "$SMC_EFFECTIVE" != "fake" ]; then
     local smc_mod
     for smc_mod in applesmc t2smc; do
@@ -929,6 +955,12 @@ host_tuning_restore() {
     v=$(cat "$RUN_DIR/nmi-watchdog" 2>/dev/null || true)
     [ -n "$v" ] && [ -w "$PROC_ROOT/sys/kernel/nmi_watchdog" ] && echo "$v" > "$PROC_ROOT/sys/kernel/nmi_watchdog" 2>/dev/null || true
     rm -f "$RUN_DIR/nmi-watchdog"
+  fi
+  if [ -s "$RUN_DIR/i915-rps" ]; then
+    while read -r f v; do
+      [ -n "$v" ] && [ -w "$f" ] && echo "$v" > "$f" 2>/dev/null || true
+    done < "$RUN_DIR/i915-rps"
+    rm -f "$RUN_DIR/i915-rps"
   fi
   if [ -d "$SYSFS_ROOT/bus/acpi/devices/APP0001:00" ] && [ ! -d "$SYSFS_ROOT/module/applesmc" ]; then
     modprobe applesmc 2>/dev/null || true

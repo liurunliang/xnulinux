@@ -41,6 +41,7 @@
 #define FKI_BUS_SHM_FB1           3U
 #define FKI_BUS_SHM_FB2           4U
 #define FKI_BUS_SHM_FB3           5U
+#define FKI_BUS_SHM_CURSOR        6U
 #define FKI_BUS_SHM_FB_UNIT(u)    ((u) == 0U ? FKI_BUS_SHM_FB0 : (FKI_BUS_SHM_FB1 + ((u) - 1U)))
 
 /* Display flags (match FKI_DISPLAY_FLAG_* in fki.h). */
@@ -158,7 +159,7 @@ struct fki_bus_uapi_display {
 	__u32 mm_height;
 	__u32 flags;      /* FKI_BUS_DISPLAY_FLAG_* */
 	__u32 generation; /* out (ignored on set) */
-	__u32 reserved;
+	__u32 flip_seq;   /* out: incremented on each DRM page-flip completion */
 };
 
 struct fki_bus_uapi_dmabuf_state {
@@ -196,6 +197,8 @@ struct fki_bus_uapi_telemetry {
 	__u32 generation;
 };
 
+#define FKI_BUS_UAPI_GPU_CLIENTS     1024
+
 #define FKI_BUS_GET_INFO             _IOR('B', 1, struct fki_bus_uapi_info)
 #define FKI_BUS_DEV_LIST             _IOWR('B', 2, struct fki_bus_uapi_dev_list)
 #define FKI_BUS_DEV_SET              _IOW('B', 3, struct fki_bus_uapi_dev)
@@ -213,5 +216,7 @@ struct fki_bus_uapi_telemetry {
 #define FKI_BUS_DISPLAY_TAKE_PRESENT _IOR('B', 15, struct fki_bus_uapi_display_present)
 #define FKI_BUS_AUDIO_NOTIFY         _IO('B', 16)
 #define FKI_BUS_TELEM_SET            _IOW('B', 17, struct fki_bus_uapi_telemetry)
+#define FKI_BUS_DISPLAY_FLIP_DONE    _IOW('B', 18, __u32)
+#define FKI_BUS_GPU_READY            _IOW('B', 19, __u32) /* host: GPU bridge client id has bytes for the guest; raises FKI_EVENT_GPU */
 
 #endif /* _FKI_BUS_UAPI_H */

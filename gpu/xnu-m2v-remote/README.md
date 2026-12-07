@@ -26,13 +26,16 @@ gets no Metal device (and the reason from `xm2v_last_error`); it never turns to 
 - `client.c`: the stand-in library. A buffer's contents stay in the calling process. A command buffer remembers the
   buffers its encoders name; at commit the 4 KB pages that changed since they were last sent go first. Buffers the GPU
   may have written come back with the answer to `wait_until_completed`. On macOS it reaches the renderer through the
-  DRM bridge's user client (WindowServer's sandbox denies every socket); with `XM2V_REMOTE=host:port` it connects
+  DRM bridge's user client (WindowServer's sandbox denies every socket), sleeping inside `XnuDrm` selector 4 until
+  the host raises the `FKI_EVENT_GPU` readiness event rather than polling; with `XM2V_REMOTE=host:port` it connects
   itself (tests outside a sandbox, and on Linux).
 - `switch.c`: the library that is either: the real one (`libxnu_m2v_local.dylib`, loaded when it is the choice) or
   `client.c`'s functions. `into-bundle.sh` puts it into a built `XnuCpuMetal.bundle`.
-- `server.c`: `xm2v-server [ADDRESS:]PORT LOADER ICD_JSON`, a process for each connection (one Metal device of one
-  process). It listens on 127.0.0.1 unless given an address.
-- `relay.c`: `xm2v-relay HOST PORT` on the Linux host, as root, in `xnudrmd`'s place on `/dev/xnu-hostcall`.
+- `server.c`: `xm2v-server [ADDRESS:]PORT|unix:PATH LOADER ICD_JSON [CACHE_DIR]`, a multi-threaded server with one
+  worker thread per connection sharing a single Vulkan device (shader cache and memory pools), with per-connection
+  object tables cleaned up on disconnect. It listens on 127.0.0.1 unless given an address or `unix:PATH`.
+- `relay.c`: `xm2v-relay HOST PORT` on the Linux host, as root, in `xnudrmd`'s place on `/dev/xnu-hostcall`, arming
+  `POLLIN` on empty reads and notifying the guest via `/dev/fki-bus` (`FKI_BUS_GPU_READY`).
 - `t2.c`, `t2.metal`: buffers both ways, textures and pipelines, against the real library or the remote one.
   `t3.c`: what a caller may do that is easy to get wrong here (a status asked before the wait, part of a texture's
   rows, a compressed texture's blocks, a null handle to unbind, the renderer dying); the real library passes it too.

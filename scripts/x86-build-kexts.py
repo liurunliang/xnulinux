@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -108,6 +109,15 @@ def main():
     ap.add_argument("-I", dest="includes", action="append", default=[])
     ap.add_argument("-D", dest="defines", action="append", default=[])
     args = ap.parse_args()
+
+    # Keep EXTERNAL_HEADERS/linux64 in sync with xnu-patches/include/linux64*.h on incremental builds.
+    l64_src = ROOT / "xnu-patches/include"
+    l64_dst = ROOT / "build/xnu-x86_64/xnu/EXTERNAL_HEADERS/linux64"
+    if l64_dst.is_dir():
+        for hdr in l64_src.glob("linux64*.h"):
+            dst = l64_dst / hdr.name
+            if not dst.exists() or hdr.read_bytes() != dst.read_bytes():
+                shutil.copy2(hdr, dst)
 
     cpp_recipe = load_recipe("iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
     c_recipe = load_recipe("bsd/DEVELOPMENT/bsd_init.o.json")

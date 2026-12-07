@@ -30,11 +30,11 @@ TEST_SRCS := test_xnud.c xnud_udev.c xnud_drm.c xnud_input.c xnud_audio.c xnud_s
 
 all: $(OUT)
 
-$(OUT): $(SRCS) xnud.h ../../fki-ko/fki_bus_uapi.h ../hosted/xnu_audio_shm.h ../hosted/xnu_hostctl_proto.h ../../gpu/xnu-drm/xnudrm_proto.h ../../gpu/xnu-m2v-remote/dmabuf_proto.h
+$(OUT): $(SRCS) xnud.h ../../fki-ko/fki_bus_uapi.h ../hosted/xnu_audio_shm.h ../hosted/xnu_cursor_shm.h ../hosted/xnu_hostctl_proto.h ../../gpu/xnu-drm/xnudrm_proto.h ../../gpu/xnu-m2v-remote/dmabuf_proto.h
 	@mkdir -p "$(dir $(OUT))"
 	$(CC) $(ALL_CFLAGS) $(SRCS) -o $@ $(ALL_LDFLAGS)
 
-test_xnud: $(TEST_SRCS) xnud.h ../../fki-ko/fki_bus_uapi.h ../hosted/xnu_audio_shm.h ../hosted/xnu_hostctl_proto.h ../../gpu/xnu-drm/xnudrm_proto.h ../../gpu/xnu-m2v-remote/dmabuf_proto.h
+test_xnud: $(TEST_SRCS) xnud.h ../../fki-ko/fki_bus_uapi.h ../hosted/xnu_audio_shm.h ../hosted/xnu_cursor_shm.h ../hosted/xnu_hostctl_proto.h ../../gpu/xnu-drm/xnudrm_proto.h ../../gpu/xnu-m2v-remote/dmabuf_proto.h
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer $(CPPFLAGS) $(DRM_CFLAGS) $(ALSA_CFLAGS) $(PULSE_CFLAGS) -pthread $(TEST_SRCS) -o $@ $(DRM_LIBS) $(ALSA_LIBS) $(PULSE_LIBS) -pthread
 
 test: test_xnud

@@ -18,3 +18,14 @@ modules.order
 *.order
 __pycache__/
 *.pyc
+
+# Local xnud and xm2v-remote binaries
+tools/xnud/xnud
+tools/xnud/test_xnud
+gpu/xnu-m2v-remote/xm2v-server
+gpu/xnu-m2v-remote/xm2v-relay
+gpu/xnu-m2v-remote/libxnu_m2v_remote.so
+gpu/xnu-m2v-remote/t2-local
+gpu/xnu-m2v-remote/t3-local
+gpu/xnu-m2v-remote/t2-remote
+gpu/xnu-m2v-remote/t3-remote

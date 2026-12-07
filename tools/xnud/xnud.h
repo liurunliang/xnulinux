@@ -189,9 +189,17 @@ int xnud_drm_screenshot_ppm(struct xnud_drm *drm, uint32_t unit, const char *pat
 void xnud_drm_format_status(const struct xnud_drm *drm, char *buf, size_t cap);
 
 /* Pure helpers (tested directly by test_xnud.c). */
+struct xnu_cursor_unit_hdr;
 int xnud_drm_connector_priority(uint32_t conn_type);
 bool xnud_drm_dmabuf_can_reap(uint32_t fb_id, const uint32_t *active_fbs,
 			      const uint32_t *pending_fbs, size_t n_outputs);
+bool xnud_drm_read_cursor_hdr(const void *shm_base, size_t shm_size, uint32_t unit,
+			      uint32_t out_w, uint32_t out_h,
+			      struct xnu_cursor_unit_hdr *out_hdr,
+			      int *out_x, int *out_y);
+void xnud_drm_blend_cursor_row(uint8_t *rgb_row, uint32_t row_w, int32_t dst_y,
+			       const uint32_t *cursor_argb, uint32_t cur_w, uint32_t cur_h,
+			       int32_t cur_x, int32_t cur_y);
 
 /* ---- xnud_audio.c ---- */
 struct xnud_audio;
@@ -262,12 +270,13 @@ void xnud_gpu_on_timer(struct xnud_gpu *gpu, uint64_t now);
 bool xnud_gpu_needs_timer(const struct xnud_gpu *gpu);
 void xnud_gpu_format_status(const struct xnud_gpu *gpu, char *buf, size_t cap);
 
-/* Testable async TX relay primitives (used by test_xnud.c). */
+/* Testable async TX/RX relay primitives (used by test_xnud.c). */
 struct xnud_relay;
-struct xnud_relay *xnud_relay_create(void);
+struct xnud_relay *xnud_relay_create(void (*ready)(void *ctx, uint32_t cid), void *ctx);
 void xnud_relay_destroy(struct xnud_relay *r);
 int xnud_relay_add_client(struct xnud_relay *r, int fd);
 int xnud_relay_send(struct xnud_relay *r, uint32_t cid, const uint8_t *p, size_t len);
+int xnud_relay_recv(struct xnud_relay *r, uint32_t cid, uint8_t *buf, size_t max, size_t *out_len);
 int xnud_relay_close_client(struct xnud_relay *r, uint32_t cid);
 size_t xnud_relay_client_qlen(struct xnud_relay *r, uint32_t cid);
 

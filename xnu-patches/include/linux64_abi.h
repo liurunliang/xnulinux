@@ -256,6 +256,7 @@ struct linux64_chan_req {
 #define LINUX64_EVENT_BIT_NET     20U
 #define LINUX64_EVENT_BIT_DISPLAY 21U
 #define LINUX64_EVENT_BIT_AUDIO   22U
+#define LINUX64_EVENT_BIT_GPU     23U
 #define LINUX64_EVENT_BUS         (1U << LINUX64_EVENT_BIT_BUS)
 #define LINUX64_EVENT_INPUT       (1U << LINUX64_EVENT_BIT_INPUT)
 #define LINUX64_EVENT_POWER       (1U << LINUX64_EVENT_BIT_POWER)
@@ -263,20 +264,22 @@ struct linux64_chan_req {
 #define LINUX64_EVENT_NET         (1U << LINUX64_EVENT_BIT_NET)
 #define LINUX64_EVENT_DISPLAY     (1U << LINUX64_EVENT_BIT_DISPLAY)
 #define LINUX64_EVENT_AUDIO       (1U << LINUX64_EVENT_BIT_AUDIO)
+#define LINUX64_EVENT_GPU         (1U << LINUX64_EVENT_BIT_GPU)
 #define LINUX64_EVENT_BUS_MASK    (LINUX64_EVENT_BUS | LINUX64_EVENT_INPUT | LINUX64_EVENT_POWER | \
 				   LINUX64_EVENT_EXTDISK | LINUX64_EVENT_NET | LINUX64_EVENT_DISPLAY | \
-				   LINUX64_EVENT_AUDIO)
+				   LINUX64_EVENT_AUDIO | LINUX64_EVENT_GPU)
 
 /* Unified SHM slot indices (LINUX64_BUS_OP_SHM_NOTIFY / SHM_REGISTER). */
 enum linux64_shm_slot {
-	LINUX64_SHM_FB    = 0,
-	LINUX64_SHM_FB0   = 0,
-	LINUX64_SHM_AUDIO = 1,
-	LINUX64_SHM_CLIP  = 2,
-	LINUX64_SHM_FB1   = 3,
-	LINUX64_SHM_FB2   = 4,
-	LINUX64_SHM_FB3   = 5,
-	LINUX64_SHM_SLOTS = 8,
+	LINUX64_SHM_FB     = 0,
+	LINUX64_SHM_FB0    = 0,
+	LINUX64_SHM_AUDIO  = 1,
+	LINUX64_SHM_CLIP   = 2,
+	LINUX64_SHM_FB1    = 3,
+	LINUX64_SHM_FB2    = 4,
+	LINUX64_SHM_FB3    = 5,
+	LINUX64_SHM_CURSOR = 6,
+	LINUX64_SHM_SLOTS  = 8,
 };
 #define LINUX64_MAX_DISPLAYS    4U
 #define LINUX64_SHM_FB_UNIT(u)  ((u) == 0U ? (unsigned int)LINUX64_SHM_FB0 : (unsigned int)(LINUX64_SHM_FB1 + ((u) - 1U)))
@@ -301,6 +304,7 @@ enum linux64_dev_type {
 #define LINUX64_BUS_NONE          0xffffffffU
 #define LINUX64_BUS_MAX_DEVS      32U
 #define LINUX64_EXTDISK_SLOTS     8U
+#define LINUX64_BUS_GPU_CLIENTS   1024U
 
 struct linux64_bus_dev {
 	__UINT32_TYPE__ type;
@@ -380,7 +384,7 @@ struct linux64_bus_display {
 	__UINT32_TYPE__ mm_height;
 	__UINT32_TYPE__ flags;
 	__UINT32_TYPE__ generation;
-	__UINT32_TYPE__ reserved;
+	__UINT32_TYPE__ flip_seq;
 };
 
 enum linux64_bus_op_code {
@@ -401,6 +405,7 @@ enum linux64_bus_op_code {
 	LINUX64_BUS_OP_SHM_REGISTER    = 14,
 	LINUX64_BUS_OP_SHM_UNREGISTER  = 15,
 	LINUX64_BUS_OP_TELEM_READ      = 16,
+	LINUX64_BUS_OP_GPU_TAKE_READY  = 17,
 };
 
 struct linux64_bus_req {

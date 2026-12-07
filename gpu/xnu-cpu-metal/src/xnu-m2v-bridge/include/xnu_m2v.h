@@ -182,6 +182,8 @@ Xm2vDevice *xm2v_device_open(const char *loader_path, const char *icd_json_path,
 Xm2vDevice *xm2v_device_open_direct(const char *loader_path, void *direct_driver_pfn,
                                     const char *icd_json_path, const char *cache_dir);
 bool xm2v_device_supports_texture_sample_count(const Xm2vDevice *dev, uint64_t count);
+bool xm2v_device_has_unified_memory(const Xm2vDevice *dev);
+uint64_t xm2v_device_recommended_working_set_size(const Xm2vDevice *dev);
 void xm2v_device_release(Xm2vDevice *dev);
 size_t xm2v_device_name(const Xm2vDevice *dev, char *out, size_t size);
 uint64_t xm2v_device_max_buffer_length(const Xm2vDevice *dev);
@@ -217,7 +219,15 @@ Xm2vTexture *xm2v_buffer_new_texture_with_iosurface_ycbcr(
     const char *ycbcr_matrix);
 
 /* Textures */
+#define XM2V_IOSURF_FLAG_COMPOSITOR (1U << 0)
+
 Xm2vTexture *xm2v_texture_new(Xm2vDevice *dev, const Xm2vTextureDesc *desc);
+Xm2vTexture *xm2v_texture_new_iosurface(Xm2vDevice *dev, const Xm2vTextureDesc *desc,
+                                        uint32_t surface_id, uint32_t plane,
+                                        uint32_t flags, uint32_t *out_state);
+uint64_t xm2v_iosurface_query(Xm2vDevice *dev, uint32_t surface_id, uint32_t plane);
+bool xm2v_iosurface_mark_gpu_seed(Xm2vDevice *dev, uint32_t surface_id, uint32_t plane,
+                                  uint32_t seed, bool sync_barrier);
 Xm2vTexture *xm2v_texture_new_view(Xm2vTexture *tex, uint64_t pixel_format, uint64_t texture_type,
                                    uint64_t level_start, uint64_t level_len,
                                    uint64_t slice_start, uint64_t slice_len);
@@ -337,6 +347,7 @@ bool xm2v_compute_encoder_dispatch_threads(Xm2vComputeEncoder *enc,
                                            uint64_t tx, uint64_t ty, uint64_t tz);
 bool xm2v_compute_encoder_update_fence(Xm2vComputeEncoder *enc, Xm2vFence *fence);
 bool xm2v_compute_encoder_wait_fence(Xm2vComputeEncoder *enc, Xm2vFence *fence);
+bool xm2v_compute_encoder_memory_barrier_with_scope(Xm2vComputeEncoder *enc, uint64_t scope);
 bool xm2v_compute_encoder_end(Xm2vComputeEncoder *enc);
 
 /* Render Encoder */
@@ -381,6 +392,8 @@ bool xm2v_render_encoder_draw_indexed_primitives_indirect(Xm2vRenderEncoder *enc
                                                           Xm2vBuffer *indirect, uint64_t indirect_offset);
 bool xm2v_render_encoder_update_fence(Xm2vRenderEncoder *enc, Xm2vFence *fence, uint64_t after_stages);
 bool xm2v_render_encoder_wait_fence(Xm2vRenderEncoder *enc, Xm2vFence *fence, uint64_t before_stages);
+bool xm2v_render_encoder_memory_barrier_with_scope(Xm2vRenderEncoder *enc, uint64_t scope,
+                                                   uint64_t after_stages, uint64_t before_stages);
 bool xm2v_render_encoder_end(Xm2vRenderEncoder *enc);
 
 /* Blit Encoder */

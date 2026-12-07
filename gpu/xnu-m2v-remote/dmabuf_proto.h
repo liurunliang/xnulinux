@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define XM2V_DMABUF_MAGIC   0x44424631U /* "DBF1" */
-#define XM2V_DMABUF_VERSION 1U
+#define XM2V_DMABUF_VERSION 2U
 
 /* FourCC constants matching <drm/drm_fourcc.h> so server.c needs no libdrm header. */
 #define XM2V_DRM_FORMAT_XRGB8888     0x34325258U /* 'XR24' (Metal BGRA8Unorm) */
@@ -20,10 +20,13 @@
 
 enum xm2v_dmabuf_op {
 	XM2V_DMABUF_OP_REGISTER   = 1, /* 1 SCM_RIGHTS DMA-BUF fd; replies with xm2v_dmabuf_reply */
-	XM2V_DMABUF_OP_UNREGISTER = 2, /* no fd; replies with xm2v_dmabuf_reply */
+	XM2V_DMABUF_OP_UNREGISTER = 2, /* no fd; generation=0 drops all for surface_id */
+	XM2V_DMABUF_OP_ACQUIRE    = 3, /* no fd; returns busy active/pending generations for surface_id */
+	XM2V_DMABUF_OP_PRESENT    = 4, /* no fd; marks (surface_id, generation) as latest completed blit */
 };
 
 #define XM2V_DMABUF_FLAG_DEDICATED (1U << 0)
+#define XM2V_DMABUF_FLAG_PINGPONG  (1U << 1) /* retain sibling generation(s) of surface_id */
 
 struct xm2v_dmabuf_msg {
 	uint32_t magic;
@@ -43,7 +46,9 @@ struct xm2v_dmabuf_msg {
 
 struct xm2v_dmabuf_reply {
 	uint32_t magic;
-	int32_t  status; /* 0 = OK, negative errno on failure */
+	int32_t  status;      /* 0 = OK, negative errno on failure */
+	uint32_t active_gen;  /* generation currently scanned out for surface_id (0 if none) */
+	uint32_t pending_gen; /* generation queued for next page flip for surface_id (0 if none) */
 };
 
 /* Host-side Rust bridge exports (libxnu_m2v.so) used by xm2v-server on Linux. */

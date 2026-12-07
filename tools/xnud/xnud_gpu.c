@@ -3,10 +3,12 @@
  * xnud_gpu.c: Non-blocking /dev/xnu-hostcall Metal-to-Vulkan relay and isolated
  * xm2v-server child process supervisor for xnud.
  *
- * Preserves the non-blocking socket + per-client outbound queue + async poll()
- * TX pump + 20 ms bounded backpressure pacing that prevents XNU pmap TLB flush
- * IPI timeouts during slow Vulkan shader compiles, while supervising xm2v-server
- * in its own process group with automatic crash restart and clean teardown.
+ * Uses non-blocking sockets with per-client outbound queues, an async poll()
+ * TX/RX pump with bounded backpressure pacing (preventing XNU pmap TLB flush
+ * IPI timeouts during slow Vulkan shader compiles), and event-driven RX
+ * readiness notifications via FKI_BUS_GPU_READY (no polling sleeps), while
+ * supervising xm2v-server in its own process group with automatic crash
+ * restart and clean teardown.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -22,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -30,18 +33,20 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../../fki-ko/fki_bus_uapi.h"
 #include "../../gpu/xnu-drm/xnudrm_proto.h"
 #include "xnud.h"
 
 #define MAX_GPU_CLIENTS 1024
+_Static_assert(MAX_GPU_CLIENTS == FKI_BUS_UAPI_GPU_CLIENTS,
+	       "MAX_GPU_CLIENTS must match FKI_BUS_UAPI_GPU_CLIENTS");
 
 enum {
 	CONNECT_MS    = 1000,
 	RETRY_MS      = 3000,
-	MAX_WAIT_US   = 250,
 	MAX_TX_QUEUE  = 256 << 20,
 	TX_PACE_BYTES = 16 << 20,
-	TX_PACE_MS    = 20,
+	TX_PACE_MS    = 2,
 	TX_SHRINK_CAP = 4 << 20,
 };
 
@@ -50,6 +55,7 @@ struct gpu_client {
 	bool active;
 	bool closing;
 	bool dead;
+	bool rx_armed;
 	uint8_t *q;
 	size_t q_head;
 	size_t q_len;
@@ -58,6 +64,8 @@ struct gpu_client {
 
 struct xnud_relay {
 	struct gpu_client clients[MAX_GPU_CLIENTS];
+	void (*ready)(void *ctx, uint32_t cid);
+	void *ready_ctx;
 	pthread_mutex_t mu;
 	pthread_cond_t cv;
 	int wake[2];
@@ -86,6 +94,7 @@ struct xnud_gpu {
 
 	struct xnud_relay *relay;
 	int hc_fd;
+	int bus_fd;
 	int stopping;
 	int hc_done;
 	pthread_t hc_tid;
@@ -127,6 +136,7 @@ static void client_reap_locked(struct gpu_client *c)
 	c->active = false;
 	c->closing = false;
 	c->dead = false;
+	c->rx_armed = false;
 }
 
 static void *tx_pump_thread(void *arg)
@@ -134,6 +144,7 @@ static void *tx_pump_thread(void *arg)
 	struct xnud_relay *r = arg;
 	struct pollfd pfds[1 + MAX_GPU_CLIENTS];
 	int slot_map[1 + MAX_GPU_CLIENTS];
+	uint32_t ready_cids[MAX_GPU_CLIENTS];
 
 	for (;;) {
 		nfds_t nfds = 0;
@@ -149,9 +160,14 @@ static void *tx_pump_thread(void *arg)
 				client_reap_locked(c);
 				continue;
 			}
-			if (c->q_len > 0 && !c->dead && c->fd >= 0) {
+			short ev = 0;
+			if (c->q_len > 0 && !c->dead && c->fd >= 0)
+				ev |= POLLOUT;
+			if (c->rx_armed && c->fd >= 0)
+				ev |= POLLIN;
+			if (ev != 0) {
 				slot_map[nfds] = i;
-				pfds[nfds++] = (struct pollfd){ .fd = c->fd, .events = POLLOUT };
+				pfds[nfds++] = (struct pollfd){ .fd = c->fd, .events = ev };
 			}
 		}
 		pthread_mutex_unlock(&r->mu);
@@ -172,15 +188,21 @@ static void *tx_pump_thread(void *arg)
 
 		pthread_mutex_lock(&r->mu);
 		bool drained_any = false;
+		size_t n_ready = 0;
 		for (nfds_t k = 1; k < nfds; k++) {
 			if (!pfds[k].revents)
 				continue;
-			struct gpu_client *c = &r->clients[slot_map[k]];
+			int cid = slot_map[k];
+			struct gpu_client *c = &r->clients[cid];
 			if (!c->active)
 				continue;
 			if (c->closing) {
 				client_reap_locked(c);
 				continue;
+			}
+			if (c->rx_armed && (pfds[k].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+				c->rx_armed = false;
+				ready_cids[n_ready++] = (uint32_t)cid;
 			}
 			if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
 				c->dead = true;
@@ -190,47 +212,56 @@ static void *tx_pump_thread(void *arg)
 				drained_any = true;
 				continue;
 			}
-			while (c->q_len > 0) {
-				ssize_t w = send(c->fd, c->q + c->q_head, c->q_len,
-						 MSG_DONTWAIT | MSG_NOSIGNAL);
-				if (w > 0) {
-					c->q_head += (size_t)w;
-					c->q_len -= (size_t)w;
-					drained_any = true;
-				} else if (w < 0 && errno == EINTR) {
-					continue;
-				} else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-					break;
-				} else {
-					c->dead = true;
-					free(c->q);
-					c->q = NULL;
-					c->q_head = c->q_len = c->q_cap = 0;
-					drained_any = true;
-					break;
+			if (c->q_len > 0 && (pfds[k].revents & POLLOUT)) {
+				while (c->q_len > 0) {
+					ssize_t w = send(c->fd, c->q + c->q_head, c->q_len,
+							 MSG_DONTWAIT | MSG_NOSIGNAL);
+					if (w > 0) {
+						c->q_head += (size_t)w;
+						c->q_len -= (size_t)w;
+						drained_any = true;
+					} else if (w < 0 && errno == EINTR) {
+						continue;
+					} else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+						break;
+					} else {
+						c->dead = true;
+						free(c->q);
+						c->q = NULL;
+						c->q_head = c->q_len = c->q_cap = 0;
+						drained_any = true;
+						break;
+					}
 				}
-			}
-			if (c->q_len == 0) {
-				c->q_head = 0;
-				if (c->q_cap > TX_SHRINK_CAP) {
-					free(c->q);
-					c->q = NULL;
-					c->q_cap = 0;
+				if (c->q_len == 0) {
+					c->q_head = 0;
+					if (c->q_cap > TX_SHRINK_CAP) {
+						free(c->q);
+						c->q = NULL;
+						c->q_cap = 0;
+					}
 				}
 			}
 		}
 		if (drained_any)
 			pthread_cond_broadcast(&r->cv);
 		pthread_mutex_unlock(&r->mu);
+
+		if (r->ready) {
+			for (size_t i = 0; i < n_ready; i++)
+				r->ready(r->ready_ctx, ready_cids[i]);
+		}
 	}
 	return NULL;
 }
 
-struct xnud_relay *xnud_relay_create(void)
+struct xnud_relay *xnud_relay_create(void (*ready)(void *ctx, uint32_t cid), void *ctx)
 {
 	struct xnud_relay *r = calloc(1, sizeof(*r));
 	if (!r)
 		return NULL;
+	r->ready = ready;
+	r->ready_ctx = ctx;
 	for (int i = 0; i < MAX_GPU_CLIENTS; i++)
 		r->clients[i].fd = -1;
 	r->wake[0] = r->wake[1] = -1;
@@ -386,6 +417,49 @@ int xnud_relay_send(struct xnud_relay *r, uint32_t cid, const uint8_t *p, size_t
 	return st;
 }
 
+int xnud_relay_recv(struct xnud_relay *r, uint32_t cid, uint8_t *buf, size_t max, size_t *out_len)
+{
+	if (out_len)
+		*out_len = 0;
+	int fd = -1;
+	bool was_dead = false;
+	pthread_mutex_lock(&r->mu);
+	struct gpu_client *c = (cid > 0 && cid < MAX_GPU_CLIENTS) ? &r->clients[cid] : NULL;
+	if (c && c->active && !c->closing) {
+		fd = c->fd;
+		was_dead = c->dead;
+	}
+	pthread_mutex_unlock(&r->mu);
+	if (fd < 0)
+		return -EBADF;
+
+	ssize_t n = recv(fd, buf, max, MSG_DONTWAIT);
+	if (n > 0) {
+		if (out_len)
+			*out_len = (size_t)n;
+		return 0;
+	}
+	if (n == 0)
+		return -EPIPE;
+	int err = errno;
+	if (err != EAGAIN && err != EWOULDBLOCK && err != EINTR)
+		return -EPIPE;
+	if (was_dead)
+		return -EPIPE;
+
+	bool need_wake = false;
+	pthread_mutex_lock(&r->mu);
+	c = &r->clients[cid];
+	if (c->active && !c->closing && c->fd == fd && !c->rx_armed) {
+		c->rx_armed = true;
+		need_wake = true;
+	}
+	pthread_mutex_unlock(&r->mu);
+	if (need_wake)
+		wake_relay(r);
+	return 0;
+}
+
 int xnud_relay_close_client(struct xnud_relay *r, uint32_t cid)
 {
 	int st = 0;
@@ -396,6 +470,7 @@ int xnud_relay_close_client(struct xnud_relay *r, uint32_t cid)
 		st = -EBADF;
 	} else {
 		c->closing = true;
+		c->rx_armed = false;
 		free(c->q);
 		c->q = NULL;
 		c->q_head = c->q_len = c->q_cap = 0;
@@ -502,7 +577,7 @@ static bool spawn_xm2v_server(struct xnud_gpu *gpu)
 		sigemptyset(&empty);
 		sigprocmask(SIG_SETMASK, &empty, NULL);
 
-		/* Place xm2v-server and all forked per-client workers in one process group. */
+		/* Place xm2v-server in its own process group for clean teardown. */
 		(void)setpgid(0, 0);
 		(void)prctl(PR_SET_PDEATHSIG, SIGTERM);
 
@@ -685,45 +760,12 @@ static void *hostcall_thread(void *arg)
 		case XNUDRM_IOCTL:
 			if (h->arg0 == 1) {
 				st = xnud_relay_send(gpu->relay, h->client, payload, h->payload_len);
-			} else if (h->arg0 == 2 || h->arg0 == 3) {
-				int fd = -1;
-				bool was_dead = false;
-				pthread_mutex_lock(&gpu->relay->mu);
-				struct gpu_client *c = (h->client > 0 && h->client < MAX_GPU_CLIENTS)
-							   ? &gpu->relay->clients[h->client] : NULL;
-				if (c && c->active && !c->closing) {
-					fd = c->fd;
-					was_dead = c->dead;
-				}
-				pthread_mutex_unlock(&gpu->relay->mu);
-				if (fd < 0) {
-					st = -EBADF;
-					break;
-				}
-				uint64_t raw_max = (h->arg0 == 3) ? (h->arg1 & 0xffffffffULL) : h->arg1;
-				size_t max = (raw_max < XNUDRM_MAX_MSG - 4096)
-						 ? (size_t)raw_max : (XNUDRM_MAX_MSG - 4096);
-				ssize_t r = recv(fd, rpayload, max, MSG_DONTWAIT);
-				if (h->arg0 == 3 && r < 0 &&
-				    (errno == EAGAIN || errno == EWOULDBLOCK) && !was_dead) {
-					uint32_t wait_us = (uint32_t)(h->arg1 >> 32);
-					if (!wait_us)
-						wait_us = 150;
-					if (wait_us > MAX_WAIT_US)
-						wait_us = MAX_WAIT_US;
-					struct pollfd pfd = { .fd = fd, .events = POLLIN };
-					struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)wait_us * 1000L };
-					if (ppoll(&pfd, 1, &ts, NULL) > 0)
-						r = recv(fd, rpayload, max, MSG_DONTWAIT);
-				}
-				if (r > 0)
-					rlen = (uint32_t)r;
-				else if (r == 0)
-					st = -EPIPE;
-				else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-					st = -EPIPE;
-				else if (was_dead)
-					st = -EPIPE;
+			} else if (h->arg0 == 2) {
+				size_t max = (h->arg1 < XNUDRM_MAX_MSG - 4096)
+						 ? (size_t)h->arg1 : (XNUDRM_MAX_MSG - 4096);
+				size_t got = 0;
+				st = xnud_relay_recv(gpu->relay, h->client, rpayload, max, &got);
+				rlen = (uint32_t)got;
 			} else {
 				st = -ENOSYS;
 			}
@@ -781,6 +823,17 @@ static bool parse_gpu_target(struct xnud_gpu *gpu, const char *target)
 	return true;
 }
 
+static void gpu_ready_cb(void *ctx, uint32_t cid)
+{
+	struct xnud_gpu *gpu = ctx;
+	if (!gpu || gpu->bus_fd < 0)
+		return;
+	__u32 u = cid;
+	if (ioctl(gpu->bus_fd, FKI_BUS_GPU_READY, &u) < 0 &&
+	    !__atomic_load_n(&gpu->stopping, __ATOMIC_ACQUIRE))
+		xnud_err("gpu", "FKI_BUS_GPU_READY(%u) failed: %s", cid, strerror(errno));
+}
+
 struct xnud_gpu *xnud_gpu_start(const struct xnud_config *cfg)
 {
 	if (!cfg || cfg->gpu_mode == XNUD_GPU_OFF)
@@ -791,6 +844,7 @@ struct xnud_gpu *xnud_gpu_start(const struct xnud_config *cfg)
 		return NULL;
 	gpu->mode = cfg->gpu_mode;
 	gpu->hc_fd = -1;
+	gpu->bus_fd = -1;
 	gpu->server_pid = -1;
 	gpu->server_pgid = -1;
 	gpu->backoff_ms = 200;
@@ -840,9 +894,18 @@ struct xnud_gpu *xnud_gpu_start(const struct xnud_config *cfg)
 		close(probe);
 	}
 
-	gpu->relay = xnud_relay_create();
+	const char *bus_path = (cfg->bus_dev_path && cfg->bus_dev_path[0])
+				   ? cfg->bus_dev_path : FKI_BUS_DEV_PATH;
+	gpu->bus_fd = open(bus_path, O_RDWR | O_CLOEXEC);
+	if (gpu->bus_fd < 0) {
+		xnud_err("gpu", "cannot open %s: %s", bus_path, strerror(errno));
+		xnud_gpu_stop(gpu);
+		return NULL;
+	}
+
+	gpu->relay = xnud_relay_create(gpu_ready_cb, gpu);
 	if (!gpu->relay) {
-		xnud_err("gpu", "failed to start async TX relay");
+		xnud_err("gpu", "failed to start async TX/RX relay");
 		xnud_gpu_stop(gpu);
 		return NULL;
 	}
@@ -887,6 +950,10 @@ void xnud_gpu_stop(struct xnud_gpu *gpu)
 	if (gpu->relay) {
 		xnud_relay_destroy(gpu->relay);
 		gpu->relay = NULL;
+	}
+	if (gpu->bus_fd >= 0) {
+		close(gpu->bus_fd);
+		gpu->bus_fd = -1;
 	}
 	if (gpu->mode == XNUD_GPU_LOCAL_VK)
 		kill_xm2v_server_group(gpu);

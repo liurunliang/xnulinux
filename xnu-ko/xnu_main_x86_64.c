@@ -150,11 +150,12 @@ _Static_assert(sizeof(struct fki_bus_req) == sizeof(struct linux64_bus_req) &&
 	       sizeof(struct fki_bus_extdisk) == sizeof(struct linux64_bus_extdisk) &&
 	       sizeof(struct fki_bus_telemetry) == sizeof(struct linux64_bus_telemetry) &&
 	       sizeof(struct fki_bus_display) == sizeof(struct linux64_bus_display) &&
-	       (int)FKI_BUS_OP_TELEM_READ == (int)LINUX64_BUS_OP_TELEM_READ,
+	       (int)FKI_BUS_OP_TELEM_READ == (int)LINUX64_BUS_OP_TELEM_READ &&
+	       (int)FKI_BUS_OP_GPU_TAKE_READY == (int)LINUX64_BUS_OP_GPU_TAKE_READY,
 	       "fki bus ABI must match linux64_abi.h");
 
 #define ACCT_N 64
-#define ACCT_BUS_OPS 17
+#define ACCT_BUS_OPS 18
 static unsigned long acct_ticks_slot[LINUX64_CPU_SLOTS][ACCT_N];
 static unsigned long acct_calls_slot[LINUX64_CPU_SLOTS][ACCT_N];
 static unsigned long acct_bus_slot[LINUX64_CPU_SLOTS][ACCT_BUS_OPS];
@@ -668,7 +669,7 @@ static int perf_fn(void *arg)
 			static const char *const bnames[ACCT_BUS_OPS] = {
 				"rst", "tbl", "in", "pwr", "blg", "bls",
 				"xst", "xrw", "xsy", "xej", "xds", "shm",
-				"dgt", "dpr", "srg", "sun", "tlm"
+				"dgt", "dpr", "srg", "sun", "tlm", "gpu"
 			};
 			unsigned long bdelta[ACCT_BUS_OPS];
 			for (unsigned op = 0; op < ACCT_BUS_OPS; op++) {
@@ -686,7 +687,7 @@ static int perf_fn(void *arg)
 			p = put_dec(p, end, bdelta[FKI_BUS_OP_EXTDISK_STATE] + bdelta[FKI_BUS_OP_EXTDISK_RW]);
 			p = put_str(p, end, ",shm=");
 			p = put_dec(p, end, bdelta[FKI_BUS_OP_SHM_NOTIFY]);
-			for (unsigned op = 0; op < 12 && p < end - 20; op++) {
+			for (unsigned op = 0; op < ACCT_BUS_OPS && p < end - 20; op++) {
 				if (op == FKI_BUS_OP_INPUT_READ || op == FKI_BUS_OP_POWER_READ ||
 				    op == FKI_BUS_OP_EXTDISK_STATE || op == FKI_BUS_OP_EXTDISK_RW ||
 				    op == FKI_BUS_OP_SHM_NOTIFY)
@@ -944,13 +945,15 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		struct fki_bus_req fq;
 
 		if (q->op == LINUX64_BUS_OP_SHM_REGISTER) {
-			/* Dynamic guest-allocated secondary display SHM slots (FB1..FB3). */
+			/* Dynamic guest-allocated SHM slots (FB1..FB3, CURSOR). */
 			unsigned int sl = q->unit;
 			u64_t gpa = q->arg0;
 			u64_t sz = q->arg1;
 			u64_t m0 = 0, m1 = 0;
+			int valid_slot = (sl >= FKI_SHM_FB1 && sl < FKI_SHM_FB1 + (FKI_MAX_DISPLAYS - 1U)) ||
+					 (sl == FKI_SHM_CURSOR);
 
-			if (sl < FKI_SHM_FB1 || sl >= FKI_SHM_FB1 + (FKI_MAX_DISPLAYS - 1U) ||
+			if (!valid_slot ||
 			    !img.region.pa || !sz || (gpa & 4095ULL) || (sz & 4095ULL) ||
 			    gpa >= img.region.size || sz > img.region.size - gpa) {
 				q->result = -22;
@@ -966,8 +969,10 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		}
 		if (q->op == LINUX64_BUS_OP_SHM_UNREGISTER) {
 			unsigned int sl = q->unit;
+			int valid_slot = (sl >= FKI_SHM_FB1 && sl < FKI_SHM_FB1 + (FKI_MAX_DISPLAYS - 1U)) ||
+					 (sl == FKI_SHM_CURSOR);
 
-			if (sl < FKI_SHM_FB1 || sl >= FKI_SHM_FB1 + (FKI_MAX_DISPLAYS - 1U)) {
+			if (!valid_slot) {
 				q->result = -22;
 				return 0;
 			}
@@ -1818,6 +1823,7 @@ static int run_m2_boot(void)
 	fki_shm_unregister(FKI_SHM_FB3);
 	fki_shm_unregister(FKI_SHM_AUDIO);
 	fki_shm_unregister(FKI_SHM_CLIP);
+	fki_shm_unregister(FKI_SHM_CURSOR);
 	xnu_bus_reset();
 	fki_console_reset();
 	if (nv_file && nv_dt_ptr) {
@@ -1888,6 +1894,7 @@ static void xnu_cleanup(void)
 	fki_shm_unregister(FKI_SHM_FB3);
 	fki_shm_unregister(FKI_SHM_AUDIO);
 	fki_shm_unregister(FKI_SHM_CLIP);
+	fki_shm_unregister(FKI_SHM_CURSOR);
 	xnu_bus_reset();
 	fki_console_reset();
 	if (nv_file && nv_dt_ptr) {
