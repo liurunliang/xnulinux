@@ -280,6 +280,25 @@ int xnud_relay_recv(struct xnud_relay *r, uint32_t cid, uint8_t *buf, size_t max
 int xnud_relay_close_client(struct xnud_relay *r, uint32_t cid);
 size_t xnud_relay_client_qlen(struct xnud_relay *r, uint32_t cid);
 
+/* Testable memfd/hostcall SHM mapping table for zero-copy Metal buffers. */
+struct xnudrm_range;
+struct xnud_pin_ops {
+	int (*pin_and_xlate)(void *ctx, void *va, size_t size,
+			     struct xnudrm_range **out_ranges, uint32_t *out_nranges);
+	void (*unpin)(void *ctx, void *va, size_t size);
+};
+struct xnud_shm_table;
+struct xnud_shm_table *xnud_shm_table_create(const struct xnud_pin_ops *ops, void *ops_ctx);
+void xnud_shm_table_destroy(struct xnud_shm_table *t);
+/* Returns 1 if message processed (or EAGAIN), 0 if connection closed/fatal. */
+int xnud_shm_on_seqpacket(struct xnud_shm_table *t, int conn_fd);
+void xnud_shm_on_disconnect(struct xnud_shm_table *t, int conn_fd);
+int xnud_shm_handle_map(struct xnud_shm_table *t, uint32_t cid, uint64_t handle,
+			uint64_t *out_size, const struct xnudrm_range **out_ranges,
+			uint32_t *out_nranges);
+int xnud_shm_handle_unmap(struct xnud_shm_table *t, uint32_t cid, uint64_t handle);
+void xnud_shm_handle_close_cid(struct xnud_shm_table *t, uint32_t cid);
+
 /* ---- xnud_power.c ---- */
 struct xnud_power;
 

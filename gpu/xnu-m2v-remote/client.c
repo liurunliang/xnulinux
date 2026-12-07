@@ -26,6 +26,7 @@
 #endif
 #include "xnu_m2v.h"
 #include "proto.h"
+#include "shm_proto.h"
 #ifdef __APPLE__
 #include <IOKit/IOKitLib.h>
 #include "xnudrm_proto.h"
@@ -54,7 +55,7 @@ struct xh {
     uint64_t serial;	// ids are used again: this is not
     uint64_t fmt;	// a texture's pixel format, 0 when it was not said
     // a buffer
-    uint8_t *mem; uint64_t len; uint64_t *hash; uint64_t opts; bool mapped;
+    uint8_t *mem; uint64_t len; uint64_t *hash; uint64_t opts, map_id; bool mapped, direct_mapped;
     struct xh *last_cb; uint32_t last_idx;
     uint64_t cached[2]; bool have[2];	// gpu address / resource id
     // a command buffer
@@ -139,12 +140,25 @@ static struct xh *xr_new(uint32_t kind, struct xh *first) {
     if (kind == K_Xm2vComputeEncoder || kind == K_Xm2vRenderEncoder || kind == K_Xm2vBlitEncoder) h->parent = first;
     return h;
 }
+#ifdef __APPLE__
+static int xr_shm_supported = 1;
+#endif
+
 static void xr_free(struct xh *h) {
     if (!h) return;
     if (xr_nfree == xr_capfree) { xr_capfree = xr_capfree ? xr_capfree * 2 : 1024; xr_free_ids = realloc(xr_free_ids, xr_capfree * sizeof *xr_free_ids); }
     xr_free_ids[xr_nfree++] = h->id;
     xr_tab[h->id] = 0;
-    if (h->mem) { if (h->mapped) munmap(h->mem, (h->len + 16383) & ~16383ull); else free(h->mem); }
+    if (h->mem) {
+#ifdef __APPLE__
+        if (h->direct_mapped && xr_conn && h->map_id) {
+            uint64_t mid = h->map_id;
+            IOConnectCallScalarMethod(xr_conn, 2, &mid, 1, 0, 0);
+        } else
+#endif
+        if (h->mapped) munmap(h->mem, (h->len + 16383) & ~16383ull);
+        else free(h->mem);
+    }
     free(h->hash); free(h->ref); free(h->refw); free(h->err);
     h->id = 0; h->kind = 0;
     free(h);
@@ -305,7 +319,7 @@ static void xr_hash_all(struct xh *b) { for (uint64_t i = 0, n = xr_pages(b->len
 static bool xr_cpu_visible(const struct xh *b) { return ((b->opts >> 4) & 15) != 2; }	// not MTLStorageModePrivate
 // Sends the pages of a buffer that are not what the server has.
 static void xr_sync_buffer(struct xh *b) {
-    if (!b->mem || !xr_cpu_visible(b)) return;
+    if (!b->mem || b->direct_mapped || !xr_cpu_visible(b)) return;
     uint64_t n = xr_pages(b->len), run = ~0ull;
     xm2v_remote_hashed += b->len;
     for (uint64_t i = 0; i <= n; i++) {
@@ -338,9 +352,9 @@ static void xr_take_ranges(const uint8_t *d, const uint8_t *end, struct xh *only
         uint64_t id, off, len; memcpy(&id, d, 8); memcpy(&off, d + 8, 8); memcpy(&len, d + 16, 8); d += 24;
         struct xh *b = only ? only : id < xr_ntab ? xr_tab[id] : 0;
         if (len > (uint64_t)(end - d)) break;
-        if (b && b->kind == K_Xm2vBuffer && b->mem && off <= b->len && len <= b->len - off) {
+        if (b && b->kind == K_Xm2vBuffer && b->mem && !b->direct_mapped && off <= b->len && len <= b->len - off) {
             memcpy(b->mem + off, d, len);
-            if (!only) for (uint64_t p = off / XR_PAGE; p * XR_PAGE < off + len; p++) b->hash[p] = xr_hash(b->mem + p * XR_PAGE, xr_page_len(b, p));
+            if (!only && b->hash) for (uint64_t p = off / XR_PAGE; p * XR_PAGE < off + len; p++) b->hash[p] = xr_hash(b->mem + p * XR_PAGE, xr_page_len(b, p));
         }
         d += (len + 7) & ~7ull;
     }
@@ -348,6 +362,58 @@ static void xr_take_ranges(const uint8_t *d, const uint8_t *end, struct xh *only
 
 static Xm2vBuffer *xr_buffer_new(Xm2vDevice *dev, uint64_t length, uint64_t opts, const void *bytes, uint64_t aligned) {
     if (!length) return 0;
+#ifdef __APPLE__
+    if (xr_conn && !aligned && length >= 16384 && length <= (1ULL << 30) &&
+        ((opts >> 4) & 15) != 2 && __atomic_load_n(&xr_shm_supported, __ATOMIC_RELAXED)) {
+        xr_lock();
+        if (!xr_dead) {
+            struct xh *sb = xr_new(K_Xm2vBuffer, 0);
+            sb->len = length; sb->opts = opts;
+            uint8_t *sm = xr_begin(OP_BUFFER_NEW_SHARED, xr_req());
+            uint64_t req = xr_cur_req;
+            sm = xr_u64(sm, sb->id); sm = xr_u64(sm, XID(dev)); sm = xr_u64(sm, length);
+            sm = xr_u64(sm, opts); sm = xr_u64(sm, 0ULL);
+            xr_end(sm);
+            uint64_t shm_handle = xr_wait_u64(req);	// drops xr_mu
+            if (shm_handle == XM2V_SHM_UNSUPPORTED) {
+                __atomic_store_n(&xr_shm_supported, 0, __ATOMIC_RELAXED);
+            } else if (shm_handle != 0) {
+                uint64_t mem_len = (length + 4095ULL) & ~4095ULL;
+                uint64_t in[2] = { shm_handle, mem_len };
+                uint64_t out[2] = { 0, 0 };
+                uint32_t nout = 2;
+                kern_return_t kr = IOConnectCallScalarMethod(xr_conn, 1, in, 2, out, &nout);
+                if (kr == KERN_SUCCESS && nout == 2 && out[0] != 0 && out[1] != 0) {
+                    sb->mem = (uint8_t *)(uintptr_t)out[0];
+                    sb->map_id = out[1];
+                    sb->direct_mapped = true;
+                    if (bytes) {
+                        memcpy(sb->mem, bytes, (size_t)length);
+                        if (((opts >> 4) & 15) == 1)
+                            xm2v_buffer_did_modify_range((const Xm2vBuffer *)sb, 0, length);
+                    }
+                    return (Xm2vBuffer *)sb;
+                }
+                xr_lock();
+                if (!xr_dead) {
+                    uint8_t *rm = xr_begin(OP_xm2v_buffer_release, 0);
+                    rm = xr_u64(rm, sb->id);
+                    xr_end(rm);
+                }
+                xr_free(sb);
+                xr_unlock();
+                sb = 0;
+            }
+            if (sb) {
+                xr_lock();
+                xr_free(sb);
+                xr_unlock();
+            }
+        } else {
+            xr_unlock();
+        }
+    }
+#endif
     xr_lock();
     struct xh *b = xr_new(K_Xm2vBuffer, 0);
     b->len = length; b->opts = opts;
@@ -385,7 +451,17 @@ void xm2v_buffer_release(Xm2vBuffer *buf) {
 }
 void *xm2v_buffer_contents(const Xm2vBuffer *buf) { return buf ? ((const struct xh *)buf)->mem : 0; }
 uint64_t xm2v_buffer_length(const Xm2vBuffer *buf) { return buf ? ((const struct xh *)buf)->len : 0; }
-void xm2v_buffer_did_modify_range(const Xm2vBuffer *buf, uint64_t location, uint64_t length) { (void)buf; (void)location; (void)length; }	// found at commit
+void xm2v_buffer_did_modify_range(const Xm2vBuffer *buf, uint64_t location, uint64_t length) {
+    const struct xh *b = (const struct xh *)buf;
+    if (!b || !b->direct_mapped || ((b->opts >> 4) & 15) != 1 || !length) return;
+    xr_lock();
+    if (!xr_dead) {
+        uint8_t *m = xr_begin(OP_xm2v_buffer_did_modify_range, 0);
+        m = xr_u64(m, b->id); m = xr_u64(m, location); m = xr_u64(m, length);
+        xr_end(m);
+    }
+    xr_unlock();
+}
 static uint64_t xr_cached_u64(struct xh *h, int which, uint32_t op) {
     if (!h) return 0;
     xr_lock();
@@ -428,6 +504,7 @@ static bool xr_connect(void) {
         if (kr != KERN_SUCCESS) { xr_conn = 0; snprintf(xr_err, sizeof xr_err, "no way to the renderer: the bridge's user client did not open (%#x)", kr); return false; }
         xr_kout = malloc(sizeof(struct xnudrm_hdr) + XNUDRM_MAX_MSG); xr_kin = malloc(sizeof(struct xnudrm_hdr) + XNUDRM_MAX_MSG);
         xr_fd = 0;	// "connected"
+        __atomic_store_n(&xr_shm_supported, 1, __ATOMIC_RELAXED);
         xr_start_threads();
         return true;
     }
@@ -767,7 +844,7 @@ static void xr_lost(struct xh *cb) {
 static uint8_t *xr_written(uint8_t *m, const struct xh *cb) {
     uint8_t *count = m; uint64_t n = 0; m += 8;
     for (uint32_t i = 0; i < cb->nref && n < 4096; i++)
-        if (cb->refw[i] && cb->ref[i]->kind == K_Xm2vBuffer && xr_cpu_visible(cb->ref[i])) { m = xr_u64(m, cb->ref[i]->id); n++; }
+        if (cb->refw[i] && cb->ref[i]->kind == K_Xm2vBuffer && !cb->ref[i]->direct_mapped && xr_cpu_visible(cb->ref[i])) { m = xr_u64(m, cb->ref[i]->id); n++; }
     xr_u64(count, n);
     return m;
 }

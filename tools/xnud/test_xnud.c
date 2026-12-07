@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -30,6 +31,8 @@
 #include "../hosted/xnu_audio_shm.h"
 #include "../hosted/xnu_cursor_shm.h"
 #include "dmabuf_proto.h"
+#include "shm_proto.h"
+#include "xnudrm_proto.h"
 #include "xnud.h"
 
 static int g_pass = 0;
@@ -429,6 +432,161 @@ static void test_gpu_async_tx_relay(void)
 	close(rpipe[1]);
 	free(tx);
 	free(rx);
+}
+
+struct mock_pin_ctx {
+	int pin_count;
+	void *last_va;
+	size_t last_size;
+};
+
+static int mock_pin_and_xlate(void *ctx, void *va, size_t size,
+			      struct xnudrm_range **out_ranges, uint32_t *out_nranges)
+{
+	struct mock_pin_ctx *mc = ctx;
+	struct xnudrm_range *rg = calloc(2, sizeof(*rg));
+	assert(rg != NULL);
+	rg[0] = (struct xnudrm_range){ .pa = 0x100000ULL, .len = 8192ULL };
+	rg[1] = (struct xnudrm_range){ .pa = 0x200000ULL, .len = size > 8192ULL ? (size - 8192ULL) : 4096ULL };
+	mc->pin_count++;
+	mc->last_va = va;
+	mc->last_size = size;
+	*out_ranges = rg;
+	*out_nranges = 2;
+	return 0;
+}
+
+static void mock_unpin(void *ctx, void *va, size_t size)
+{
+	struct mock_pin_ctx *mc = ctx;
+	(void)va;
+	(void)size;
+	mc->pin_count--;
+}
+
+static void shm_send_req(int fd, const struct xm2v_shm_req *req, int send_fd, struct xm2v_shm_resp *resp)
+{
+	struct iovec iov = { .iov_base = (void *)req, .iov_len = sizeof(*req) };
+	struct msghdr mh;
+	memset(&mh, 0, sizeof(mh));
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	union {
+		char buf[CMSG_SPACE(sizeof(int))];
+		struct cmsghdr align;
+	} cbuf;
+	if (send_fd >= 0) {
+		memset(&cbuf, 0, sizeof(cbuf));
+		mh.msg_control = cbuf.buf;
+		mh.msg_controllen = sizeof(cbuf.buf);
+		struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+		cm->cmsg_level = SOL_SOCKET;
+		cm->cmsg_type = SCM_RIGHTS;
+		cm->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(cm), &send_fd, sizeof(int));
+	}
+	assert(sendmsg(fd, &mh, 0) == (ssize_t)sizeof(*req));
+	(void)resp;
+}
+
+static void test_gpu_shm_table(void)
+{
+	printf("=== 4b. GPU memfd SHM mapping table ===\n");
+	struct mock_pin_ctx mc = { 0 };
+	struct xnud_pin_ops ops = {
+		.pin_and_xlate = mock_pin_and_xlate,
+		.unpin = mock_unpin,
+	};
+	struct xnud_shm_table *tbl = xnud_shm_table_create(&ops, &mc);
+	CHECK("creates xnud_shm_table", tbl != NULL);
+
+	int sv[2];
+	assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+
+	size_t sz = 3 * 4096;
+	int mfd = memfd_create("test-xm2v-shm", MFD_CLOEXEC);
+	assert(mfd >= 0 && ftruncate(mfd, (off_t)sz) == 0);
+	uint8_t *mptr = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+	assert(mptr != MAP_FAILED);
+	mptr[0] = 0x5a;
+	mptr[2 * 4096] = 0xa5;
+
+	/* 1. Register via SCM_RIGHTS memfd */
+	struct xm2v_shm_req req = {
+		.magic = XM2V_SHM_MAGIC,
+		.version = XM2V_SHM_VERSION,
+		.op = XM2V_SHM_OP_REGISTER,
+		.handle = 0x1001ULL,
+		.size = sz,
+	};
+	struct xm2v_shm_resp resp = { 0 };
+	shm_send_req(sv[0], &req, mfd, &resp);
+	CHECK("on_seqpacket processes REGISTER", xnud_shm_on_seqpacket(tbl, sv[1]) == 1);
+	assert(recv(sv[0], &resp, sizeof(resp), 0) == (ssize_t)sizeof(resp));
+	CHECK("REGISTER succeeds with 2 ranges and active pin",
+	      resp.status == 0 && resp.nranges == 2 && resp.handle == 0x1001ULL && mc.pin_count == 1);
+	CHECK("registered va mirrors initial memfd bytes directly",
+	      ((uint8_t *)mc.last_va)[0] == 0x5a && ((uint8_t *)mc.last_va)[2 * 4096] == 0xa5);
+
+	/* 2. Guest XNUDRM_MAP + bidirectional write visibility */
+	uint64_t map_sz = 0;
+	const struct xnudrm_range *rg = NULL;
+	uint32_t nr = 0;
+	CHECK("handle_map returns coalesced physical ranges",
+	      xnud_shm_handle_map(tbl, 7, 0x1001ULL, &map_sz, &rg, &nr) == 0 &&
+	      map_sz == sz && nr == 2 && rg[0].pa == 0x100000ULL && rg[0].len == 8192ULL);
+	CHECK("duplicate handle_map is rejected with -EBUSY",
+	      xnud_shm_handle_map(tbl, 8, 0x1001ULL, &map_sz, &rg, &nr) == -EBUSY);
+	mptr[4096] = 0x3c;
+	CHECK("subsequent CPU writes stay visible in mapped memfd",
+	      ((uint8_t *)mc.last_va)[4096] == 0x3c);
+
+	/* 3. Two-sided release: server UNREGISTER first keeps pin alive until guest UNMAP */
+	req.op = XM2V_SHM_OP_UNREGISTER;
+	req.size = 0;
+	shm_send_req(sv[0], &req, -1, &resp);
+	assert(xnud_shm_on_seqpacket(tbl, sv[1]) == 1);
+	assert(recv(sv[0], &resp, sizeof(resp), 0) == (ssize_t)sizeof(resp));
+	CHECK("UNREGISTER while guest mapped preserves pin", resp.status == 0 && mc.pin_count == 1);
+	CHECK("guest UNMAP drops last reference and unpins",
+	      xnud_shm_handle_unmap(tbl, 7, 0x1001ULL) == 0 && mc.pin_count == 0);
+
+	/* 4. Reverse release order: client close first, then disconnect cleanup */
+	req.op = XM2V_SHM_OP_REGISTER;
+	req.handle = 0x1002ULL;
+	req.size = sz;
+	shm_send_req(sv[0], &req, mfd, &resp);
+	assert(xnud_shm_on_seqpacket(tbl, sv[1]) == 1);
+	assert(recv(sv[0], &resp, sizeof(resp), 0) == (ssize_t)sizeof(resp));
+	assert(resp.status == 0 && mc.pin_count == 1);
+	assert(xnud_shm_handle_map(tbl, 9, 0x1002ULL, &map_sz, &rg, &nr) == 0);
+	xnud_shm_handle_close_cid(tbl, 9);
+	CHECK("client close while server held preserves pin", mc.pin_count == 1);
+	close(sv[0]);
+	CHECK("EOF on seqpacket detected cleanly", xnud_shm_on_seqpacket(tbl, sv[1]) == 0);
+	xnud_shm_on_disconnect(tbl, sv[1]);
+	CHECK("disconnect unpins server-held orphaned buffer", mc.pin_count == 0);
+
+	/* 5. Invalid requests rejected cleanly */
+	close(sv[1]);
+	assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+	req = (struct xm2v_shm_req){ .magic = 0xdeadbeefU, .version = XM2V_SHM_VERSION, .op = XM2V_SHM_OP_REGISTER, .handle = 1, .size = 4096 };
+	shm_send_req(sv[0], &req, mfd, &resp);
+	assert(xnud_shm_on_seqpacket(tbl, sv[1]) == 1);
+	assert(recv(sv[0], &resp, sizeof(resp), 0) == (ssize_t)sizeof(resp));
+	CHECK("rejects invalid magic with -EINVAL", resp.status == -EINVAL);
+
+	req = (struct xm2v_shm_req){ .magic = XM2V_SHM_MAGIC, .version = XM2V_SHM_VERSION, .op = XM2V_SHM_OP_REGISTER, .handle = 2, .size = 5000 };
+	shm_send_req(sv[0], &req, mfd, &resp);
+	assert(xnud_shm_on_seqpacket(tbl, sv[1]) == 1);
+	assert(recv(sv[0], &resp, sizeof(resp), 0) == (ssize_t)sizeof(resp));
+	CHECK("rejects non-page-aligned size with -EINVAL", resp.status == -EINVAL);
+
+	close(sv[0]);
+	close(sv[1]);
+	munmap(mptr, sz);
+	close(mfd);
+	xnud_shm_table_destroy(tbl);
 }
 
 /* ---- 5. Power / Backlight / ACPI Lid telemetry ---- */
@@ -1072,6 +1230,7 @@ int main(void)
 	test_usb_storage_filter(tmp);
 	test_alsa_hotplug_selection(tmp);
 	test_gpu_async_tx_relay();
+	test_gpu_shm_table();
 	test_power_scanner(tmp);
 	test_drm_dmabuf_and_multidisplay();
 	test_hostctl_bridge(tmp);

@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -35,6 +36,7 @@
 
 #include "../../fki-ko/fki_bus_uapi.h"
 #include "../../gpu/xnu-drm/xnudrm_proto.h"
+#include "shm_proto.h"
 #include "xnud.h"
 
 #define MAX_GPU_CLIENTS 1024
@@ -82,6 +84,7 @@ struct xnud_gpu {
 	char cache_dir[256];
 	char log_path[256];
 	char dmabuf_sock[256];
+	char shm_sock[108];
 	char hc_path[128];
 	char target_desc[256];
 
@@ -93,12 +96,17 @@ struct xnud_gpu {
 	struct addrinfo *renderer;
 
 	struct xnud_relay *relay;
+	struct xnud_shm_table *shm_tbl;
 	int hc_fd;
 	int bus_fd;
+	int shm_listen_fd;
+	int shm_wake[2];
 	int stopping;
 	int hc_done;
 	pthread_t hc_tid;
+	pthread_t shm_tid;
 	bool hc_started;
+	bool shm_started;
 	bool verbose;
 
 	/* Dial backoff state (protected by dial_mu) */
@@ -494,6 +502,612 @@ size_t xnud_relay_client_qlen(struct xnud_relay *r, uint32_t cid)
 	return qlen;
 }
 
+/* ---- memfd + XnuDrm::doMap zero-copy SHM table ---- */
+
+struct xnu_hostcall_xlate {
+	uint64_t va;
+	uint64_t len;
+	uint64_t out;
+	uint64_t max;
+};
+#define XNU_HOSTCALL_XLATE _IOWR('X', 1, struct xnu_hostcall_xlate)
+
+struct xnu_hostcall_range {
+	uint64_t va;
+	uint64_t len;
+};
+#define XNU_HOSTCALL_PIN   _IOW('X', 2, struct xnu_hostcall_range)
+#define XNU_HOSTCALL_UNPIN _IOW('X', 3, struct xnu_hostcall_range)
+
+#define SHM_MAX_SIZE    (1ULL << 30)
+#define SHM_MAX_ENTRIES 16384U
+#define SHM_MAX_CONNS   64
+
+struct shm_entry {
+	bool used;
+	bool server_held;
+	bool guest_mapped;
+	int owner_fd;
+	uint32_t mapped_cid;
+	uint64_t handle;
+	void *va;
+	size_t size;
+	struct xnudrm_range *ranges;
+	uint32_t nranges;
+};
+
+struct xnud_shm_table {
+	struct xnud_pin_ops ops;
+	void *ops_ctx;
+	pthread_mutex_t mu;
+	struct shm_entry *entries;
+	size_t cap;
+};
+
+struct xnud_shm_table *xnud_shm_table_create(const struct xnud_pin_ops *ops, void *ops_ctx)
+{
+	if (!ops || !ops->pin_and_xlate)
+		return NULL;
+	struct xnud_shm_table *t = calloc(1, sizeof(*t));
+	if (!t)
+		return NULL;
+	t->ops = *ops;
+	t->ops_ctx = ops_ctx;
+	pthread_mutex_init(&t->mu, NULL);
+	return t;
+}
+
+static void shm_drop_resources(const struct xnud_shm_table *t, void *va, size_t sz,
+			       struct xnudrm_range *rg)
+{
+	if (va) {
+		if (t->ops.unpin)
+			t->ops.unpin(t->ops_ctx, va, sz);
+		munmap(va, sz);
+	}
+	free(rg);
+}
+
+void xnud_shm_table_destroy(struct xnud_shm_table *t)
+{
+	if (!t)
+		return;
+	for (;;) {
+		void *va = NULL;
+		size_t sz = 0;
+		struct xnudrm_range *rg = NULL;
+		pthread_mutex_lock(&t->mu);
+		for (size_t i = 0; i < t->cap; i++) {
+			struct shm_entry *e = &t->entries[i];
+			if (!e->used)
+				continue;
+			va = e->va;
+			sz = e->size;
+			rg = e->ranges;
+			memset(e, 0, sizeof(*e));
+			e->owner_fd = -1;
+			break;
+		}
+		pthread_mutex_unlock(&t->mu);
+		if (!va && !rg)
+			break;
+		shm_drop_resources(t, va, sz, rg);
+	}
+	free(t->entries);
+	pthread_mutex_destroy(&t->mu);
+	free(t);
+}
+
+static struct shm_entry *shm_find_handle_locked(struct xnud_shm_table *t, uint64_t handle)
+{
+	for (size_t i = 0; i < t->cap; i++) {
+		if (t->entries[i].used && t->entries[i].handle == handle)
+			return &t->entries[i];
+	}
+	return NULL;
+}
+
+static int shm_register_entry(struct xnud_shm_table *t, int conn_fd,
+			      const struct xm2v_shm_req *req, int memfd,
+			      uint32_t *out_nranges)
+{
+	*out_nranges = 0;
+	if (!req->handle || req->handle == XM2V_SHM_UNSUPPORTED ||
+	    req->size < 4096ULL || req->size > SHM_MAX_SIZE ||
+	    (req->size & 4095ULL) != 0 || memfd < 0)
+		return -EINVAL;
+
+	struct stat st;
+	if (fstat(memfd, &st) < 0 || st.st_size < 0 || (uint64_t)st.st_size < req->size)
+		return -EINVAL;
+
+	size_t sz = (size_t)req->size;
+	void *va = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
+	if (va == MAP_FAILED)
+		return -errno;
+
+	/* Pre-fault writable PTEs so long-term pinning succeeds without losing existing bytes. */
+	for (size_t off = 0; off < sz; off += 4096) {
+		volatile uint8_t *p = (volatile uint8_t *)va + off;
+		*p = *p;
+	}
+
+	struct xnudrm_range *rg = NULL;
+	uint32_t nr = 0;
+	int rc = t->ops.pin_and_xlate(t->ops_ctx, va, sz, &rg, &nr);
+	if (rc < 0 || !rg || !nr) {
+		free(rg);
+		munmap(va, sz);
+		return rc < 0 ? rc : -EFAULT;
+	}
+
+	pthread_mutex_lock(&t->mu);
+	if (shm_find_handle_locked(t, req->handle)) {
+		pthread_mutex_unlock(&t->mu);
+		shm_drop_resources(t, va, sz, rg);
+		return -EEXIST;
+	}
+
+	struct shm_entry *slot = NULL;
+	for (size_t i = 0; i < t->cap; i++) {
+		if (!t->entries[i].used) {
+			slot = &t->entries[i];
+			break;
+		}
+	}
+	if (!slot) {
+		if (t->cap >= SHM_MAX_ENTRIES) {
+			pthread_mutex_unlock(&t->mu);
+			shm_drop_resources(t, va, sz, rg);
+			return -ENOSPC;
+		}
+		size_t ncap = t->cap ? t->cap * 2 : 64;
+		if (ncap > SHM_MAX_ENTRIES)
+			ncap = SHM_MAX_ENTRIES;
+		struct shm_entry *ne = realloc(t->entries, ncap * sizeof(*ne));
+		if (!ne) {
+			pthread_mutex_unlock(&t->mu);
+			shm_drop_resources(t, va, sz, rg);
+			return -ENOMEM;
+		}
+		for (size_t i = t->cap; i < ncap; i++) {
+			memset(&ne[i], 0, sizeof(ne[i]));
+			ne[i].owner_fd = -1;
+		}
+		t->entries = ne;
+		slot = &t->entries[t->cap];
+		t->cap = ncap;
+	}
+
+	*slot = (struct shm_entry){
+		.used = true,
+		.server_held = true,
+		.guest_mapped = false,
+		.owner_fd = conn_fd,
+		.mapped_cid = 0,
+		.handle = req->handle,
+		.va = va,
+		.size = sz,
+		.ranges = rg,
+		.nranges = nr,
+	};
+	pthread_mutex_unlock(&t->mu);
+	*out_nranges = nr;
+	return 0;
+}
+
+int xnud_shm_on_seqpacket(struct xnud_shm_table *t, int conn_fd)
+{
+	if (!t || conn_fd < 0)
+		return 0;
+
+	struct xm2v_shm_req req;
+	struct iovec iov = { .iov_base = &req, .iov_len = sizeof(req) };
+	char cbuf[CMSG_SPACE(sizeof(int) * 4)];
+	struct msghdr mh;
+	memset(&mh, 0, sizeof(mh));
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	mh.msg_control = cbuf;
+	mh.msg_controllen = sizeof(cbuf);
+
+	ssize_t r;
+	for (;;) {
+		r = recvmsg(conn_fd, &mh, MSG_CMSG_CLOEXEC);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			return 1;
+		if (r <= 0)
+			return 0;
+		break;
+	}
+
+	int got_fd = -1;
+	for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+		if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+			size_t nfds = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+			int *fds = (int *)CMSG_DATA(cm);
+			for (size_t i = 0; i < nfds; i++) {
+				if (got_fd < 0)
+					got_fd = fds[i];
+				else
+					close(fds[i]);
+			}
+		}
+	}
+
+	struct xm2v_shm_resp resp = {
+		.status = -EINVAL,
+		.nranges = 0,
+		.handle = ((size_t)r == sizeof(req)) ? req.handle : 0,
+	};
+
+	if ((size_t)r == sizeof(req) &&
+	    req.magic == XM2V_SHM_MAGIC &&
+	    req.version == XM2V_SHM_VERSION) {
+		if (req.op == XM2V_SHM_OP_REGISTER) {
+			resp.status = shm_register_entry(t, conn_fd, &req, got_fd, &resp.nranges);
+		} else if (req.op == XM2V_SHM_OP_UNREGISTER) {
+			void *va = NULL;
+			size_t sz = 0;
+			struct xnudrm_range *rg = NULL;
+			pthread_mutex_lock(&t->mu);
+			struct shm_entry *e = shm_find_handle_locked(t, req.handle);
+			if (!e || !e->server_held || e->owner_fd != conn_fd) {
+				resp.status = -ENOENT;
+			} else {
+				e->server_held = false;
+				e->owner_fd = -1;
+				if (!e->guest_mapped) {
+					va = e->va;
+					sz = e->size;
+					rg = e->ranges;
+					memset(e, 0, sizeof(*e));
+					e->owner_fd = -1;
+				}
+				resp.status = 0;
+			}
+			pthread_mutex_unlock(&t->mu);
+			if (va || rg)
+				shm_drop_resources(t, va, sz, rg);
+		} else {
+			resp.status = -EOPNOTSUPP;
+		}
+	}
+
+	if (got_fd >= 0)
+		close(got_fd);
+	(void)send(conn_fd, &resp, sizeof(resp), MSG_NOSIGNAL);
+	return 1;
+}
+
+void xnud_shm_on_disconnect(struct xnud_shm_table *t, int conn_fd)
+{
+	if (!t || conn_fd < 0)
+		return;
+	for (;;) {
+		void *va = NULL;
+		size_t sz = 0;
+		struct xnudrm_range *rg = NULL;
+		bool found_drop = false;
+		pthread_mutex_lock(&t->mu);
+		for (size_t i = 0; i < t->cap; i++) {
+			struct shm_entry *e = &t->entries[i];
+			if (!e->used || !e->server_held || e->owner_fd != conn_fd)
+				continue;
+			e->server_held = false;
+			e->owner_fd = -1;
+			if (!e->guest_mapped) {
+				va = e->va;
+				sz = e->size;
+				rg = e->ranges;
+				memset(e, 0, sizeof(*e));
+				e->owner_fd = -1;
+				found_drop = true;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&t->mu);
+		if (!found_drop)
+			break;
+		shm_drop_resources(t, va, sz, rg);
+	}
+}
+
+int xnud_shm_handle_map(struct xnud_shm_table *t, uint32_t cid, uint64_t handle,
+			uint64_t *out_size, const struct xnudrm_range **out_ranges,
+			uint32_t *out_nranges)
+{
+	if (!t || !cid || !handle)
+		return -EINVAL;
+	pthread_mutex_lock(&t->mu);
+	struct shm_entry *e = shm_find_handle_locked(t, handle);
+	if (!e) {
+		pthread_mutex_unlock(&t->mu);
+		return -ENOENT;
+	}
+	if (e->guest_mapped) {
+		pthread_mutex_unlock(&t->mu);
+		return -EBUSY;
+	}
+	e->guest_mapped = true;
+	e->mapped_cid = cid;
+	if (out_size)
+		*out_size = (uint64_t)e->size;
+	if (out_ranges)
+		*out_ranges = e->ranges;
+	if (out_nranges)
+		*out_nranges = e->nranges;
+	pthread_mutex_unlock(&t->mu);
+	return 0;
+}
+
+int xnud_shm_handle_unmap(struct xnud_shm_table *t, uint32_t cid, uint64_t handle)
+{
+	if (!t || !cid || !handle)
+		return -EINVAL;
+	void *va = NULL;
+	size_t sz = 0;
+	struct xnudrm_range *rg = NULL;
+	int st = -ENOENT;
+
+	pthread_mutex_lock(&t->mu);
+	struct shm_entry *e = shm_find_handle_locked(t, handle);
+	if (e && e->guest_mapped && e->mapped_cid == cid) {
+		e->guest_mapped = false;
+		e->mapped_cid = 0;
+		st = 0;
+		if (!e->server_held) {
+			va = e->va;
+			sz = e->size;
+			rg = e->ranges;
+			memset(e, 0, sizeof(*e));
+			e->owner_fd = -1;
+		}
+	}
+	pthread_mutex_unlock(&t->mu);
+
+	if (va || rg)
+		shm_drop_resources(t, va, sz, rg);
+	return st;
+}
+
+void xnud_shm_handle_close_cid(struct xnud_shm_table *t, uint32_t cid)
+{
+	if (!t || !cid)
+		return;
+	for (;;) {
+		void *va = NULL;
+		size_t sz = 0;
+		struct xnudrm_range *rg = NULL;
+		bool found_drop = false;
+		pthread_mutex_lock(&t->mu);
+		for (size_t i = 0; i < t->cap; i++) {
+			struct shm_entry *e = &t->entries[i];
+			if (!e->used || !e->guest_mapped || e->mapped_cid != cid)
+				continue;
+			e->guest_mapped = false;
+			e->mapped_cid = 0;
+			if (!e->server_held) {
+				va = e->va;
+				sz = e->size;
+				rg = e->ranges;
+				memset(e, 0, sizeof(*e));
+				e->owner_fd = -1;
+				found_drop = true;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&t->mu);
+		if (!found_drop)
+			break;
+		shm_drop_resources(t, va, sz, rg);
+	}
+}
+
+static int gpu_pin_and_xlate(void *ctx, void *va, size_t size,
+			     struct xnudrm_range **out_ranges, uint32_t *out_nranges)
+{
+	struct xnud_gpu *gpu = ctx;
+	if (!gpu || gpu->hc_fd < 0 || !va || !size || (size & 4095U) != 0)
+		return -EINVAL;
+
+	struct xnu_hostcall_range pr = {
+		.va = (uint64_t)(uintptr_t)va,
+		.len = (uint64_t)size,
+	};
+	if (ioctl(gpu->hc_fd, XNU_HOSTCALL_PIN, &pr) < 0)
+		return -errno;
+
+	const uint32_t max_ranges = (XNUDRM_MAX_MSG - (uint32_t)sizeof(struct xnudrm_hdr)) /
+				    (uint32_t)sizeof(struct xnudrm_range);
+	size_t cap = 16;
+	struct xnudrm_range *rg = calloc(cap, sizeof(*rg));
+	if (!rg) {
+		pr.len = 0;
+		(void)ioctl(gpu->hc_fd, XNU_HOSTCALL_UNPIN, &pr);
+		return -ENOMEM;
+	}
+	uint32_t nr = 0;
+	uint64_t pas[512];
+	size_t total_pages = size >> 12;
+
+	for (size_t done = 0; done < total_pages; ) {
+		size_t batch = total_pages - done;
+		if (batch > 512)
+			batch = 512;
+		struct xnu_hostcall_xlate xl = {
+			.va = (uint64_t)(uintptr_t)va + (done << 12),
+			.len = (uint64_t)batch << 12,
+			.out = (uint64_t)(uintptr_t)pas,
+			.max = (uint64_t)batch,
+		};
+		if (ioctl(gpu->hc_fd, XNU_HOSTCALL_XLATE, &xl) < 0) {
+			int e = -errno;
+			free(rg);
+			pr.len = 0;
+			(void)ioctl(gpu->hc_fd, XNU_HOSTCALL_UNPIN, &pr);
+			return e;
+		}
+		for (size_t k = 0; k < batch; k++) {
+			if (nr > 0 && rg[nr - 1].pa + rg[nr - 1].len == pas[k]) {
+				rg[nr - 1].len += 4096ULL;
+				continue;
+			}
+			if (nr >= max_ranges) {
+				free(rg);
+				pr.len = 0;
+				(void)ioctl(gpu->hc_fd, XNU_HOSTCALL_UNPIN, &pr);
+				return -EFBIG;
+			}
+			if (nr == cap) {
+				size_t ncap = cap * 2;
+				if (ncap > max_ranges)
+					ncap = max_ranges;
+				struct xnudrm_range *nrg = realloc(rg, ncap * sizeof(*nrg));
+				if (!nrg) {
+					free(rg);
+					pr.len = 0;
+					(void)ioctl(gpu->hc_fd, XNU_HOSTCALL_UNPIN, &pr);
+					return -ENOMEM;
+				}
+				rg = nrg;
+				cap = ncap;
+			}
+			rg[nr++] = (struct xnudrm_range){ .pa = pas[k], .len = 4096ULL };
+		}
+		done += batch;
+	}
+
+	*out_ranges = rg;
+	*out_nranges = nr;
+	return 0;
+}
+
+static void gpu_unpin(void *ctx, void *va, size_t size)
+{
+	struct xnud_gpu *gpu = ctx;
+	(void)size;
+	if (!gpu || gpu->hc_fd < 0 || !va)
+		return;
+	struct xnu_hostcall_range pr = {
+		.va = (uint64_t)(uintptr_t)va,
+		.len = 0,
+	};
+	(void)ioctl(gpu->hc_fd, XNU_HOSTCALL_UNPIN, &pr);
+}
+
+static int bind_shm_socket(const char *path)
+{
+	if (!path || !path[0] || strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path))
+		return -1;
+	unlink(path);
+	int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+	struct sockaddr_un sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
+	    chmod(path, 0600) < 0 ||
+	    listen(fd, 16) < 0) {
+		close(fd);
+		unlink(path);
+		return -1;
+	}
+	return fd;
+}
+
+static void *shm_listen_thread(void *arg)
+{
+	struct xnud_gpu *gpu = arg;
+	int conns[SHM_MAX_CONNS];
+	for (int i = 0; i < SHM_MAX_CONNS; i++)
+		conns[i] = -1;
+
+	while (!__atomic_load_n(&gpu->stopping, __ATOMIC_ACQUIRE)) {
+		struct pollfd pfds[2 + SHM_MAX_CONNS];
+		int slot_idx[2 + SHM_MAX_CONNS];
+		nfds_t nfds = 0;
+
+		pfds[nfds++] = (struct pollfd){ .fd = gpu->shm_wake[0], .events = POLLIN };
+		if (gpu->shm_listen_fd >= 0) {
+			slot_idx[nfds] = -1;
+			pfds[nfds++] = (struct pollfd){ .fd = gpu->shm_listen_fd, .events = POLLIN };
+		}
+		for (int i = 0; i < SHM_MAX_CONNS; i++) {
+			if (conns[i] >= 0) {
+				slot_idx[nfds] = i;
+				pfds[nfds++] = (struct pollfd){ .fd = conns[i], .events = POLLIN };
+			}
+		}
+
+		int pr = poll(pfds, nfds, -1);
+		if (pr < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (pfds[0].revents & POLLIN) {
+			uint8_t d[32];
+			while (read(gpu->shm_wake[0], d, sizeof(d)) > 0)
+				;
+			if (__atomic_load_n(&gpu->stopping, __ATOMIC_ACQUIRE))
+				break;
+		}
+		for (nfds_t k = 1; k < nfds; k++) {
+			if (!pfds[k].revents)
+				continue;
+			if (slot_idx[k] < 0) {
+				for (;;) {
+					int cfd = accept4(gpu->shm_listen_fd, NULL, NULL,
+							  SOCK_NONBLOCK | SOCK_CLOEXEC);
+					if (cfd < 0)
+						break;
+					int slot = -1;
+					for (int i = 0; i < SHM_MAX_CONNS; i++) {
+						if (conns[i] < 0) {
+							slot = i;
+							break;
+						}
+					}
+					if (slot < 0)
+						close(cfd);
+					else
+						conns[slot] = cfd;
+				}
+				continue;
+			}
+			int idx = slot_idx[k];
+			int cfd = conns[idx];
+			if ((pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+			    !(pfds[k].revents & POLLIN)) {
+				close(cfd);
+				conns[idx] = -1;
+				xnud_shm_on_disconnect(gpu->shm_tbl, cfd);
+				continue;
+			}
+			if (xnud_shm_on_seqpacket(gpu->shm_tbl, cfd) == 0) {
+				close(cfd);
+				conns[idx] = -1;
+				xnud_shm_on_disconnect(gpu->shm_tbl, cfd);
+			}
+		}
+	}
+
+	for (int i = 0; i < SHM_MAX_CONNS; i++) {
+		if (conns[i] >= 0) {
+			int cfd = conns[i];
+			close(cfd);
+			conns[i] = -1;
+			xnud_shm_on_disconnect(gpu->shm_tbl, cfd);
+		}
+	}
+	return NULL;
+}
+
 static int gpu_dial(struct xnud_gpu *gpu, bool honor_backoff)
 {
 	struct timespec now;
@@ -594,6 +1208,10 @@ static bool spawn_xm2v_server(struct xnud_gpu *gpu)
 			setenv("XNUD_DMABUF_SOCK", gpu->dmabuf_sock, 1);
 		else
 			unsetenv("XNUD_DMABUF_SOCK");
+		if (gpu->shm_listen_fd >= 0 && gpu->shm_sock[0])
+			setenv("XNUD_SHM_SOCK", gpu->shm_sock, 1);
+		else
+			unsetenv("XNUD_SHM_SOCK");
 
 		int null_fd = open("/dev/null", O_RDONLY);
 		if (null_fd >= 0) {
@@ -755,7 +1373,41 @@ static void *hostcall_thread(void *arg)
 			break;
 		}
 		case XNUDRM_CLOSE:
+			if (gpu->shm_tbl && h->client)
+				xnud_shm_handle_close_cid(gpu->shm_tbl, h->client);
 			st = xnud_relay_close_client(gpu->relay, h->client);
+			break;
+		case XNUDRM_MAP: {
+			if (!gpu->shm_tbl || !h->client || !h->arg0) {
+				st = -ENOSYS;
+				break;
+			}
+			uint64_t map_sz = 0;
+			const struct xnudrm_range *rg = NULL;
+			uint32_t nr = 0;
+			st = xnud_shm_handle_map(gpu->shm_tbl, h->client, h->arg0, &map_sz, &rg, &nr);
+			if (st == 0) {
+				uint32_t max_ranges = (XNUDRM_MAX_MSG - (uint32_t)sizeof(*rh)) /
+						      (uint32_t)sizeof(*rg);
+				if (nr == 0 || nr > max_ranges ||
+				    (h->arg1 && ((h->arg1 + 4095ULL) & ~4095ULL) > map_sz)) {
+					(void)xnud_shm_handle_unmap(gpu->shm_tbl, h->client, h->arg0);
+					st = (nr > max_ranges) ? -EFBIG : -EINVAL;
+				} else {
+					size_t need = (size_t)nr * sizeof(*rg);
+					memcpy(rpayload, rg, need);
+					rh->arg0 = h->arg0;
+					rlen = (uint32_t)need;
+				}
+			}
+			break;
+		}
+		case XNUDRM_UNMAP:
+			if (!gpu->shm_tbl || !h->client || !h->arg0) {
+				st = -ENOSYS;
+				break;
+			}
+			st = xnud_shm_handle_unmap(gpu->shm_tbl, h->client, h->arg0);
 			break;
 		case XNUDRM_IOCTL:
 			if (h->arg0 == 1) {
@@ -845,6 +1497,9 @@ struct xnud_gpu *xnud_gpu_start(const struct xnud_config *cfg)
 	gpu->mode = cfg->gpu_mode;
 	gpu->hc_fd = -1;
 	gpu->bus_fd = -1;
+	gpu->shm_listen_fd = -1;
+	gpu->shm_wake[0] = -1;
+	gpu->shm_wake[1] = -1;
 	gpu->server_pid = -1;
 	gpu->server_pgid = -1;
 	gpu->backoff_ms = 200;
@@ -878,6 +1533,18 @@ struct xnud_gpu *xnud_gpu_start(const struct xnud_config *cfg)
 			xnud_err("gpu", "local-vk mode requires --gpu-server-bin and --gpu-icd");
 			xnud_gpu_stop(gpu);
 			return NULL;
+		}
+		const char *env_shm = getenv("XNUD_SHM_SOCK");
+		const char *shm_path = (env_shm && env_shm[0]) ? env_shm : XM2V_SHM_DEFAULT_SOCK;
+		if (pipe2(gpu->shm_wake, O_NONBLOCK | O_CLOEXEC) == 0) {
+			int lfd = bind_shm_socket(shm_path);
+			if (lfd >= 0) {
+				gpu->shm_listen_fd = lfd;
+				snprintf(gpu->shm_sock, sizeof(gpu->shm_sock), "%s", shm_path);
+			} else {
+				xnud_err("gpu", "cannot bind SHM socket %s (%s); shared Metal zero-copy disabled",
+					 shm_path, strerror(errno));
+			}
 		}
 		if (!spawn_xm2v_server(gpu)) {
 			xnud_gpu_stop(gpu);
@@ -923,6 +1590,29 @@ struct xnud_gpu *xnud_gpu_start(const struct xnud_config *cfg)
 		return NULL;
 	}
 	gpu->hc_started = true;
+
+	if (gpu->shm_listen_fd >= 0) {
+		static const struct xnud_pin_ops pin_ops = {
+			.pin_and_xlate = gpu_pin_and_xlate,
+			.unpin = gpu_unpin,
+		};
+		gpu->shm_tbl = xnud_shm_table_create(&pin_ops, gpu);
+		if (!gpu->shm_tbl || pthread_create(&gpu->shm_tid, NULL, shm_listen_thread, gpu) != 0) {
+			xnud_err("gpu", "failed to start SHM listener thread; shared Metal zero-copy disabled");
+			if (gpu->shm_tbl) {
+				xnud_shm_table_destroy(gpu->shm_tbl);
+				gpu->shm_tbl = NULL;
+			}
+			close(gpu->shm_listen_fd);
+			gpu->shm_listen_fd = -1;
+			if (gpu->shm_sock[0]) {
+				unlink(gpu->shm_sock);
+				gpu->shm_sock[0] = '\0';
+			}
+		} else {
+			gpu->shm_started = true;
+		}
+	}
 	return gpu;
 }
 
@@ -943,9 +1633,30 @@ void xnud_gpu_stop(struct xnud_gpu *gpu)
 		pthread_join(gpu->hc_tid, NULL);
 		gpu->hc_started = false;
 	}
-	if (gpu->hc_fd >= 0) {
-		close(gpu->hc_fd);
-		gpu->hc_fd = -1;
+	if (gpu->shm_started) {
+		if (gpu->shm_wake[1] >= 0) {
+			uint8_t b = 1;
+			ssize_t w = write(gpu->shm_wake[1], &b, 1);
+			(void)w;
+		}
+		pthread_join(gpu->shm_tid, NULL);
+		gpu->shm_started = false;
+	}
+	if (gpu->shm_listen_fd >= 0) {
+		close(gpu->shm_listen_fd);
+		gpu->shm_listen_fd = -1;
+		if (gpu->shm_sock[0]) {
+			unlink(gpu->shm_sock);
+			gpu->shm_sock[0] = '\0';
+		}
+	}
+	if (gpu->shm_wake[0] >= 0) {
+		close(gpu->shm_wake[0]);
+		gpu->shm_wake[0] = -1;
+	}
+	if (gpu->shm_wake[1] >= 0) {
+		close(gpu->shm_wake[1]);
+		gpu->shm_wake[1] = -1;
 	}
 	if (gpu->relay) {
 		xnud_relay_destroy(gpu->relay);
@@ -957,6 +1668,14 @@ void xnud_gpu_stop(struct xnud_gpu *gpu)
 	}
 	if (gpu->mode == XNUD_GPU_LOCAL_VK)
 		kill_xm2v_server_group(gpu);
+	if (gpu->shm_tbl) {
+		xnud_shm_table_destroy(gpu->shm_tbl);
+		gpu->shm_tbl = NULL;
+	}
+	if (gpu->hc_fd >= 0) {
+		close(gpu->hc_fd);
+		gpu->hc_fd = -1;
+	}
 	if (gpu->renderer) {
 		freeaddrinfo(gpu->renderer);
 		gpu->renderer = NULL;

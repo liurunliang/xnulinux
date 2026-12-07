@@ -12,6 +12,7 @@
 // Each connection's calls execute in arrival order on its worker thread; the three that wait for the GPU
 // (wait_until_completed, shared_event_wait_until, dmabuf_present) run on short-lived helper threads so what they
 // wait for can arrive.
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #ifdef __GLIBC__
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -35,6 +37,7 @@
 #include "xnu_m2v.h"
 #include "proto.h"
 #include "dmabuf_proto.h"
+#include "shm_proto.h"
 
 extern Xm2vDmaBuf *xm2v_host_dmabuf_new(Xm2vDevice *dev, uint32_t width, uint32_t height,
                                         uint32_t bytes_per_row, Xm2vDmaBufInfo *out_info);
@@ -68,7 +71,7 @@ struct sv_dmabuf_slot {
     Xm2vDmaBuf *db[SV_DMABUF_PAIR];
 };
 
-struct sbuf { Xm2vBuffer *buf; uint8_t *mem; uint64_t len, opts, *hash; int refs; bool released; };	// what the client has of a buffer
+struct sbuf { Xm2vBuffer *buf; uint8_t *mem; uint64_t len, opts, *hash, shm_handle; int refs; bool released, shared; };	// what the client has of a buffer
 struct sarg { uint64_t buf_id, base; };	// an argument encoder's argument buffer
 
 struct sv_iosurf_entry {
@@ -541,6 +544,124 @@ static bool dmabuf_present_surface(Xm2vDevice *dev, const Xm2vTexture *tex,
     return prc == 0;
 }
 
+/* ---- Zero-copy shared memfd buffers ($XNUD_SHM_SOCK -> xnud -> XnuDrm) ---- */
+static pthread_mutex_t g_shm_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_shm_sock = -1;
+static bool g_shm_disabled = false;
+static uint64_t g_shm_retry_after_ns = 0;
+static uint64_t g_shm_seq = 1;
+
+static uint64_t shm_alloc_handle(void) {
+    uint64_t seq = __atomic_fetch_add(&g_shm_seq, 1ULL, __ATOMIC_RELAXED);
+    return (((uint64_t)(uint32_t)getpid() & 0xffffULL) << 48) | (seq & 0xffffffffffffULL);
+}
+
+static void shm_buf_dealloc(void *ptr, uint64_t length, void *ctx) {
+    (void)ctx;
+    uint64_t mem_len = (length + 4095ULL) & ~4095ULL;
+    if (ptr && mem_len) munmap(ptr, (size_t)mem_len);
+}
+
+static int shm_ensure_sock_locked(void) {
+    if (g_shm_disabled) return -ENOTCONN;
+    if (g_shm_sock >= 0) return g_shm_sock;
+    const char *path = getenv("XNUD_SHM_SOCK");
+    if (!path || !path[0]) {
+        g_shm_disabled = true;
+        return -ENOTCONN;
+    }
+    uint64_t now = dmabuf_now_ns();
+    if (g_shm_retry_after_ns && now < g_shm_retry_after_ns) return -EAGAIN;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        g_shm_disabled = true;
+        return -EINVAL;
+    }
+    strncpy(sa.sun_path, path, sizeof sa.sun_path - 1);
+    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (s < 0) return -errno;
+    if (connect(s, (struct sockaddr *)&sa, sizeof sa) < 0) {
+        int e = errno;
+        close(s);
+        g_shm_retry_after_ns = now + 500000000ULL;
+        return (e == ECONNREFUSED || e == ENOENT) ? -ENOTCONN : -e;
+    }
+    g_shm_retry_after_ns = 0;
+    g_shm_sock = s;
+    return g_shm_sock;
+}
+
+static int shm_rpc_locked(const struct xm2v_shm_req *req, int send_fd, struct xm2v_shm_resp *out_resp) {
+    int s = shm_ensure_sock_locked();
+    if (s < 0) return s;
+    struct iovec iov = { .iov_base = (void *)req, .iov_len = sizeof *req };
+    struct msghdr mh;
+    memset(&mh, 0, sizeof mh);
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } cbuf;
+    if (send_fd >= 0) {
+        memset(&cbuf, 0, sizeof cbuf);
+        mh.msg_control = cbuf.buf;
+        mh.msg_controllen = sizeof cbuf.buf;
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &send_fd, sizeof(int));
+    }
+    ssize_t w;
+    do { w = sendmsg(s, &mh, MSG_NOSIGNAL); } while (w < 0 && errno == EINTR);
+    if (w != (ssize_t)sizeof *req) {
+        close(g_shm_sock); g_shm_sock = -1;
+        g_shm_retry_after_ns = 0;
+        return -EPIPE;
+    }
+    struct xm2v_shm_resp resp;
+    memset(&resp, 0, sizeof resp);
+    ssize_t r;
+    do { r = recv(s, &resp, sizeof resp, 0); } while (r < 0 && errno == EINTR);
+    if (r != (ssize_t)sizeof resp) {
+        close(g_shm_sock); g_shm_sock = -1;
+        g_shm_retry_after_ns = 0;
+        return -EPIPE;
+    }
+    if (out_resp) *out_resp = resp;
+    return resp.status;
+}
+
+static int shm_register_fd(uint64_t handle, uint64_t mem_len, int fd) {
+    struct xm2v_shm_req req = {
+        .magic = XM2V_SHM_MAGIC,
+        .version = XM2V_SHM_VERSION,
+        .op = XM2V_SHM_OP_REGISTER,
+        .handle = handle,
+        .size = mem_len,
+    };
+    pthread_mutex_lock(&g_shm_mu);
+    int rc = shm_rpc_locked(&req, fd, 0);
+    pthread_mutex_unlock(&g_shm_mu);
+    return rc;
+}
+
+static void shm_unregister_handle(uint64_t handle) {
+    if (!handle) return;
+    struct xm2v_shm_req req = {
+        .magic = XM2V_SHM_MAGIC,
+        .version = XM2V_SHM_VERSION,
+        .op = XM2V_SHM_OP_UNREGISTER,
+        .handle = handle,
+    };
+    pthread_mutex_lock(&g_shm_mu);
+    if (g_shm_sock >= 0 || !g_shm_disabled) (void)shm_rpc_locked(&req, -1, 0);
+    pthread_mutex_unlock(&g_shm_mu);
+}
+
 /* ---- Wire framing & object table ---- */
 #define SV_RBUF_SIZE (1U << 20)
 
@@ -685,11 +806,17 @@ static uint64_t pages(uint64_t len) { return (len + XR_PAGE - 1) / XR_PAGE; }
 static uint64_t page_len(const struct sbuf *b, uint64_t p) { uint64_t o = p * XR_PAGE; return b->len - o < XR_PAGE ? b->len - o : XR_PAGE; }
 static void sbuf_unref(struct sbuf *b) {	// with conn->buf_mu
     if (--b->refs > 0) return;
-    if (b->released) { xm2v_buffer_release(b->buf); free(b->hash); free(b); }
+    if (b->released) {
+        uint64_t sh = (b->shared && b->shm_handle) ? b->shm_handle : 0;
+        xm2v_buffer_release(b->buf);
+        free(b->hash);
+        free(b);
+        if (sh) shm_unregister_handle(sh);
+    }
 }
 // Appends the pages of a buffer that are not what the client has: (id, offset, length, bytes).
 static void changed_pages(uint64_t id, struct sbuf *b, uint8_t **out, size_t *n, size_t *cap) {
-    if (!b->mem) return;
+    if (!b->mem || b->shared) return;
     for (uint64_t i = 0, np = pages(b->len); i < np; i++) {
         uint64_t l = page_len(b, i), hsh = xr_hash(b->mem + i * XR_PAGE, l);
         if (hsh == b->hash[i]) continue;
@@ -1011,6 +1138,82 @@ static void serve(void) {
         case OP_xm2v_texture_gpu_resource_id: { void *o = sv_obj(sv_u64(&m)); sv_answer_u64(h.req, o ? xm2v_texture_gpu_resource_id(o) : 0); break; }
         case OP_xm2v_sampler_gpu_resource_id: { void *o = sv_obj(sv_u64(&m)); sv_answer_u64(h.req, o ? xm2v_sampler_gpu_resource_id(o) : 0); break; }
 
+        case OP_BUFFER_NEW_SHARED: {
+            uint64_t nid = sv_u64(&m), dev = sv_u64(&m), len = sv_u64(&m), opts = sv_u64(&m), has = sv_u64(&m);
+            void *d = sv_obj(dev);
+            if (has && sv_left(m) < len) sv_bad = true;
+            if (!d || sv_bad || nid >= SV_MAX_ID || len < 16384 || len > (1ULL << 30) || ((opts >> 4) & 15) == 2) {
+                sv_answer_u64(h.req, 0);
+                break;
+            }
+            const char *shm_env = getenv("XNUD_SHM_SOCK");
+            if (!shm_env || !shm_env[0]) {
+                sv_answer_u64(h.req, XM2V_SHM_UNSUPPORTED);
+                break;
+            }
+            static int shm_hostmem_ok = 0; // 0 = unknown, 1 = supported, -1 = unsupported
+            if (__atomic_load_n(&shm_hostmem_ok, __ATOMIC_ACQUIRE) < 0) {
+                sv_answer_u64(h.req, XM2V_SHM_UNSUPPORTED);
+                break;
+            }
+            uint64_t mem_len = (len + 4095ULL) & ~4095ULL;
+            int mfd = memfd_create("xm2v-buf", MFD_CLOEXEC);
+            if (mfd < 0) { sv_answer_u64(h.req, 0); break; }
+            if (ftruncate(mfd, (off_t)mem_len) < 0) { close(mfd); sv_answer_u64(h.req, 0); break; }
+            uint8_t *ptr = mmap(0, (size_t)mem_len, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+            if (ptr == MAP_FAILED) { close(mfd); sv_answer_u64(h.req, 0); break; }
+            if (has) {
+                memcpy(ptr, m, (size_t)len);
+            } else {
+                for (uint64_t off = 0; off < mem_len; off += 4096ULL)
+                    ((volatile uint8_t *)ptr)[off] = 0;
+            }
+            Xm2vBuffer *b = xm2v_buffer_new_no_copy_dealloc(d, ptr, len, opts, shm_buf_dealloc, 0);
+            if (!b || xm2v_buffer_contents(b) != ptr) {
+                close(mfd);
+                if (b) xm2v_buffer_release(b);
+                else munmap(ptr, (size_t)mem_len);
+                if (__atomic_load_n(&shm_hostmem_ok, __ATOMIC_RELAXED) == 0)
+                    __atomic_store_n(&shm_hostmem_ok, -1, __ATOMIC_RELEASE);
+                sv_answer_u64(h.req, __atomic_load_n(&shm_hostmem_ok, __ATOMIC_ACQUIRE) < 0 ? XM2V_SHM_UNSUPPORTED : 0);
+                break;
+            }
+            if (__atomic_load_n(&shm_hostmem_ok, __ATOMIC_RELAXED) == 0)
+                __atomic_store_n(&shm_hostmem_ok, 1, __ATOMIC_RELEASE);
+            if (has && ((opts >> 4) & 15) == 1) xm2v_buffer_did_modify_range(b, 0, len);
+            uint64_t sh = shm_alloc_handle();
+            int rrc = shm_register_fd(sh, mem_len, mfd);
+            close(mfd);
+            if (rrc != 0) {
+                xm2v_buffer_release(b);
+                sv_answer_u64(h.req, (rrc == -ENOTCONN) ? XM2V_SHM_UNSUPPORTED : 0);
+                break;
+            }
+            struct sbuf *s = calloc(1, sizeof *s);
+            if (!s) {
+                shm_unregister_handle(sh);
+                xm2v_buffer_release(b);
+                sv_answer_u64(h.req, 0);
+                break;
+            }
+            s->buf = b; s->mem = ptr; s->len = len; s->opts = opts; s->refs = 1;
+            s->shared = true; s->shm_handle = sh;
+            sv_set_kind(nid, b, K_Xm2vBuffer);
+            if (nid >= C->nobj || C->obj[nid] != b) {
+                free(s);
+                shm_unregister_handle(sh);
+                xm2v_buffer_release(b);
+                sv_answer_u64(h.req, 0);
+                break;
+            }
+            C->sbufs[nid] = s;
+            sv_answer_u64(h.req, sh);
+            break; }
+        case OP_xm2v_buffer_did_modify_range: {
+            uint64_t id = sv_u64(&m), loc = sv_u64(&m), len = sv_u64(&m);
+            void *b = sv_obj(id);
+            if (!sv_bad && b) xm2v_buffer_did_modify_range(b, loc, len);
+            break; }
         case OP_xm2v_buffer_new: {
             uint64_t nid = sv_u64(&m), dev = sv_u64(&m), len = sv_u64(&m), opts = sv_u64(&m), aligned = sv_u64(&m), has = sv_u64(&m);
             void *d = sv_obj(dev);
@@ -1036,7 +1239,7 @@ static void serve(void) {
             if (sv_bad || !s || !s->mem || off > s->len || len > s->len - off || sv_left(m) < len) { sv_null(h.op, 0); break; }
             pthread_mutex_lock(&C->buf_mu);
             memcpy(s->mem + off, m, len);
-            for (uint64_t p = off / XR_PAGE; p * XR_PAGE < off + len; p++) s->hash[p] = xr_hash(s->mem + p * XR_PAGE, page_len(s, p));
+            if (s->hash) for (uint64_t p = off / XR_PAGE; p * XR_PAGE < off + len; p++) s->hash[p] = xr_hash(s->mem + p * XR_PAGE, page_len(s, p));
             pthread_mutex_unlock(&C->buf_mu);
             if (((s->opts >> 4) & 15) == 1) xm2v_buffer_did_modify_range(s->buf, off, len);
             break; }
@@ -1140,7 +1343,7 @@ static void serve(void) {
                 if (h.op == OP_xm2v_argument_encoder_set_argument_buffer && o) { C->sargs[eid].buf_id = a; C->sargs[eid].base = b; }
                 if (h.op == OP_xm2v_argument_encoder_set_argument_buffer_array_element && o) { C->sargs[eid].buf_id = a; C->sargs[eid].base = b + c * el; }
                 struct sbuf *s = C->sargs[eid].buf_id < C->nobj ? C->sbufs[C->sargs[eid].buf_id] : 0; uint64_t base = C->sargs[eid].base;
-                bool span = s && s->mem && base + el <= s->len;
+                bool span = s && !s->shared && s->mem && base + el <= s->len;
                 uint8_t *before = span ? malloc(el + 1) : 0;
                 if (before) memcpy(before, s->mem + base, el);
                 switch (h.op) {
@@ -1181,7 +1384,7 @@ static void serve(void) {
             if (!o || sv_bad) { uint64_t r[2] = { 5, 0 }; sv_answer(h.req, r, 16); break; }
             uint64_t *ids = malloc((n + 1) * 8); struct sbuf **bufs = malloc((n + 1) * sizeof *bufs);
             pthread_mutex_lock(&C->buf_mu);
-            for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *b = id < C->nobj ? C->sbufs[id] : 0; if (b && b->mem) { b->refs++; ids[nb] = id; bufs[nb++] = b; } }
+            for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *b = id < C->nobj ? C->sbufs[id] : 0; if (b && b->mem && !b->shared) { b->refs++; ids[nb] = id; bufs[nb++] = b; } }
             pthread_mutex_unlock(&C->buf_mu);
             answer_status(C, h.req, o, ids, bufs, nb, false);
             free(ids); free(bufs); break; }
@@ -1191,7 +1394,7 @@ static void serve(void) {
             if (!j->cb || sv_bad) { uint64_t r[2] = { 5, 0 }; sv_answer(h.req, r, 16); free(j); break; }
             j->ids = malloc((n + 1) * 8); j->bufs = malloc((n + 1) * sizeof *j->bufs);
             pthread_mutex_lock(&C->buf_mu);
-            for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *s = id < C->nobj ? C->sbufs[id] : 0; if (s && s->mem) { s->refs++; j->ids[j->nb] = id; j->bufs[j->nb++] = s; } }
+            for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *s = id < C->nobj ? C->sbufs[id] : 0; if (s && s->mem && !s->shared) { s->refs++; j->ids[j->nb] = id; j->bufs[j->nb++] = s; } }
             pthread_mutex_unlock(&C->buf_mu);
             start_wait(C, j); break; }
         case OP_xm2v_shared_event_wait_until: {
