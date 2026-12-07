@@ -272,8 +272,6 @@ static long bus_input_read(void *buf, unsigned long len)
 
 /* ---- Multi-slot (0..7) hotplug external block storage ---- */
 
-#define BUS_EXTDISK_CHUNK (256UL << 10)
-
 struct bus_extdisk_slot {
 	struct file *file;
 	u64 size;
@@ -483,9 +481,7 @@ static void extdisk_rw_thunk(void *p)
 	fki_u64 off = a->off;
 	u64 sz = 0;
 	struct file *f;
-	unsigned long done = 0;
 	long ret = 0;
-	void *bounce;
 
 	local_irq_enable();
 	preempt_enable();
@@ -502,48 +498,87 @@ static void extdisk_rw_thunk(void *p)
 	if (len > sz - off)
 		len = (unsigned long)(sz - off);
 
-	bounce = kvmalloc(min(len, BUS_EXTDISK_CHUNK), GFP_KERNEL);
-	if (!bounce) {
-		ret = -ENOMEM;
-		goto put;
-	}
-	while (done < len) {
-		unsigned long n = min(len - done, BUS_EXTDISK_CHUNK);
-		loff_t pos = (loff_t)(off + done);
-		ssize_t r;
-
-		if (write) {
-			preempt_disable();
-			local_irq_disable();
-			memcpy(bounce, (const char *)buf + done, n);
-			local_irq_enable();
-			preempt_enable();
-			r = kernel_write(f, bounce, n, &pos);
-		} else {
-			r = kernel_read(f, bounce, n, &pos);
-			if (r > 0) {
-				preempt_disable();
-				local_irq_disable();
-				memcpy((char *)buf + done, bounce, (size_t)r);
-				local_irq_enable();
-				preempt_enable();
-			}
-		}
-		if (r < 0) {
-			ret = r;
-			break;
-		}
-		done += (unsigned long)r;
-		if ((unsigned long)r < n)
-			break;
-	}
-	kvfree(bounce);
+	ret = fki_file_rw_unlocked(f, write, buf, len, off);
 put:
 	extdisk_put_file(slot);
 out:
 	preempt_disable();
 	local_irq_disable();
-	a->ret = (ret < 0 && !done) ? ret : (long)done;
+	a->ret = ret;
+}
+
+struct bus_disk_sg_args {
+	u32 unit;
+	int write;
+	struct file *file;
+	const struct fki_disk_sg_seg *segs;
+	unsigned int nr_segs;
+	fki_u64 off;
+	long ret;
+};
+
+static noinline void disk_sg_thunk(void *p)
+{
+	struct bus_disk_sg_args *a = p;
+	struct fki_disk_sg_seg segs[FKI_DISK_SG_MAX];
+	u32 slot = a->unit;
+	int write = a->write;
+	struct file *f = a->file;
+	unsigned int i, nr = a->nr_segs;
+	fki_u64 off = a->off;
+	u64 sz = 0;
+	long ret;
+
+	if (!nr || nr > FKI_DISK_SG_MAX) {
+		a->ret = -EINVAL;
+		return;
+	}
+	memcpy(segs, a->segs, (size_t)nr * sizeof(segs[0]));
+	for (i = 0; i < nr; i++) {
+		if (!segs[i].len) {
+			a->ret = -EINVAL;
+			return;
+		}
+	}
+
+	local_irq_enable();
+	preempt_enable();
+
+	if (slot != FKI_BUS_NONE) {
+		u64 rem, total = 0;
+		unsigned int used = 0;
+
+		f = extdisk_get_file(slot, write, &sz);
+		if (!f) {
+			ret = -ENXIO;
+			goto out;
+		}
+		if (off >= sz) {
+			ret = 0;
+			goto put;
+		}
+		rem = sz - off;
+		for (i = 0; i < nr && total < rem; i++) {
+			if ((u64)segs[i].len > rem - total)
+				segs[i].len = (fki_u32)(rem - total);
+			total += segs[i].len;
+			used++;
+		}
+		nr = used;
+	} else if (!f) {
+		ret = -EBADF;
+		goto out;
+	}
+
+	ret = fki_file_rw_sg_unlocked(f, write, segs, nr, off);
+
+put:
+	if (slot != FKI_BUS_NONE)
+		extdisk_put_file(slot);
+out:
+	preempt_disable();
+	local_irq_disable();
+	a->ret = ret;
 }
 
 static void extdisk_sync_thunk(void *p)
@@ -899,6 +934,43 @@ long fki_bus_op(struct fki_bus_req *req)
 		raw_spin_unlock_irqrestore(&bus_lock, flags);
 		req->result = 0;
 		return 0;
+	}
+
+	case FKI_BUS_OP_DISK_SG: {
+		struct bus_disk_sg_args a;
+		unsigned int nr;
+
+		if (!(req->flags & FKI_DISK_SG_KVA) || !req->buf || !req->len ||
+		    (req->len % sizeof(struct fki_disk_sg_seg)) != 0) {
+			req->result = -EINVAL;
+			return -EINVAL;
+		}
+		nr = (unsigned int)(req->len / sizeof(struct fki_disk_sg_seg));
+		if (!nr || nr > FKI_DISK_SG_MAX) {
+			req->result = -EINVAL;
+			return -EINVAL;
+		}
+		if (req->unit == FKI_BUS_NONE) {
+			if (!(req->flags & FKI_DISK_SG_FILE) || !req->arg1) {
+				req->result = -EINVAL;
+				return -EINVAL;
+			}
+		} else if (req->unit >= FKI_EXTDISK_SLOTS ||
+			   (req->flags & FKI_DISK_SG_FILE)) {
+			req->result = -EINVAL;
+			return -EINVAL;
+		}
+		a.unit = req->unit;
+		a.write = (req->flags & FKI_DISK_SG_WRITE) ? 1 : 0;
+		a.file = (req->unit == FKI_BUS_NONE)
+			? (struct file *)(unsigned long)req->arg1 : NULL;
+		a.segs = (const struct fki_disk_sg_seg *)req->buf;
+		a.nr_segs = nr;
+		a.off = req->arg0;
+		a.ret = -EIO;
+		fki_linux_runs_ext(disk_sg_thunk, &a);
+		req->result = a.ret;
+		return a.ret;
 	}
 
 	default:

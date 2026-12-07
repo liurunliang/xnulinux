@@ -40,6 +40,99 @@ long linux64_bus_extdisk_discard(uint32_t slot, uint64_t off, uint64_t len);
 namespace {
 constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as the host tools wrote it
 constexpr IOByteCount kBounce = 1024 * 1024; // the largest piece one upcall moves
+
+// Scatter-gather I/O translating IOMemoryDescriptor segments to GPAs without
+// acquiring fLock or bouncing through fBounce. Returns 0 on full transfer,
+// -38 (-ENOSYS) if host lacks FKI_BUS_OP_DISK_SG, -22 if unmapped, or -5 on I/O error.
+long doScatterGatherIO(UInt32 unit, bool write, IOMemoryDescriptor *buffer,
+                       UInt64 byteOff, IOByteCount total, IOByteCount *doneOut)
+{
+    IOByteCount done = 0;
+    while (done < total) {
+        struct linux64_disk_sg_seg segs[LINUX64_DISK_SG_MAX];
+        UInt32 n = 0;
+        IOByteCount batchBytes = 0;
+
+        while (n < LINUX64_DISK_SG_MAX && done + batchBytes < total) {
+            IOByteCount segLen = 0;
+            addr64_t gpa = buffer->getPhysicalSegment(done + batchBytes, &segLen, kIOMemoryMapperNone);
+            if (!segLen) {
+                *doneOut = done;
+                return -22;
+            }
+            IOByteCount rem = total - (done + batchBytes);
+            if (segLen > rem)
+                segLen = rem;
+            if (segLen > 0x40000000ULL)
+                segLen = 0x40000000ULL;
+
+            if (n > 0 &&
+                segs[n - 1].addr + segs[n - 1].len == gpa &&
+                (UInt64)segs[n - 1].len + segLen <= 0x7fffffffULL) {
+                segs[n - 1].len += static_cast<uint32_t>(segLen);
+            } else {
+                segs[n].addr = gpa;
+                segs[n].len = static_cast<uint32_t>(segLen);
+                segs[n].reserved = 0;
+                n++;
+            }
+            batchBytes += segLen;
+        }
+
+        struct linux64_bus_req req = {};
+        req.op = LINUX64_BUS_OP_DISK_SG;
+        req.unit = unit;
+        req.flags = write ? LINUX64_DISK_SG_WRITE : 0U;
+        req.arg0 = byteOff + done;
+        req.buf = segs;
+        req.len = static_cast<uint64_t>(n) * sizeof(segs[0]);
+        long moved = linux64_bus_op(&req);
+        if (moved < 0) {
+            *doneOut = done;
+            return moved;
+        }
+        done += static_cast<IOByteCount>(moved);
+        if (static_cast<IOByteCount>(moved) < batchBytes) {
+            *doneOut = done;
+            return -5;
+        }
+    }
+    *doneOut = done;
+    return 0;
+}
+
+IOReturn doBounceFallbackIO(UInt32 unit, bool extdisk, IOLock *lock, uint8_t *bounce,
+                            bool write, IOMemoryDescriptor *buffer, UInt64 byteOff,
+                            IOByteCount total, IOByteCount *doneOut)
+{
+    IOReturn status = kIOReturnSuccess;
+    IOByteCount done = 0;
+    IOLockLock(lock);
+    while (done < total) {
+        IOByteCount piece = total - done < kBounce ? total - done : kBounce;
+        if (write && buffer->readBytes(done, bounce, piece) != piece) {
+            status = kIOReturnIOError;
+            break;
+        }
+        long moved = extdisk ? linux64_bus_extdisk_rw(unit, write, bounce, piece, byteOff + done)
+                             : linux64_disk_rw(write, bounce, piece, byteOff + done);
+        if (moved != (long)piece) {
+            if (!extdisk)
+                IOLog("XnuDisk: %s of %llu bytes at offset %llu failed (%ld)\n",
+                      write ? "write" : "read", (UInt64)piece, byteOff + done, moved);
+            status = kIOReturnIOError;
+            break;
+        }
+        if (!write && buffer->writeBytes(done, bounce, piece) != piece) {
+            status = kIOReturnIOError;
+            break;
+        }
+        done += piece;
+    }
+    IOLockUnlock(lock);
+    *doneOut = done;
+    return status;
+}
 }
 
 class XnuDisk : public IOBlockStorageDevice {
@@ -210,27 +303,17 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
     IOByteCount total = nblks * fBlockSize, done = 0;
     IOReturn status = buffer->prepare();
     if (status == kIOReturnSuccess) {
-        IOLockLock(fLock);
-        while (done < total) {
-            IOByteCount piece = total - done < kBounce ? total - done : kBounce;
-            if (write && buffer->readBytes(done, fBounce, piece) != piece) {
+        long sgErr = doScatterGatherIO(LINUX64_BUS_NONE, write, buffer, block * fBlockSize, total, &done);
+        if (sgErr != 0) {
+            if (done == 0 && (sgErr == -38 || sgErr == -22)) {
+                status = doBounceFallbackIO(0, false, fLock, fBounce, write, buffer,
+                                            block * fBlockSize, total, &done);
+            } else {
+                IOLog("XnuDisk: sg %s of %llu bytes at block %llu failed (%ld)\n",
+                      write ? "write" : "read", (UInt64)total, block, sgErr);
                 status = kIOReturnIOError;
-                break;
             }
-            long moved = linux64_disk_rw(write, fBounce, piece, block * fBlockSize + done);
-            if (moved != (long)piece) {
-                IOLog("XnuDisk: %s of %llu bytes at block %llu failed (%ld)\n", write ? "write" : "read", (UInt64)piece,
-                      block + done / fBlockSize, moved);
-                status = kIOReturnIOError;
-                break;
-            }
-            if (!write && buffer->writeBytes(done, fBounce, piece) != piece) {
-                status = kIOReturnIOError;
-                break;
-            }
-            done += piece;
         }
-        IOLockUnlock(fLock);
         buffer->complete();
     }
     IOStorage::complete(completion, status, status == kIOReturnSuccess ? total : done);
@@ -483,25 +566,15 @@ IOReturn XnuExtDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, 
     IOByteCount total = nblks * fBlockSize, done = 0;
     IOReturn status = buffer->prepare();
     if (status == kIOReturnSuccess) {
-        IOLockLock(fLock);
-        while (done < total) {
-            IOByteCount piece = total - done < kBounce ? total - done : kBounce;
-            if (write && buffer->readBytes(done, fBounce, piece) != piece) {
+        long sgErr = doScatterGatherIO(fSlot, write, buffer, block * fBlockSize, total, &done);
+        if (sgErr != 0) {
+            if (done == 0 && (sgErr == -38 || sgErr == -22)) {
+                status = doBounceFallbackIO(fSlot, true, fLock, fBounce, write, buffer,
+                                            block * fBlockSize, total, &done);
+            } else {
                 status = kIOReturnIOError;
-                break;
             }
-            long moved = linux64_bus_extdisk_rw(fSlot, write, fBounce, piece, block * fBlockSize + done);
-            if (moved != (long)piece) {
-                status = kIOReturnIOError;
-                break;
-            }
-            if (!write && buffer->writeBytes(done, fBounce, piece) != piece) {
-                status = kIOReturnIOError;
-                break;
-            }
-            done += piece;
         }
-        IOLockUnlock(fLock);
         buffer->complete();
     }
     IOStorage::complete(completion, status, status == kIOReturnSuccess ? total : done);

@@ -387,6 +387,17 @@ struct linux64_bus_display {
 	__UINT32_TYPE__ flip_seq;
 };
 
+#define LINUX64_DISK_SG_MAX   64U
+#define LINUX64_DISK_SG_WRITE (1U << 0)
+#define LINUX64_DISK_SG_KVA   (1U << 1)
+#define LINUX64_DISK_SG_FILE  (1U << 2)
+
+struct linux64_disk_sg_seg {
+	__UINT64_TYPE__ addr;
+	__UINT32_TYPE__ len;
+	__UINT32_TYPE__ reserved;
+};
+
 enum linux64_bus_op_code {
 	LINUX64_BUS_OP_RESET           = 0,
 	LINUX64_BUS_OP_TABLE_READ      = 1,
@@ -406,6 +417,7 @@ enum linux64_bus_op_code {
 	LINUX64_BUS_OP_SHM_UNREGISTER  = 15,
 	LINUX64_BUS_OP_TELEM_READ      = 16,
 	LINUX64_BUS_OP_GPU_TAKE_READY  = 17,
+	LINUX64_BUS_OP_DISK_SG         = 18,
 };
 
 struct linux64_bus_req {

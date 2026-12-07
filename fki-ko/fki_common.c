@@ -9,6 +9,8 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include <linux/atomic.h>
+#include <linux/bvec.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/err.h>
@@ -31,6 +33,8 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/timekeeping.h>
+#include <linux/uio.h>
+#include <linux/version.h>
 
 int fki_version(void)
 {
@@ -459,7 +463,251 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size)
 }
 EXPORT_SYMBOL(fki_file_open);
 
-#define FKI_FILE_CHUNK (256UL << 10)
+#define FKI_FILE_CHUNK   (256UL << 10)
+#define FKI_BOUNCE_SLOTS 4U
+#define FKI_DIO_BATCH    64U
+
+static void *fki_contig_va;
+static unsigned long fki_contig_size;
+static int fki_contig_page_backed;
+
+static void *fki_bounce_pool[FKI_BOUNCE_SLOTS];
+static atomic_t fki_bounce_busy[FKI_BOUNCE_SLOTS];
+
+void fki_contig_note(void *va, unsigned long size, int page_backed)
+{
+	fki_contig_va = va;
+	fki_contig_size = size;
+	fki_contig_page_backed = page_backed;
+}
+
+static inline int fki_in_contig(const void *buf, unsigned long len)
+{
+	unsigned long addr = (unsigned long)buf;
+	unsigned long base = (unsigned long)fki_contig_va;
+
+	if (!fki_contig_va || !len || addr < base)
+		return 0;
+	return addr - base <= fki_contig_size &&
+	       len <= fki_contig_size - (addr - base);
+}
+
+static void *fki_bounce_claim(unsigned long len, int *slot_out, int *dyn_out)
+{
+	unsigned int i;
+
+	for (i = 0; i < FKI_BOUNCE_SLOTS; i++) {
+		if (fki_bounce_pool[i] &&
+		    atomic_cmpxchg(&fki_bounce_busy[i], 0, 1) == 0) {
+			*slot_out = (int)i;
+			*dyn_out = 0;
+			return fki_bounce_pool[i];
+		}
+	}
+	*slot_out = -1;
+	*dyn_out = 1;
+	return kvmalloc(min(len, FKI_FILE_CHUNK), GFP_KERNEL);
+}
+
+static void fki_bounce_release(void *buf, int slot, int dyn)
+{
+	if (dyn)
+		kvfree(buf);
+	else if (slot >= 0)
+		atomic_set_release(&fki_bounce_busy[slot], 0);
+}
+
+/* Zero-copy page-backed O_DIRECT path; returns 1 if handled (*out_ret set), 0 to fall back. */
+static noinline int fki_file_dio_sg(struct file *f, int write,
+				    const struct fki_disk_sg_seg *segs,
+				    unsigned int nr_segs, fki_u64 off,
+				    long *out_ret)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+	struct bio_vec bvs[FKI_DIO_BATCH];
+	loff_t pos = (loff_t)off;
+	unsigned long done = 0;
+	long err = 0;
+	unsigned int i, si = 0;
+	u32 soff = 0;
+
+	if (!fki_contig_page_backed || !(f->f_mode & FMODE_CAN_ODIRECT) ||
+	    !nr_segs || (off & ~PAGE_MASK))
+		return 0;
+
+	for (i = 0; i < nr_segs; i++) {
+		const void *va = (const void *)(unsigned long)segs[i].addr;
+
+		if (!segs[i].len || (segs[i].addr & ~PAGE_MASK) ||
+		    (segs[i].len & ~PAGE_MASK) || !fki_in_contig(va, segs[i].len) ||
+		    !virt_addr_valid(va))
+			return 0;
+	}
+
+	while (si < nr_segs) {
+		unsigned int nbv = 0;
+		unsigned long batch = 0;
+		struct kiocb kiocb;
+		struct iov_iter iter;
+		ssize_t r;
+
+		while (si < nr_segs && nbv < FKI_DIO_BATCH) {
+			unsigned long va = (unsigned long)segs[si].addr + soff;
+			u32 rem = segs[si].len - soff;
+			unsigned int take = (unsigned int)min_t(u32, rem, PAGE_SIZE);
+
+			bvec_set_virt(&bvs[nbv], (void *)va, take);
+			nbv++;
+			batch += take;
+			soff += take;
+			if (soff == segs[si].len) {
+				si++;
+				soff = 0;
+			}
+		}
+		if (!nbv)
+			break;
+
+		init_sync_kiocb(&kiocb, f);
+		kiocb.ki_pos = pos;
+		kiocb.ki_flags |= IOCB_DIRECT;
+		iov_iter_bvec(&iter, write ? ITER_SOURCE : ITER_DEST, bvs, nbv, batch);
+		r = write ? vfs_iocb_iter_write(f, &kiocb, &iter)
+			  : vfs_iocb_iter_read(f, &kiocb, &iter);
+		if (r == -EIOCBQUEUED) {
+			err = -EIO;
+			break;
+		}
+		if (r < 0) {
+			if (!done && (r == -EINVAL || r == -EOPNOTSUPP))
+				return 0;
+			err = r;
+			break;
+		}
+		done += (unsigned long)r;
+		pos += r;
+		if ((unsigned long)r < batch)
+			break;
+	}
+	*out_ret = (err < 0 && !done) ? err : (long)done;
+	return 1;
+#else
+	(void)f;
+	(void)write;
+	(void)segs;
+	(void)nr_segs;
+	(void)off;
+	(void)out_ret;
+	return 0;
+#endif
+}
+
+/* Unlocked host file I/O (preemptible, IRQs on): zero-copy KVA or 4-slot bounce fallback. */
+long fki_file_rw_unlocked(void *file, int write, void *buf, unsigned long len, fki_u64 off)
+{
+	struct file *f = file;
+	unsigned long done = 0;
+	long ret = 0;
+	void *bounce;
+	int slot = -1, dyn = 0;
+
+	if (!f || (write && !(f->f_mode & FMODE_WRITE)))
+		return -EBADF;
+	if (!len)
+		return 0;
+
+	if (fki_in_contig(buf, len)) {
+		if (len <= 0x40000000UL) {
+			struct fki_disk_sg_seg seg = {
+				.addr = (fki_u64)(unsigned long)buf,
+				.len = (fki_u32)len,
+				.reserved = 0,
+			};
+			if (fki_file_dio_sg(f, write, &seg, 1, off, &ret))
+				return ret;
+		}
+		while (done < len) {
+			unsigned long rem = len - done;
+			loff_t pos = (loff_t)(off + done);
+			ssize_t r = write ? kernel_write(f, (char *)buf + done, rem, &pos)
+					  : kernel_read(f, (char *)buf + done, rem, &pos);
+			if (r < 0) {
+				ret = r;
+				break;
+			}
+			done += (unsigned long)r;
+			if ((unsigned long)r < rem)
+				break;
+		}
+		return (ret < 0 && !done) ? ret : (long)done;
+	}
+
+	bounce = fki_bounce_claim(len, &slot, &dyn);
+	if (!bounce)
+		return -ENOMEM;
+	while (done < len) {
+		unsigned long n = min(len - done, FKI_FILE_CHUNK);
+		loff_t pos = (loff_t)(off + done);
+		ssize_t r;
+
+		if (write) {
+			preempt_disable();
+			local_irq_disable();
+			memcpy(bounce, (char *)buf + done, n);
+			local_irq_enable();
+			preempt_enable();
+			r = kernel_write(f, bounce, n, &pos);
+		} else {
+			r = kernel_read(f, bounce, n, &pos);
+			if (r > 0) {
+				preempt_disable();
+				local_irq_disable();
+				memcpy((char *)buf + done, bounce, (size_t)r);
+				local_irq_enable();
+				preempt_enable();
+			}
+		}
+		if (r < 0) {
+			ret = r;
+			break;
+		}
+		done += (unsigned long)r;
+		if ((unsigned long)r < n)
+			break;
+	}
+	fki_bounce_release(bounce, slot, dyn);
+	return (ret < 0 && !done) ? ret : (long)done;
+}
+
+long fki_file_rw_sg_unlocked(void *file, int write, const struct fki_disk_sg_seg *segs,
+			     unsigned int nr_segs, fki_u64 off)
+{
+	struct file *f = file;
+	unsigned long done = 0;
+	long ret = 0;
+	unsigned int i;
+
+	if (!f || (write && !(f->f_mode & FMODE_WRITE)))
+		return -EBADF;
+	if (!nr_segs)
+		return 0;
+
+	if (fki_file_dio_sg(f, write, segs, nr_segs, off, &ret))
+		return ret;
+
+	for (i = 0; i < nr_segs; i++) {
+		long r = fki_file_rw_unlocked(f, write, (void *)(unsigned long)segs[i].addr,
+					      segs[i].len, off + done);
+		if (r < 0) {
+			ret = r;
+			break;
+		}
+		done += (unsigned long)r;
+		if ((unsigned long)r < segs[i].len)
+			break;
+	}
+	return (ret < 0 && !done) ? ret : (long)done;
+}
 
 static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 struct fki_file_args { void *file; int write; void *buf; unsigned long len; fki_u64 off; long ret; };
@@ -482,46 +730,14 @@ EXPORT_SYMBOL(fki_file_rw);
 
 static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len, fki_u64 off)
 {
-	struct file *f = file;
-	unsigned long done = 0;
-	long ret = 0;
-	void *bounce;
+	long ret;
 
 	local_irq_enable();
 	preempt_enable();
-	bounce = kvmalloc(min(len, FKI_FILE_CHUNK), GFP_KERNEL);
-	if (!bounce)
-		ret = -ENOMEM;
-	while (bounce && done < len) {
-		unsigned long n = min(len - done, FKI_FILE_CHUNK);
-		loff_t pos = off + done;
-		ssize_t r;
-
-		if (write) {
-			preempt_disable(); local_irq_disable();
-			memcpy(bounce, (char *)buf + done, n);
-			local_irq_enable(); preempt_enable();
-			r = kernel_write(f, bounce, n, &pos);
-		} else {
-			r = kernel_read(f, bounce, n, &pos);
-			if (r > 0) {
-				preempt_disable(); local_irq_disable();
-				memcpy((char *)buf + done, bounce, r);
-				local_irq_enable(); preempt_enable();
-			}
-		}
-		if (r < 0) {
-			ret = r;
-			break;
-		}
-		done += r;
-		if ((unsigned long)r < n)
-			break;
-	}
-	kvfree(bounce);
+	ret = fki_file_rw_unlocked(file, write, buf, len, off);
 	preempt_disable();
 	local_irq_disable();
-	return ret < 0 && !done ? ret : (long)done;
+	return ret;
 }
 
 long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
@@ -613,20 +829,44 @@ EXPORT_SYMBOL(fki_file_close);
 
 /* ---- module init / exit ---- */
 
+static void fki_bounce_pool_free(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < FKI_BOUNCE_SLOTS; i++) {
+		if (fki_bounce_pool[i]) {
+			kvfree(fki_bounce_pool[i]);
+			fki_bounce_pool[i] = NULL;
+		}
+		atomic_set(&fki_bounce_busy[i], 0);
+	}
+}
+
 static int __init fki_init(void)
 {
 	struct net_device *dev;
+	unsigned int i;
 	int err, cpu;
 
+	for (i = 0; i < FKI_BOUNCE_SLOTS; i++) {
+		fki_bounce_pool[i] = kvzalloc(FKI_FILE_CHUNK, GFP_KERNEL);
+		if (!fki_bounce_pool[i]) {
+			fki_bounce_pool_free();
+			return -ENOMEM;
+		}
+	}
 	for_each_possible_cpu(cpu)
 		INIT_CSD(per_cpu_ptr(&fki_kick_csd, cpu), fki_kick_fn, NULL);
 	err = fki_arch_init();
-	if (err)
+	if (err) {
+		fki_bounce_pool_free();
 		return err;
+	}
 	err = fki_chan_init();
 	if (err) {
 		pr_err("fki: no byte channels (%d)\n", err);
 		fki_arch_exit();
+		fki_bounce_pool_free();
 		return err;
 	}
 	skb_queue_head_init(&fki_net_rxq);
@@ -674,6 +914,7 @@ static void __exit fki_exit(void)
 	}
 	skb_queue_purge(&fki_net_rxq);
 	fki_arch_exit();
+	fki_bounce_pool_free();
 }
 module_init(fki_init);
 module_exit(fki_exit);

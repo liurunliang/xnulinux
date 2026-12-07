@@ -123,6 +123,40 @@ void fki_event_raise(unsigned int e)
 #include "../../fki_shm.c"
 #include "../../fki_bus.c"
 
+long fki_file_rw_unlocked(void *file, int write, void *buf, unsigned long len, fki_u64 off)
+{
+	struct file *f = file;
+	loff_t pos = (loff_t)off;
+	ssize_t r;
+
+	if (!f)
+		return -EBADF;
+	if (!len)
+		return 0;
+	r = write ? kernel_write(f, buf, len, &pos) : kernel_read(f, buf, len, &pos);
+	return (long)r;
+}
+
+long fki_file_rw_sg_unlocked(void *file, int write, const struct fki_disk_sg_seg *segs,
+			     unsigned int nr_segs, fki_u64 off)
+{
+	unsigned long done = 0;
+	long ret = 0;
+
+	for (unsigned int i = 0; i < nr_segs; i++) {
+		long r = fki_file_rw_unlocked(file, write, (void *)(unsigned long)segs[i].addr,
+					      segs[i].len, off + done);
+		if (r < 0) {
+			ret = r;
+			break;
+		}
+		done += (unsigned long)r;
+		if ((unsigned long)r < segs[i].len)
+			break;
+	}
+	return (ret < 0 && !done) ? ret : (long)done;
+}
+
 static int bad;
 #define CK(ok, ...) do { if (!(ok)) { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); bad = 1; } } while (0)
 
@@ -666,6 +700,142 @@ static void t_gpu_ready(void)
 	bus_fops.release(&dummy_ino, &bf);
 }
 
+static void t_disk_sg(void)
+{
+	struct file bf = {};
+	char p0[128], p1[128], p2[128];
+	uint8_t s0[512], s1[1536], s2[2048], s3[512];
+	uint8_t d0[512], d1[1536], d2[2048], d3[512];
+	struct fki_disk_sg_seg wsegs[4] = {
+		{ .addr = (fki_u64)(uintptr_t)s0, .len = sizeof(s0) },
+		{ .addr = (fki_u64)(uintptr_t)s1, .len = sizeof(s1) },
+		{ .addr = (fki_u64)(uintptr_t)s2, .len = sizeof(s2) },
+		{ .addr = (fki_u64)(uintptr_t)s3, .len = sizeof(s3) },
+	};
+	struct fki_disk_sg_seg rsegs[4] = {
+		{ .addr = (fki_u64)(uintptr_t)d0, .len = sizeof(d0) },
+		{ .addr = (fki_u64)(uintptr_t)d1, .len = sizeof(d1) },
+		{ .addr = (fki_u64)(uintptr_t)d2, .len = sizeof(d2) },
+		{ .addr = (fki_u64)(uintptr_t)d3, .len = sizeof(d3) },
+	};
+	struct fki_disk_sg_seg toomany[FKI_DISK_SG_MAX + 1U] = {};
+
+	make_tmp_disk(p0, sizeof(p0), 32768, 0x11);
+	make_tmp_disk(p1, sizeof(p1), 8192, 0x22);
+	make_tmp_disk(p2, sizeof(p2), 16384, 0x33);
+	CK(bus_fops.open(&dummy_ino, &bf) == 0, "open bus failed");
+
+	struct fki_bus_uapi_extdisk_attach a0 = { .slot = 0, .readonly = 0 };
+	struct fki_bus_uapi_extdisk_attach a1 = { .slot = 1, .readonly = 1 };
+	strcpy(a0.path, p0);
+	strcpy(a1.path, p1);
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_EXTDISK_ATTACH, (unsigned long)&a0) == 0, "sg attach 0");
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_EXTDISK_ATTACH, (unsigned long)&a1) == 0, "sg attach 1");
+
+	/* Validation checks. */
+	struct fki_bus_req bad1 = {
+		.op = FKI_BUS_OP_DISK_SG, .unit = 0, .flags = FKI_DISK_SG_WRITE,
+		.buf = wsegs, .len = sizeof(wsegs),
+	};
+	CK(fki_bus_op(&bad1) == -EINVAL, "DISK_SG without KVA must fail");
+
+	struct fki_bus_req bad2 = {
+		.op = FKI_BUS_OP_DISK_SG, .unit = 0, .flags = FKI_DISK_SG_KVA,
+		.buf = wsegs, .len = sizeof(wsegs[0]) + 3,
+	};
+	CK(fki_bus_op(&bad2) == -EINVAL, "DISK_SG misaligned len must fail");
+
+	struct fki_bus_req bad3 = {
+		.op = FKI_BUS_OP_DISK_SG, .unit = 0, .flags = FKI_DISK_SG_KVA,
+		.buf = toomany, .len = sizeof(toomany),
+	};
+	CK(fki_bus_op(&bad3) == -EINVAL, "DISK_SG >64 segs must fail");
+
+	struct fki_bus_req bad4 = {
+		.op = FKI_BUS_OP_DISK_SG, .unit = FKI_BUS_NONE, .flags = FKI_DISK_SG_KVA,
+		.buf = wsegs, .len = sizeof(wsegs),
+	};
+	CK(fki_bus_op(&bad4) == -EINVAL, "DISK_SG FKI_BUS_NONE without FILE must fail");
+
+	/* Multi-segment write & read on extdisk slot 0. */
+	memset(s0, 0xA1, sizeof(s0));
+	memset(s1, 0xB2, sizeof(s1));
+	memset(s2, 0xC3, sizeof(s2));
+	memset(s3, 0xD4, sizeof(s3));
+	memset(d0, 0, sizeof(d0));
+	memset(d1, 0, sizeof(d1));
+	memset(d2, 0, sizeof(d2));
+	memset(d3, 0, sizeof(d3));
+
+	host_irqs_off = 1;
+	struct fki_bus_req wr = {
+		.op = FKI_BUS_OP_DISK_SG, .unit = 0,
+		.flags = FKI_DISK_SG_WRITE | FKI_DISK_SG_KVA,
+		.arg0 = 4096, .buf = wsegs, .len = sizeof(wsegs),
+	};
+	CK(fki_bus_op(&wr) == 4608, "sg write expected 4608 got %lld", (long long)wr.result);
+
+	struct fki_bus_req rd = {
+		.op = FKI_BUS_OP_DISK_SG, .unit = 0,
+		.flags = FKI_DISK_SG_KVA,
+		.arg0 = 4096, .buf = rsegs, .len = sizeof(rsegs),
+	};
+	CK(fki_bus_op(&rd) == 4608, "sg read expected 4608 got %lld", (long long)rd.result);
+	CK(memcmp(d0, s0, sizeof(s0)) == 0 && memcmp(d1, s1, sizeof(s1)) == 0 &&
+	   memcmp(d2, s2, sizeof(s2)) == 0 && memcmp(d3, s3, sizeof(s3)) == 0,
+	   "sg roundtrip data mismatch");
+
+	/* Readonly slot rejection and EOF clamp. */
+	struct fki_bus_req ro_wr = {
+		.op = FKI_BUS_OP_DISK_SG, .unit = 1,
+		.flags = FKI_DISK_SG_WRITE | FKI_DISK_SG_KVA,
+		.arg0 = 0, .buf = wsegs, .len = sizeof(wsegs),
+	};
+	CK(fki_bus_op(&ro_wr) == -ENXIO, "sg write to ro slot expected -ENXIO got %lld", (long long)ro_wr.result);
+
+	struct fki_bus_req eof_rd = {
+		.op = FKI_BUS_OP_DISK_SG, .unit = 0,
+		.flags = FKI_DISK_SG_KVA,
+		.arg0 = 32768 - 512, .buf = rsegs, .len = sizeof(rsegs),
+	};
+	CK(fki_bus_op(&eof_rd) == 512, "sg eof clamp expected 512 got %lld", (long long)eof_rd.result);
+
+	/* Main disk mode (unit == FKI_BUS_NONE + FKI_DISK_SG_FILE). */
+	struct file *mainf = filp_open(p2, O_RDWR | O_LARGEFILE, 0);
+	CK(!IS_ERR(mainf), "filp_open main tmp disk");
+	memset(d0, 0, sizeof(d0));
+	memset(d1, 0, sizeof(d1));
+	memset(d2, 0, sizeof(d2));
+	memset(d3, 0, sizeof(d3));
+	struct fki_bus_req mwr = {
+		.op = FKI_BUS_OP_DISK_SG, .unit = FKI_BUS_NONE,
+		.flags = FKI_DISK_SG_WRITE | FKI_DISK_SG_KVA | FKI_DISK_SG_FILE,
+		.arg0 = 2048, .arg1 = (fki_u64)(uintptr_t)mainf,
+		.buf = wsegs, .len = sizeof(wsegs),
+	};
+	CK(fki_bus_op(&mwr) == 4608, "main sg write expected 4608 got %lld", (long long)mwr.result);
+	struct fki_bus_req mrd = {
+		.op = FKI_BUS_OP_DISK_SG, .unit = FKI_BUS_NONE,
+		.flags = FKI_DISK_SG_KVA | FKI_DISK_SG_FILE,
+		.arg0 = 2048, .arg1 = (fki_u64)(uintptr_t)mainf,
+		.buf = rsegs, .len = sizeof(rsegs),
+	};
+	CK(fki_bus_op(&mrd) == 4608, "main sg read expected 4608 got %lld", (long long)mrd.result);
+	CK(memcmp(d0, s0, sizeof(s0)) == 0 && memcmp(d1, s1, sizeof(s1)) == 0 &&
+	   memcmp(d2, s2, sizeof(s2)) == 0 && memcmp(d3, s3, sizeof(s3)) == 0,
+	   "main sg roundtrip data mismatch");
+	host_irqs_off = 0;
+	filp_close(mainf, NULL);
+
+	__u32 ds0 = 0, ds1 = 1;
+	bus_fops.unlocked_ioctl(&bf, FKI_BUS_EXTDISK_DETACH, (unsigned long)&ds0);
+	bus_fops.unlocked_ioctl(&bf, FKI_BUS_EXTDISK_DETACH, (unsigned long)&ds1);
+	bus_fops.release(&dummy_ino, &bf);
+	unlink(p0);
+	unlink(p1);
+	unlink(p2);
+}
+
 int main(void)
 {
 	static const struct { const char *name; void (*fn)(void); } cases[] = {
@@ -677,6 +847,7 @@ int main(void)
 		{ "multi-display & dmabuf direct present", t_multidisplay_and_dmabuf },
 		{ "audio notify, telemetry & disk names", t_audio_telem_and_disk_names },
 		{ "gpu readiness bitmap & event", t_gpu_ready },
+		{ "disk scatter-gather", t_disk_sg },
 	};
 	int passed = 0;
 

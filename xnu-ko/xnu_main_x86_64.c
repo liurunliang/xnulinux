@@ -151,7 +151,10 @@ _Static_assert(sizeof(struct fki_bus_req) == sizeof(struct linux64_bus_req) &&
 	       sizeof(struct fki_bus_telemetry) == sizeof(struct linux64_bus_telemetry) &&
 	       sizeof(struct fki_bus_display) == sizeof(struct linux64_bus_display) &&
 	       (int)FKI_BUS_OP_TELEM_READ == (int)LINUX64_BUS_OP_TELEM_READ &&
-	       (int)FKI_BUS_OP_GPU_TAKE_READY == (int)LINUX64_BUS_OP_GPU_TAKE_READY,
+	       (int)FKI_BUS_OP_GPU_TAKE_READY == (int)LINUX64_BUS_OP_GPU_TAKE_READY &&
+	       (int)FKI_BUS_OP_DISK_SG == (int)LINUX64_BUS_OP_DISK_SG &&
+	       FKI_DISK_SG_MAX == LINUX64_DISK_SG_MAX &&
+	       sizeof(struct fki_disk_sg_seg) == sizeof(struct linux64_disk_sg_seg),
 	       "fki bus ABI must match linux64_abi.h");
 
 _Static_assert(__builtin_offsetof(struct linux64_x86_user_req, rax) == 0 &&
@@ -165,7 +168,7 @@ _Static_assert(__builtin_offsetof(struct linux64_x86_user_req, rax) == 0 &&
 	       "linux64_x86_user_req must match fki_x86_user_regs + fki_x86_user_stop in-place");
 
 #define ACCT_N 64
-#define ACCT_BUS_OPS 18
+#define ACCT_BUS_OPS 19
 static unsigned long acct_ticks_slot[LINUX64_CPU_SLOTS][ACCT_N];
 static unsigned long acct_calls_slot[LINUX64_CPU_SLOTS][ACCT_N];
 static unsigned long acct_bus_slot[LINUX64_CPU_SLOTS][ACCT_BUS_OPS];
@@ -679,7 +682,8 @@ static int perf_fn(void *arg)
 			static const char *const bnames[ACCT_BUS_OPS] = {
 				"rst", "tbl", "in", "pwr", "blg", "bls",
 				"xst", "xrw", "xsy", "xej", "xds", "shm",
-				"dgt", "dpr", "srg", "sun", "tlm", "gpu"
+				"dgt", "dpr", "srg", "sun", "tlm", "gpu",
+				"dsg"
 			};
 			unsigned long bdelta[ACCT_BUS_OPS];
 			for (unsigned op = 0; op < ACCT_BUS_OPS; op++) {
@@ -766,6 +770,78 @@ static long xnu_chan(struct linux64_chan_req *q)
 		return r;
 	}
 	return -22;
+}
+
+static noinline void xnu_bus_disk_sg(struct linux64_bus_req *q, unsigned slot)
+{
+	struct fki_disk_sg_seg ksegs[FKI_DISK_SG_MAX];
+	struct fki_bus_req fq;
+	const struct linux64_disk_sg_seg *in;
+	unsigned int i, nr, used = 0;
+	u64_t rem = ~0ULL;
+
+	if ((q->flags & (LINUX64_DISK_SG_KVA | LINUX64_DISK_SG_FILE)) ||
+	    !q->buf || !q->len || (q->len % sizeof(*in)) != 0 ||
+	    !img.region.va || !img.region.size) {
+		q->result = -22;
+		return;
+	}
+	nr = (unsigned int)(q->len / sizeof(*in));
+	if (!nr || nr > FKI_DISK_SG_MAX) {
+		q->result = -22;
+		return;
+	}
+	if (q->unit == LINUX64_BUS_NONE) {
+		if (!dk_file) {
+			q->result = -6;
+			return;
+		}
+		if (q->arg0 >= dk_size) {
+			q->result = 0;
+			return;
+		}
+		rem = dk_size - q->arg0;
+	}
+	in = (const struct linux64_disk_sg_seg *)q->buf;
+	for (i = 0; i < nr; i++) {
+		u64_t gpa = in[i].addr;
+		fki_u32 slen = in[i].len;
+
+		if (!slen || gpa >= img.region.size || slen > img.region.size - gpa) {
+			q->result = -22;
+			return;
+		}
+		if (q->unit == LINUX64_BUS_NONE) {
+			if (!rem)
+				break;
+			if ((u64_t)slen > rem)
+				slen = (fki_u32)rem;
+			rem -= slen;
+		}
+		ksegs[used].addr = (fki_u64)(unsigned long)((char *)img.region.va + gpa);
+		ksegs[used].len = slen;
+		ksegs[used].reserved = 0;
+		used++;
+	}
+	if (!used) {
+		q->result = 0;
+		return;
+	}
+
+	x_zero(&fq, sizeof(fq));
+	fq.op = FKI_BUS_OP_DISK_SG;
+	fq.unit = q->unit;
+	fq.flags = (q->flags & LINUX64_DISK_SG_WRITE) | FKI_DISK_SG_KVA |
+		   (q->unit == LINUX64_BUS_NONE ? FKI_DISK_SG_FILE : 0U);
+	fq.arg0 = q->arg0;
+	fq.arg1 = (q->unit == LINUX64_BUS_NONE) ? (fki_u64)(unsigned long)dk_file : 0ULL;
+	fq.buf = ksegs;
+	fq.len = (fki_u64)used * sizeof(ksegs[0]);
+	fq.result = -6;
+	if (__builtin_expect(__atomic_load_n(&perf, __ATOMIC_RELAXED), 0))
+		acct_bus_slot[slot][FKI_BUS_OP_DISK_SG]++;
+	fki_bus_op(&fq);
+	q->result = fq.result;
 }
 
 /* Linux-world upcall handler called via xnu_world_upcall(). */
@@ -965,6 +1041,11 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			}
 			fki_shm_unregister(sl);
 			q->result = 0;
+			return 0;
+		}
+
+		if (q->op == LINUX64_BUS_OP_DISK_SG) {
+			xnu_bus_disk_sg(q, slot);
 			return 0;
 		}
 

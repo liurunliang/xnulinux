@@ -448,6 +448,17 @@ struct fki_bus_display {
 	fki_u32 flip_seq;
 };
 
+#define FKI_DISK_SG_MAX   64U
+#define FKI_DISK_SG_WRITE (1U << 0) /* req->flags: write instead of read */
+#define FKI_DISK_SG_KVA   (1U << 1) /* seg[i].addr translated to Linux KVA inside guest DRAM */
+#define FKI_DISK_SG_FILE  (1U << 2) /* unit == FKI_BUS_NONE: req->arg1 carries struct file * */
+
+struct fki_disk_sg_seg {
+	fki_u64 addr;
+	fki_u32 len;
+	fki_u32 reserved;
+};
+
 enum fki_bus_op_code {
 	FKI_BUS_OP_RESET           = 0,  /* guest boot/shutdown reset (clears input ring & transient requests) */
 	FKI_BUS_OP_TABLE_READ      = 1,  /* buf = fki_bus_dev[], len = bytes; arg0 out = table gen; ret = count */
@@ -467,6 +478,7 @@ enum fki_bus_op_code {
 	FKI_BUS_OP_SHM_UNREGISTER  = 15, /* handled by xnu.ko: unit = FB1..3 */
 	FKI_BUS_OP_TELEM_READ      = 16, /* buf = fki_bus_telemetry, len = sizeof; ret = 0 or -errno */
 	FKI_BUS_OP_GPU_TAKE_READY  = 17, /* buf = u32[FKI_BUS_GPU_READY_WORDS], len >= sizeof; copies clients with bytes to read since the last take (bit n = client n) and clears them; ret = 0 or -errno */
+	FKI_BUS_OP_DISK_SG         = 18, /* unit = slot or FKI_BUS_NONE, flags = FKI_DISK_SG_*, arg0 = file_off, buf = fki_disk_sg_seg[], len = nr * sizeof; ret = bytes or -errno */
 };
 
 struct fki_bus_req {

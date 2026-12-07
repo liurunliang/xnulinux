@@ -203,5 +203,8 @@ static inline void local_irq_enable(void) { host_irqs_off = 0; }
 static inline void local_irq_disable(void) { host_irqs_off = 1; }
 static inline void preempt_enable(void) {}
 static inline void preempt_disable(void) {}
+#ifndef noinline
+#define noinline __attribute__((__noinline__))
+#endif
 #define pr_info(...) do {} while (0)
 #define pr_warn(...) do {} while (0)

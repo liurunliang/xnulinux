@@ -477,6 +477,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 				memset(r->va, 0, r->size);
 				r->pa = carve_base;
 				r->handle = (void *)4UL;
+				fki_contig_note(r->va, r->size, 0);
 				pr_info("fki: allocated %lu MiB contiguous DRAM via memmap carve-out at %#lx\n",
 					clen >> 20, carve_base);
 				return 0;
@@ -495,6 +496,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		memset(r->va, 0, r->size);
 		r->pa = page_to_phys(resv_pg);
 		r->handle = (void *)((unsigned long)resv_pg | 2);
+		fki_contig_note(r->va, r->size, virt_addr_valid(r->va));
 		pr_info("fki: allocated %lu MiB contiguous DRAM via reserved CMA at %#llx\n",
 			(unsigned long)(r->size >> 20), (unsigned long long)r->pa);
 		return 0;
@@ -509,6 +511,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 			r->pa = page_to_phys(pg);
 			r->size = cnt << PAGE_SHIFT;
 			r->handle = (void *)((unsigned long)pg | 1);
+			fki_contig_note(r->va, r->size, virt_addr_valid(r->va));
 			pr_info("fki: allocated %lu MiB contiguous DRAM via CMA at %#llx\n",
 				(unsigned long)(r->size >> 20), (unsigned long long)r->pa);
 			return 0;
@@ -529,6 +532,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		r->pa = page_to_phys(pg);
 		r->size = cnt << PAGE_SHIFT;
 		r->handle = pg;
+		fki_contig_note(r->va, r->size, virt_addr_valid(r->va));
 		pr_info("fki: allocated %lu MiB contiguous DRAM dynamically (alloc_contig_pages) at %#llx\n",
 			(unsigned long)(r->size >> 20), (unsigned long long)r->pa);
 		return 0;
@@ -542,6 +546,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	r->pa = page_to_phys(pg);
 	r->size = cnt << PAGE_SHIFT;
 	r->handle = pg;
+	fki_contig_note(r->va, r->size, virt_addr_valid(r->va));
 	return 0;
 }
 EXPORT_SYMBOL(fki_contig_alloc);
@@ -550,6 +555,7 @@ void fki_contig_free(struct fki_region *r)
 {
 	if (!r || !r->va)
 		return;
+	fki_contig_note(NULL, 0, 0);
 	if ((unsigned long)r->handle == 4) {
 		memunmap(r->va);
 		carve_used = false;

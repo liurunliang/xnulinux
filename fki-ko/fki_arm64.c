@@ -402,6 +402,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 			memset(r->va, 0, r->size);
 			r->pa = carve_base;
 			r->handle = (void *)4UL;	/* bit 2: the carve-out */
+			fki_contig_note(r->va, r->size, 0);
 			return 0;
 		}
 		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
@@ -413,6 +414,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		memset(r->va, 0, r->size);
 		r->pa = page_to_phys(resv_pg);
 		r->handle = (void *)((unsigned long)resv_pg | 2);	/* bit 1: the reservation, kept when freed */
+		fki_contig_note(r->va, r->size, virt_addr_valid(r->va));
 		return 0;
 	}
 	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
@@ -424,6 +426,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 			r->pa = page_to_phys(pg);
 			r->size = cnt << PAGE_SHIFT;
 			r->handle = (void *)((unsigned long)pg | 1);
+			fki_contig_note(r->va, r->size, virt_addr_valid(r->va));
 			return 0;
 		}
 	}
@@ -439,12 +442,16 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	r->pa = page_to_phys(pg);
 	r->size = n << PAGE_SHIFT;
 	r->handle = pg;
+	fki_contig_note(r->va, r->size, virt_addr_valid(r->va));
 	return 0;
 }
 EXPORT_SYMBOL(fki_contig_alloc);
 
 void fki_contig_free(struct fki_region *r)
 {
+	if (!r || !r->va)
+		return;
+	fki_contig_note(NULL, 0, 0);
 	if ((unsigned long)r->handle == 4) {
 		memunmap(r->va);
 		carve_used = false;
