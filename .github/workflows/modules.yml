@@ -35,6 +35,11 @@ jobs:
         run: |
           test "$(modinfo -F license fki-ko/fki.ko)" = GPL
           test "$(modinfo -F license xnu-ko/xnu.ko)" = Proprietary
+      - name: FKI symbol boundary
+        run: |
+          bad=$(nm -u xnu-ko/xnu.ko | awk '{print $NF}' | sed 's/@.*//' |
+            grep -Ev '^(fki_.*|__fentry__|__x86_return_thunk|__stack_chk_fail|__stack_chk_guard|_mcount|param_ops_.*|module_layout|memcpy|memset|memmove|memcmp)$' || true)
+          [ -z "$bad" ] || { echo "non-FKI imports in xnu-ko/xnu.ko:"; echo "$bad"; exit 1; }
   chan:
     runs-on: ubuntu-24.04
     steps:
