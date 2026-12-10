@@ -31,6 +31,8 @@ typedef s64 fki_s64;
 #define FKI_CAP_HIGH_WINDOW (1UL << 1)	/* host manages TTBR1 high window */
 #define FKI_CAP_PAC         (1UL << 2)	/* per-context PAC keys supported */
 #define FKI_CAP_EXEC_ONLY   (1UL << 3)	/* execute-only (--x) user mappings supported */
+#define FKI_CAP_CARVE_OUT   (1UL << 4)	/* x86_64: static memmap= carve-out path supported */
+#define FKI_CAP_PMEM        (1UL << 5)	/* x86_64: paged discontiguous guest RAM (fki_pmem) supported */
 
 /* Page mapping protection bits for fki_high_map() and fki_as_map(). */
 #define FKI_PROT_READ       (1 << 0)
@@ -180,6 +182,55 @@ int fki_x86_run_user(struct fki_x86_user_regs *regs, struct fki_x86_user_stop *s
 void fki_x86_kern_trap_set(unsigned long pf_fn, unsigned long gp_fn);
 void fki_x86_kern_idt_load(void);
 void fki_x86_linux_idt_load(void);
+
+/*
+ * Paged discontiguous guest memory (x86_64): keeps guest-relative GPAs [0, max_pages)
+ * dense via 4 KiB page tables while backing pages individually from Linux RAM without
+ * physically contiguous allocations. h2g covers host physical space up to 2 TiB
+ * (41-bit HPA) using a 2-level table storing (gppn + 1).
+ */
+#define FKI_X86_HOST_PA_BITS    41U
+#define FKI_X86_H2G_L2_SHIFT    10U
+#define FKI_X86_H2G_L2_ENTRIES  (1U << FKI_X86_H2G_L2_SHIFT)
+#define FKI_X86_H2G_L2_MASK     (FKI_X86_H2G_L2_ENTRIES - 1U)
+#define FKI_X86_H2G_L1_SHIFT    (FKI_X86_HOST_PA_BITS - 12U - FKI_X86_H2G_L2_SHIFT)
+#define FKI_X86_H2G_L1_ENTRIES  (1U << FKI_X86_H2G_L1_SHIFT)
+
+#define FKI_PMEM_FLAG_PAGED     (1ULL << 0)
+#define FKI_PMEM_FLAG_LOW_HOST  (1ULL << 1)
+
+struct fki_pmem_stats {
+	fki_u64 max_pages;            /* virtual guest RAM capacity in 4 KiB pages */
+	fki_u64 min_pages;            /* balloon minimum floor in 4 KiB pages */
+	fki_u64 backed_pages;         /* currently backed guest 4 KiB pages */
+	fki_u64 target_pages;         /* host-recommended target in 4 KiB pages */
+	fki_u64 host_avail_pages;     /* host si_mem_available() in 4 KiB pages */
+	fki_u64 host_reserve_pages;   /* configured host_reserve_mb in 4 KiB pages */
+	fki_u64 shrink_pending_pages; /* pending host reclaim request in 4 KiB pages */
+	fki_u64 flags;                /* FKI_PMEM_FLAG_* */
+};
+
+struct fki_pmem {
+	fki_u64 max_pages;
+	fki_u64 min_pages;
+	fki_u64 host_reserve_pages;
+	fki_u64 backed_pages;
+	fki_u32 *g2h_pfn;
+	fki_u32 **h2g_l1;
+	void *priv;
+};
+
+int fki_pmem_alloc(struct fki_pmem *pm, unsigned long max_pages,
+		   unsigned long min_pages, unsigned long host_reserve_pages);
+int fki_pmem_build_boot_pd(struct fki_pmem *pm, unsigned int first_pde,
+			   unsigned long map_pages, fki_u64 *pd_pa_out);
+void fki_pmem_free(struct fki_pmem *pm);
+int fki_pmem_populate_range(struct fki_pmem *pm, unsigned long gfn,
+			    unsigned long count, int zero);
+long fki_pmem_grow(struct fki_pmem *pm, const fki_u64 *gfns, unsigned long count);
+long fki_pmem_shrink(struct fki_pmem *pm, const fki_u64 *gfns, unsigned long count);
+int fki_pmem_query(struct fki_pmem *pm, struct fki_pmem_stats *out);
+void *fki_pmem_kva(const struct fki_pmem *pm, unsigned long gfn);
 #endif
 /*
  * Called from inside fki_enter() (preemption and IRQs off): let Linux run (IRQs and preemption on)
@@ -312,9 +363,10 @@ unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long 
 #define FKI_EVENT_DISPLAY  (1U << 21)
 #define FKI_EVENT_AUDIO    (1U << 22)
 #define FKI_EVENT_GPU      (1U << 23) /* host: armed GPU bridge client has reply bytes ready */
+#define FKI_EVENT_MEM      (1U << 24) /* host: Linux memory pressure / shrinker / reclaim_mb pending */
 #define FKI_EVENT_BUS_MASK (FKI_EVENT_BUS | FKI_EVENT_INPUT | FKI_EVENT_POWER | \
 			    FKI_EVENT_EXTDISK | FKI_EVENT_NET | FKI_EVENT_DISPLAY | \
-			    FKI_EVENT_AUDIO | FKI_EVENT_GPU)
+			    FKI_EVENT_AUDIO | FKI_EVENT_GPU | FKI_EVENT_MEM)
 unsigned int fki_events(void);
 /*
  * Unified shared-memory slots (fki_shm): register physically contiguous ranges inside the foreign kernel's carve-out
@@ -340,6 +392,8 @@ enum fki_shm_slot {
 #define FKI_MAX_DISPLAYS    4U
 #define FKI_SHM_FB_UNIT(u)  ((u) == 0U ? (unsigned int)FKI_SHM_FB0 : (unsigned int)(FKI_SHM_FB1 + ((u) - 1U)))
 int fki_shm_register(unsigned int slot, fki_u64 pa, unsigned long size, fki_u64 meta0, fki_u64 meta1);
+int fki_shm_register_pfns(unsigned int slot, const fki_u32 *pfns, unsigned long npages,
+			  fki_u64 meta0, fki_u64 meta1);
 void fki_shm_unregister(unsigned int slot);
 void fki_shm_notify(unsigned int slot, fki_u64 arg0, fki_u64 arg1);
 /*
@@ -488,6 +542,10 @@ enum fki_bus_op_code {
 	FKI_BUS_OP_DISK_SG         = 18, /* unit = slot or FKI_BUS_NONE, flags = FKI_DISK_SG_*, arg0 = file_off, buf = fki_disk_sg_seg[], len = nr * sizeof; ret = bytes or -errno */
 	FKI_BUS_OP_NET_TX_BATCH    = 19, /* arg0 = fki_net_frame_desc[], arg1 = count (1..64), buf = arena, len = arena_bytes; ret = frames sent or -errno */
 	FKI_BUS_OP_NET_RX_BATCH    = 20, /* arg0 = fki_net_frame_desc[] out, arg1 = max_frames (1..64), buf = arena, len = arena_bytes; ret = frames received (0 if empty) or -errno */
+	FKI_BUS_OP_MEM_POPULATE    = 21, /* arg0 = start_gfn, arg1 = count; ensures [start_gfn, start_gfn + count) are backed; ret = 0 or -errno */
+	FKI_BUS_OP_MEM_GROW        = 22, /* arg0 = count, buf = const fki_u64 gfns[], len = count * sizeof(fki_u64); backs up to count GFNs; ret = backed count or -errno */
+	FKI_BUS_OP_MEM_SHRINK      = 23, /* arg0 = count, buf = const fki_u64 gfns[], len = count * sizeof(fki_u64); frees pages to Linux; ret = freed count or -errno */
+	FKI_BUS_OP_MEM_QUERY       = 24, /* buf = struct fki_pmem_stats out, len >= sizeof; ret = 0 or -errno */
 };
 
 struct fki_bus_req {

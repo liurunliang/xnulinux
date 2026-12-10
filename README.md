@@ -58,8 +58,10 @@ alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`
 - **CPUs**: each hosted CPU is a Linux kernel thread pinned to a Linux CPU. XNU runs on it until it calls the host
   (idle, I/O, a timer); Linux keeps its own exception vectors, and `fki.ko` forwards the faults and user exceptions of
   XNU code to XNU's handlers.
-- **Memory**: XNU gets one physically contiguous block from Linux (CMA) and manages it with its own pmap; XNU and Linux
-  share the user half of the address space layout (4K pages).
+- **Memory**: on arm64, XNU gets one physically contiguous block from Linux (CMA) and manages it with its own pmap; on
+  x86_64, `fki_pmem` backs guest DRAM with discontiguous 4 KiB Linux pages (`g2h`/`h2g` translation in Ring 0,
+  thin-provisioned startup, and bidirectional dynamic ballooning + a Linux shrinker, with optional static `memmap=`
+  carve-out). XNU and Linux share the user half of the address space layout (4K pages).
 - **Devices**: kexts in `kexts/` give macOS a disk and hotplug external USB disks (`XnuDisk`/`XnuExtDisk`), up to 4
   hotplug displays (`XnuDisplay` / `XnuFramebuffer`, with Vulkan DMA-BUF → Atomic DRM/KMS zero-copy direct fullscreen
   scanout and Retina HiDPI), a keyboard and pointer (`XnuInput`), an Ethernet link (`XnuEthernet`, NAT or L2 bridge),
@@ -96,8 +98,9 @@ Working across both **arm64** and **x86_64** Linux setups:
   - Full zero-hypervisor Ring 0 / Ring 3 SMP execution (`1..32` CPUs, hardware **PCID + INVPCID + `CR3_NOFLUSH`**,
     AVX/AVX2/AVX-512 `XSAVE64`), built 100% locally on x86_64 Linux with no macOS build machine required.
   - **Runs on stock 4-level x86_64 Linux kernels** — **KASLR, KPTI, and Intel CET Kernel IBT** stay enabled, and
-    contiguous guest RAM is allocated dynamically via `alloc_contig_pages()` (no `nokaslr`, `ibt=off`, `pti=off`, or
-    `memmap=` GRUB parameters required; `install-grub` remains optional for static large carve-outs or `LA57` CPUs).
+    guest DRAM is allocated as discontiguous 4 KiB Linux pages (`fki_pmem`, thin-provisioned boot with bidirectional
+    dynamic ballooning and Linux `shrinker` / `reclaim_mb`, no `nokaslr`, `ibt=off`, `pti=off`, or `memmap=` GRUB
+    parameters required; `install-grub` remains optional for static large carve-outs or `LA57` CPUs).
   - Unified FKI v6 kernel device bus & event-driven zero-polling kexts (`/dev/fki-bus`, 8-slot `fki_shm`, 16-channel
     `/dev/xnu-chan{0..15}` ↔ `/dev/xnuchan1`, bidirectional `/dev/xnu-console`, `/dev/xnu-hostcall`, `XnuBus`, `0/s`
     idle hostcalls for input/power/extdisk) and event-driven sub-millisecond `XnuEthernet` (~0.08 ms avg host RTT).
@@ -145,8 +148,9 @@ strict AMFI (`AMFI=on`), tight SIP (`lp-sip0=0x800`), and native split RO System
   - **Apple Silicon Mac (M1 or later)** running an arm64 Linux VM (`krunkit` for GPU access via virtio-gpu Venus, or
     `tart`).
 - **x86_64 Linux**: a stock 4-level x86_64 Linux 6.12 host (bare-metal PC or genuine Intel Mac; no special
-  `nokaslr`/`ibt=off`/`pti=off`/`memmap=` GRUB flags needed, with optional `scripts/x86-boot.sh install-grub` for a
-  static carve-out or `LA57` CPUs) and an Intel macOS 26.7.3 `InstallAssistant.pkg` or native APFS install of your own
+  `nokaslr`/`ibt=off`/`pti=off`/`memmap=` GRUB flags needed, no large contiguous reservation required thanks to paged
+  4 KiB `fki_pmem` allocation and dynamic ballooning, with optional `scripts/x86-boot.sh install-grub` for a static
+  carve-out or `LA57` CPUs) and an Intel macOS 26.7.3 `InstallAssistant.pkg` or native APFS install of your own
   — **no separate macOS machine is required to build**. See [`docs/x86_64.md`](docs/x86_64.md).
 - **No Apple binaries are in this repository or distributed by it**: the kexts Apple ships, the macOS system disk and
   its trust cache always come from your own installation.

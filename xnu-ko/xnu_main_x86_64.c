@@ -25,6 +25,16 @@ static int mode = 1;
 module_param(mode, int, 0444);
 static int ram_mb = 512;
 module_param(ram_mb, int, 0444);
+static int paged_mem = -1;	/* -1 = auto, 0 = contiguous/carve-out, 1 = paged fki_pmem */
+module_param(paged_mem, int, 0444);
+static int ram_init_mb = 0;	/* 0 = auto initial backed RAM (MiB) in paged_mem mode */
+module_param(ram_init_mb, int, 0444);
+static int ram_min_mb = 0;	/* 0 = auto hard balloon floor (MiB) in paged_mem mode */
+module_param(ram_min_mb, int, 0444);
+static int host_reserve_mb = 512;
+module_param(host_reserve_mb, int, 0444);
+static unsigned long ram_backed_mb;
+module_param(ram_backed_mb, ulong, 0444);
 static int cpus = 1;
 module_param(cpus, int, 0444);
 static int kmax = 0;
@@ -93,6 +103,9 @@ struct xnu_world_x86 *xnu_worlds[LINUX64_CPU_SLOTS];
 
 static struct xnu_image img;
 static struct fki_region pdpage;
+static struct fki_pmem xnu_pmem;
+static int xnu_pmem_on;
+static unsigned long boot_pinned_pages;
 static unsigned long long *window_slot, *window_pdpt;
 static unsigned char window_owned[512];
 static void *blob;
@@ -158,7 +171,13 @@ _Static_assert(sizeof(struct fki_bus_req) == sizeof(struct linux64_bus_req) &&
 	       (int)FKI_BUS_OP_NET_TX_BATCH == (int)LINUX64_BUS_OP_NET_TX_BATCH &&
 	       (int)FKI_BUS_OP_NET_RX_BATCH == (int)LINUX64_BUS_OP_NET_RX_BATCH &&
 	       FKI_NET_BATCH_MAX == LINUX64_NET_BATCH_MAX &&
-	       sizeof(struct fki_net_frame_desc) == sizeof(struct linux64_net_frame_desc),
+	       sizeof(struct fki_net_frame_desc) == sizeof(struct linux64_net_frame_desc) &&
+	       (int)FKI_BUS_OP_MEM_POPULATE == (int)LINUX64_BUS_OP_MEM_POPULATE &&
+	       (int)FKI_BUS_OP_MEM_GROW == (int)LINUX64_BUS_OP_MEM_GROW &&
+	       (int)FKI_BUS_OP_MEM_SHRINK == (int)LINUX64_BUS_OP_MEM_SHRINK &&
+	       (int)FKI_BUS_OP_MEM_QUERY == (int)LINUX64_BUS_OP_MEM_QUERY &&
+	       sizeof(struct fki_pmem_stats) == sizeof(struct linux64_mem_stats) &&
+	       (int)FKI_EVENT_MEM == (int)LINUX64_EVENT_MEM,
 	       "fki bus ABI must match linux64_abi.h");
 
 _Static_assert(__builtin_offsetof(struct linux64_x86_user_req, rax) == 0 &&
@@ -172,7 +191,7 @@ _Static_assert(__builtin_offsetof(struct linux64_x86_user_req, rax) == 0 &&
 	       "linux64_x86_user_req must match fki_x86_user_regs + fki_x86_user_stop in-place");
 
 #define ACCT_N 64
-#define ACCT_BUS_OPS 21
+#define ACCT_BUS_OPS 25
 static unsigned long acct_ticks_slot[LINUX64_CPU_SLOTS][ACCT_N];
 static unsigned long acct_calls_slot[LINUX64_CPU_SLOTS][ACCT_N];
 static unsigned long acct_bus_slot[LINUX64_CPU_SLOTS][ACCT_BUS_OPS];
@@ -687,7 +706,8 @@ static int perf_fn(void *arg)
 				"rst", "tbl", "in", "pwr", "blg", "bls",
 				"xst", "xrw", "xsy", "xej", "xds", "shm",
 				"dgt", "dpr", "srg", "sun", "tlm", "gpu",
-				"dsg", "ntx", "nrx"
+				"dsg", "ntx", "nrx", "mpop", "mgrow", "mshr",
+				"mqry"
 			};
 			unsigned long bdelta[ACCT_BUS_OPS];
 			for (unsigned op = 0; op < ACCT_BUS_OPS; op++) {
@@ -776,17 +796,69 @@ static long xnu_chan(struct linux64_chan_req *q)
 	return -22;
 }
 
+static inline void xnu_pmem_sync_backed_mb(void)
+{
+	if (xnu_pmem_on) {
+		fki_u64 pages = __atomic_load_n(&xnu_pmem.backed_pages, __ATOMIC_RELAXED);
+		__atomic_store_n(&ram_backed_mb, (unsigned long)((pages + 255ULL) >> 8), __ATOMIC_RELAXED);
+	}
+}
+
+static int xnu_shm_reg_guest(unsigned int sl, u64_t gpa, u64_t sz, u64_t m0, u64_t m1)
+{
+	if (!sz || (gpa & 4095ULL) || (sz & 4095ULL) ||
+	    gpa >= img.region.size || sz > img.region.size - gpa)
+		return -22;
+	if (xnu_pmem_on) {
+		unsigned long gfn = (unsigned long)(gpa >> 12);
+		unsigned long npages = (unsigned long)(sz >> 12);
+		int r = fki_pmem_populate_range(&xnu_pmem, gfn, npages, 0);
+
+		xnu_pmem_sync_backed_mb();
+		if (r)
+			return r;
+		return fki_shm_register_pfns(sl, &xnu_pmem.g2h_pfn[gfn], npages, m0, m1);
+	}
+	if (!img.region.pa)
+		return -22;
+	return fki_shm_register(sl, img.region.pa + gpa, (unsigned long)sz, m0, m1);
+}
+
+static noinline long xnu_disk_sg_flush(const struct linux64_bus_req *q,
+				       struct fki_disk_sg_seg *ksegs, unsigned int used,
+				       u64_t file_off, unsigned slot)
+{
+	struct fki_bus_req fq;
+
+	x_zero(&fq, sizeof(fq));
+	fq.op = FKI_BUS_OP_DISK_SG;
+	fq.unit = q->unit;
+	fq.flags = (q->flags & LINUX64_DISK_SG_WRITE) | FKI_DISK_SG_KVA |
+		   (q->unit == LINUX64_BUS_NONE ? FKI_DISK_SG_FILE : 0U);
+	fq.arg0 = file_off;
+	fq.arg1 = (q->unit == LINUX64_BUS_NONE) ? (fki_u64)(unsigned long)dk_file : 0ULL;
+	fq.buf = ksegs;
+	fq.len = (fki_u64)used * sizeof(ksegs[0]);
+	fq.result = -6;
+	if (__builtin_expect(__atomic_load_n(&perf, __ATOMIC_RELAXED), 0))
+		acct_bus_slot[slot][FKI_BUS_OP_DISK_SG]++;
+	fki_bus_op(&fq);
+	return fq.result;
+}
+
 static noinline void xnu_bus_disk_sg(struct linux64_bus_req *q, unsigned slot)
 {
 	struct fki_disk_sg_seg ksegs[FKI_DISK_SG_MAX];
-	struct fki_bus_req fq;
 	const struct linux64_disk_sg_seg *in;
 	unsigned int i, nr, used = 0;
 	u64_t rem = ~0ULL;
+	u64_t cur_file_off;
+	unsigned long batch_bytes = 0;
+	long total_done = 0;
 
 	if ((q->flags & (LINUX64_DISK_SG_KVA | LINUX64_DISK_SG_FILE)) ||
 	    !q->buf || !q->len || (q->len % sizeof(*in)) != 0 ||
-	    !img.region.va || !img.region.size) {
+	    !img.region.size || (xnu_pmem_on ? !xnu_pmem.g2h_pfn : !img.region.va)) {
 		q->result = -22;
 		return;
 	}
@@ -807,45 +879,176 @@ static noinline void xnu_bus_disk_sg(struct linux64_bus_req *q, unsigned slot)
 		rem = dk_size - q->arg0;
 	}
 	in = (const struct linux64_disk_sg_seg *)q->buf;
-	for (i = 0; i < nr; i++) {
-		u64_t gpa = in[i].addr;
-		fki_u32 slen = in[i].len;
+	cur_file_off = q->arg0;
 
-		if (!slen || gpa >= img.region.size || slen > img.region.size - gpa) {
-			q->result = -22;
+	if (!xnu_pmem_on) {
+		for (i = 0; i < nr; i++) {
+			u64_t gpa = in[i].addr;
+			fki_u32 slen = in[i].len;
+
+			if (!slen || gpa >= img.region.size || slen > img.region.size - gpa) {
+				q->result = -22;
+				return;
+			}
+			if (q->unit == LINUX64_BUS_NONE) {
+				if (!rem)
+					break;
+				if ((u64_t)slen > rem)
+					slen = (fki_u32)rem;
+				rem -= slen;
+			}
+			ksegs[used].addr = (fki_u64)(unsigned long)((char *)img.region.va + gpa);
+			ksegs[used].len = slen;
+			ksegs[used].reserved = 0;
+			used++;
+		}
+		q->result = used ? xnu_disk_sg_flush(q, ksegs, used, cur_file_off, slot) : 0;
+		return;
+	}
+
+	for (i = 0; i < nr; i++) {
+		u64_t cgpa = in[i].addr;
+		u64_t left = in[i].len;
+
+		if (!left || cgpa >= img.region.size || left > img.region.size - cgpa) {
+			q->result = total_done ? total_done : -22;
 			return;
 		}
 		if (q->unit == LINUX64_BUS_NONE) {
 			if (!rem)
 				break;
-			if ((u64_t)slen > rem)
-				slen = (fki_u32)rem;
-			rem -= slen;
+			if (left > rem)
+				left = rem;
+			rem -= left;
 		}
-		ksegs[used].addr = (fki_u64)(unsigned long)((char *)img.region.va + gpa);
-		ksegs[used].len = slen;
-		ksegs[used].reserved = 0;
-		used++;
+		while (left > 0) {
+			unsigned long gfn = (unsigned long)(cgpa >> 12);
+			unsigned long pg_off = (unsigned long)(cgpa & 4095ULL);
+			unsigned long chunk = 4096UL - pg_off;
+			void *kva;
+			fki_u64 kaddr;
+
+			if (chunk > left)
+				chunk = (unsigned long)left;
+			kva = fki_pmem_kva(&xnu_pmem, gfn);
+			if (!kva) {
+				q->result = total_done ? total_done : -14;
+				return;
+			}
+			kaddr = (fki_u64)(unsigned long)((unsigned char *)kva + pg_off);
+			if (used > 0 && ksegs[used - 1].addr + ksegs[used - 1].len == kaddr) {
+				ksegs[used - 1].len += (fki_u32)chunk;
+			} else {
+				if (used == FKI_DISK_SG_MAX) {
+					long r = xnu_disk_sg_flush(q, ksegs, used, cur_file_off, slot);
+					if (r < 0) {
+						q->result = total_done ? total_done : r;
+						return;
+					}
+					total_done += r;
+					cur_file_off += (u64_t)r;
+					if ((unsigned long)r < batch_bytes) {
+						q->result = total_done;
+						return;
+					}
+					used = 0;
+					batch_bytes = 0;
+				}
+				ksegs[used].addr = kaddr;
+				ksegs[used].len = (fki_u32)chunk;
+				ksegs[used].reserved = 0;
+				used++;
+			}
+			batch_bytes += chunk;
+			cgpa += chunk;
+			left -= chunk;
+		}
 	}
-	if (!used) {
-		q->result = 0;
+	if (used > 0) {
+		long r = xnu_disk_sg_flush(q, ksegs, used, cur_file_off, slot);
+		if (r < 0)
+			q->result = total_done ? total_done : r;
+		else
+			q->result = total_done + r;
+	} else {
+		q->result = total_done;
+	}
+}
+
+static noinline void xnu_bus_mem_op(struct linux64_bus_req *q, unsigned slot)
+{
+	if (!xnu_pmem_on) {
+		q->result = -95;
+		return;
+	}
+	if (q->op == LINUX64_BUS_OP_MEM_POPULATE) {
+		if (__builtin_expect(__atomic_load_n(&perf, __ATOMIC_RELAXED), 0))
+			acct_bus_slot[slot][q->op]++;
+		q->result = fki_pmem_populate_range(&xnu_pmem, (unsigned long)q->arg0,
+						    (unsigned long)q->arg1, 1);
+		xnu_pmem_sync_backed_mb();
+		return;
+	}
+	if (q->op == LINUX64_BUS_OP_MEM_QUERY) {
+		struct fki_pmem_stats st;
+
+		if (!q->buf || q->len < sizeof(st)) {
+			q->result = -22;
+			return;
+		}
+		if (__builtin_expect(__atomic_load_n(&perf, __ATOMIC_RELAXED), 0))
+			acct_bus_slot[slot][q->op]++;
+		q->result = fki_pmem_query(&xnu_pmem, &st);
+		if (q->result == 0)
+			x_memcpy(q->buf, &st, sizeof(st));
+		xnu_pmem_sync_backed_mb();
 		return;
 	}
 
-	x_zero(&fq, sizeof(fq));
-	fq.op = FKI_BUS_OP_DISK_SG;
-	fq.unit = q->unit;
-	fq.flags = (q->flags & LINUX64_DISK_SG_WRITE) | FKI_DISK_SG_KVA |
-		   (q->unit == LINUX64_BUS_NONE ? FKI_DISK_SG_FILE : 0U);
-	fq.arg0 = q->arg0;
-	fq.arg1 = (q->unit == LINUX64_BUS_NONE) ? (fki_u64)(unsigned long)dk_file : 0ULL;
-	fq.buf = ksegs;
-	fq.len = (fki_u64)used * sizeof(ksegs[0]);
-	fq.result = -6;
-	if (__builtin_expect(__atomic_load_n(&perf, __ATOMIC_RELAXED), 0))
-		acct_bus_slot[slot][FKI_BUS_OP_DISK_SG]++;
-	fki_bus_op(&fq);
-	q->result = fq.result;
+	{
+		unsigned long cnt = (unsigned long)q->arg0;
+		const fki_u64 *src = (const fki_u64 *)q->buf;
+		fki_u64 k_gfns[64];
+		unsigned long off = 0;
+		long total = 0;
+
+		if (cnt > 256UL || (cnt && (!src || q->len < (fki_u64)cnt * sizeof(fki_u64)))) {
+			q->result = -22;
+			return;
+		}
+		if (q->op == LINUX64_BUS_OP_MEM_SHRINK) {
+			for (unsigned long i = 0; i < cnt; i++) {
+				if (src[i] < boot_pinned_pages) {
+					q->result = -16;
+					return;
+				}
+			}
+		}
+		if (__builtin_expect(__atomic_load_n(&perf, __ATOMIC_RELAXED), 0))
+			acct_bus_slot[slot][q->op]++;
+		while (off < cnt) {
+			unsigned long n = cnt - off;
+			long r;
+
+			if (n > 64UL)
+				n = 64UL;
+			x_memcpy(k_gfns, &src[off], n * sizeof(fki_u64));
+			r = (q->op == LINUX64_BUS_OP_MEM_GROW)
+				? fki_pmem_grow(&xnu_pmem, k_gfns, n)
+				: fki_pmem_shrink(&xnu_pmem, k_gfns, n);
+			if (r < 0) {
+				if (!total)
+					total = r;
+				break;
+			}
+			total += r;
+			off += (unsigned long)r;
+			if ((unsigned long)r < n)
+				break;
+		}
+		xnu_pmem_sync_backed_mb();
+		q->result = total;
+	}
 }
 
 /* Linux-world upcall handler called via xnu_world_upcall(). */
@@ -1020,9 +1223,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			int valid_slot = (sl >= FKI_SHM_FB1 && sl < FKI_SHM_FB1 + (FKI_MAX_DISPLAYS - 1U)) ||
 					 (sl == FKI_SHM_CURSOR);
 
-			if (!valid_slot ||
-			    !img.region.pa || !sz || (gpa & 4095ULL) || (sz & 4095ULL) ||
-			    gpa >= img.region.size || sz > img.region.size - gpa) {
+			if (!valid_slot) {
 				q->result = -22;
 				return 0;
 			}
@@ -1031,7 +1232,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 				m0 = meta[0];
 				m1 = meta[1];
 			}
-			q->result = fki_shm_register(sl, img.region.pa + gpa, (unsigned long)sz, m0, m1);
+			q->result = xnu_shm_reg_guest(sl, gpa, sz, m0, m1);
 			return 0;
 		}
 		if (q->op == LINUX64_BUS_OP_SHM_UNREGISTER) {
@@ -1045,6 +1246,13 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			}
 			fki_shm_unregister(sl);
 			q->result = 0;
+			return 0;
+		}
+		if (q->op == LINUX64_BUS_OP_MEM_POPULATE ||
+		    q->op == LINUX64_BUS_OP_MEM_GROW ||
+		    q->op == LINUX64_BUS_OP_MEM_SHRINK ||
+		    q->op == LINUX64_BUS_OP_MEM_QUERY) {
+			xnu_bus_mem_op(q, slot);
 			return 0;
 		}
 
@@ -1320,6 +1528,11 @@ static int map_pml4_511_dram(u64_t want_bytes, u64_t *image_off_out)
 {
 	u64_t image_size = img.vmhigh - img.vmlow;
 	u64_t image_off;
+	unsigned long caps = fki_caps();
+	unsigned long long *pdpt;
+	fki_u64 pdpt_pa;
+	unsigned idx = (unsigned)((XNU_WINDOW_BASE >> 30) & 511);
+	int err;
 
 	if (img.vmlow < XNU_X86_VA_LO || img.vmhigh > XNU_X86_VA_HI) {
 		logs("xnu: x86_64 link address outside Linux PML4[511] free window [0xffffff8000000000, 0xffffffee00000000)");
@@ -1329,58 +1542,149 @@ static int map_pml4_511_dram(u64_t want_bytes, u64_t *image_off_out)
 	if (want_bytes < image_off + image_size + 0x2000000ULL)
 		want_bytes = image_off + image_size + 0x2000000ULL;
 
-	int err = fki_contig_alloc(want_bytes, &img.region);
-	if (err) {
-		logkv("xnu: contiguous allocation failed, err", (u64_t)err);
-		return err;
-	}
-	if (img.region.pa & 0x1fffffULL) {
-		logs("xnu: contiguous DRAM not 2 MiB aligned");
-		return -22;
-	}
-	logkv("xnu: contiguous DRAM at phys", img.region.pa);
-	logkv("xnu: contiguous DRAM size", img.region.size);
+	xnu_pmem_on = (paged_mem > 0) ||
+		      (paged_mem < 0 && (caps & FKI_CAP_PMEM) && !(caps & FKI_CAP_CARVE_OUT));
 
-	err = fki_contig_alloc(4096, &pdpage);
-	if (err)
-		return err;
-	unsigned long long *pd = pdpage.va;
-	unsigned first = (unsigned)((XNU_WINDOW_BASE >> 21) & 511);
-	u64_t boot_map = img.region.size;
-	u64_t max_slot = (u64_t)(512 - first) << 21;
+	if (xnu_pmem_on) {
+		u64_t dram_bytes = (want_bytes + 0x1fffffULL) & ~0x1fffffULL;
+		u64_t fb_est = (fb_width > 0 && fb_height > 0)
+			? (u64_t)(unsigned int)fb_width * (u64_t)(unsigned int)fb_height * 4ULL
+			: 0ULL;
+		u64_t pt_overhead = (dram_bytes >> 9) + fb_est + 0x10000000ULL;
+		u64_t need_bytes = image_off + image_size + pt_overhead;
+		unsigned long max_pages = (unsigned long)(dram_bytes >> 12);
+		unsigned long min_pages, init_pages, resv_pages, boot_map_pages;
+		u64_t boot_map, max_slot;
+		unsigned first = (unsigned)((XNU_WINDOW_BASE >> 21) & 511);
+		fki_u64 boot_pd_pa = 0;
 
-	if (boot_map > max_slot)
-		boot_map = max_slot;
-	for (u64_t o = 0; o < boot_map; o += 0x200000ULL) {
-		/* 2 MiB RWX page: Present (0x1) | Read/Write (0x2) | PageSize (0x80) = 0x83 */
-		pd[first + (o >> 21)] = (img.region.pa + o) | 0x83ULL;
-	}
+		if (ram_min_mb > 0)
+			min_pages = (unsigned long)ram_min_mb << 8;
+		else
+			min_pages = (max_pages > (1024UL << 8)) ? (1024UL << 8) : max_pages;
+		if (min_pages > max_pages)
+			min_pages = max_pages;
 
-	unsigned long long *pdpt;
-	fki_u64 pdpt_pa;
+		if (ram_init_mb > 0) {
+			init_pages = (unsigned long)ram_init_mb << 8;
+		} else {
+			unsigned long floor_pages = (min_pages > (1408UL << 8)) ? min_pages : (1408UL << 8);
+			init_pages = (max_pages < floor_pages) ? max_pages : floor_pages;
+		}
+		if (need_bytes < dram_bytes && ((u64_t)init_pages << 12) < need_bytes)
+			init_pages = (unsigned long)((need_bytes + 0xfffULL) >> 12);
+		if (init_pages < min_pages)
+			init_pages = min_pages;
+		if (init_pages > max_pages)
+			init_pages = max_pages;
 
-	err = fki_window_l1(XNU_WINDOW_BASE, &pdpt, &pdpt_pa);
-	if (err) {
-		logs("xnu: failed to locate Linux PML4[511] PDPT");
-		return err;
-	}
-	unsigned idx = (unsigned)((XNU_WINDOW_BASE >> 30) & 511);
+		resv_pages = (host_reserve_mb > 0) ? ((unsigned long)host_reserve_mb << 8) : 0UL;
+		err = fki_pmem_alloc(&xnu_pmem, max_pages, min_pages, resv_pages);
+		if (err) {
+			logkv("xnu: fki_pmem_alloc failed, err", (u64_t)err);
+			xnu_pmem_on = 0;
+			return err;
+		}
+		err = fki_pmem_populate_range(&xnu_pmem, 0, init_pages, 1);
+		xnu_pmem_sync_backed_mb();
+		if (err) {
+			logkv("xnu: fki_pmem_populate_range failed, err", (u64_t)err);
+			fki_pmem_free(&xnu_pmem);
+			xnu_pmem_on = 0;
+			return err;
+		}
+		img.region.va = 0;
+		img.region.pa = 0;
+		img.region.size = dram_bytes;
+		img.region.handle = 0;
 
-	logkv("xnu: PML4[511] PDPT phys", pdpt_pa);
-	logkv("xnu: PDPT slot", idx);
-	if (idx > XNU_X86_PDPT_LAST) {
-		logs("xnu: PDPT slot enters Linux EFI/kernel area");
-		return -22;
+		max_slot = (u64_t)(512 - first) << 21;
+		boot_map = (u64_t)init_pages << 12;
+		if (boot_map > max_slot)
+			boot_map = max_slot;
+		boot_map_pages = (unsigned long)(boot_map >> 12);
+		err = fki_pmem_build_boot_pd(&xnu_pmem, first, boot_map_pages, &boot_pd_pa);
+		if (err) {
+			logkv("xnu: fki_pmem_build_boot_pd failed, err", (u64_t)err);
+			fki_pmem_free(&xnu_pmem);
+			xnu_pmem_on = 0;
+			return err;
+		}
+		err = fki_window_l1(XNU_WINDOW_BASE, &pdpt, &pdpt_pa);
+		if (err) {
+			logs("xnu: failed to locate Linux PML4[511] PDPT");
+			fki_pmem_free(&xnu_pmem);
+			xnu_pmem_on = 0;
+			return err;
+		}
+		if (idx > XNU_X86_PDPT_LAST) {
+			logs("xnu: PDPT slot enters Linux EFI/kernel area");
+			fki_pmem_free(&xnu_pmem);
+			xnu_pmem_on = 0;
+			return -22;
+		}
+		if (pdpt[idx]) {
+			logkv("xnu: PDPT slot already occupied by Linux:", pdpt[idx]);
+			fki_pmem_free(&xnu_pmem);
+			xnu_pmem_on = 0;
+			return -16;
+		}
+		window_slot = &pdpt[idx];
+		window_pdpt = pdpt;
+		window_owned[idx] = 1;
+		fki_window_set(window_slot, boot_pd_pa | 0x3ULL);
+		logkv("xnu: paged guest RAM max_mb", dram_bytes >> 20);
+		logkv("xnu: paged guest RAM init_backed_mb", (u64_t)xnu_pmem.backed_pages >> 8);
+		logkv("xnu: paged guest RAM min_mb", (u64_t)xnu_pmem.min_pages >> 8);
+	} else {
+		err = fki_contig_alloc(want_bytes, &img.region);
+		if (err) {
+			logkv("xnu: contiguous allocation failed, err", (u64_t)err);
+			return err;
+		}
+		if (img.region.pa & 0x1fffffULL) {
+			logs("xnu: contiguous DRAM not 2 MiB aligned");
+			return -22;
+		}
+		logkv("xnu: contiguous DRAM at phys", img.region.pa);
+		logkv("xnu: contiguous DRAM size", img.region.size);
+
+		err = fki_contig_alloc(4096, &pdpage);
+		if (err)
+			return err;
+		unsigned long long *pd = pdpage.va;
+		unsigned first = (unsigned)((XNU_WINDOW_BASE >> 21) & 511);
+		u64_t boot_map = img.region.size;
+		u64_t max_slot = (u64_t)(512 - first) << 21;
+
+		if (boot_map > max_slot)
+			boot_map = max_slot;
+		for (u64_t o = 0; o < boot_map; o += 0x200000ULL) {
+			/* 2 MiB RWX page: Present (0x1) | Read/Write (0x2) | PageSize (0x80) = 0x83 */
+			pd[first + (o >> 21)] = (img.region.pa + o) | 0x83ULL;
+		}
+
+		err = fki_window_l1(XNU_WINDOW_BASE, &pdpt, &pdpt_pa);
+		if (err) {
+			logs("xnu: failed to locate Linux PML4[511] PDPT");
+			return err;
+		}
+		logkv("xnu: PML4[511] PDPT phys", pdpt_pa);
+		logkv("xnu: PDPT slot", idx);
+		if (idx > XNU_X86_PDPT_LAST) {
+			logs("xnu: PDPT slot enters Linux EFI/kernel area");
+			return -22;
+		}
+		if (pdpt[idx]) {
+			logkv("xnu: PDPT slot already occupied by Linux:", pdpt[idx]);
+			return -16;
+		}
+		window_slot = &pdpt[idx];
+		window_pdpt = pdpt;
+		window_owned[idx] = 1;
+		fki_window_set(window_slot, pdpage.pa | 0x3ULL);
+		logs("xnu: PML4[511] bootstrap window mapped at link address");
 	}
-	if (pdpt[idx]) {
-		logkv("xnu: PDPT slot already occupied by Linux:", pdpt[idx]);
-		return -16;
-	}
-	window_slot = &pdpt[idx];
-	window_pdpt = pdpt;
-	window_owned[idx] = 1;
-	fki_window_set(window_slot, pdpage.pa | 0x3ULL);
-	logs("xnu: PML4[511] bootstrap window mapped at link address");
 
 	err = macho_copy(&img, (char *)XNU_WINDOW_BASE + image_off);
 	if (err) {
@@ -1588,7 +1892,22 @@ static void fb_dump_write(void *f, u64_t *seq)
 	(*seq)++;
 	fki_file_pwrite(f, seq, sizeof(*seq), fb_bytes);
 	__sync_synchronize();
-	fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (unsigned long)fb_bytes, 0);
+	if (xnu_pmem_on) {
+		for (u64_t off = 0; off < fb_bytes; ) {
+			unsigned long gfn = (unsigned long)((fb_off + off) >> 12);
+			unsigned long pg_off = (unsigned long)((fb_off + off) & 4095ULL);
+			unsigned long chunk = 4096UL - pg_off;
+			void *kva = fki_pmem_kva(&xnu_pmem, gfn);
+
+			if (chunk > fb_bytes - off)
+				chunk = (unsigned long)(fb_bytes - off);
+			if (kva)
+				fki_file_pwrite(f, (unsigned char *)kva + pg_off, chunk, off);
+			off += chunk;
+		}
+	} else {
+		fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (unsigned long)fb_bytes, 0);
+	}
 	__sync_synchronize();
 	(*seq)++;
 	fki_file_pwrite(f, seq, sizeof(*seq), fb_bytes);
@@ -1681,11 +2000,14 @@ static int run_m2_boot(void)
 	clip_bytes = 1024ULL * 1024ULL;
 	cursor = (cursor + clip_bytes + 0xfffULL) & ~0xfffULL;
 	u64_t top_gpa = cursor;
+	u64_t backed_limit = xnu_pmem_on ? ((u64_t)xnu_pmem.backed_pages << 12) : img.region.size;
+	u64_t max_boot_win = (u64_t)(512U - (unsigned)((XNU_WINDOW_BASE >> 21) & 511U)) << 21;
 
-	if (top_gpa + 0x2000000ULL > img.region.size) {
-		logs("xnu: carve-out DRAM too small for kernel + boot data");
+	if (top_gpa + 0x2000000ULL > backed_limit || top_gpa > max_boot_win) {
+		logs("xnu: initial guest DRAM too small for kernel + boot data");
 		return -12;
 	}
+	boot_pinned_pages = (unsigned long)((top_gpa + 0xfffULL) >> 12);
 
 	struct xnu_boot_args_x86 *ba = (struct xnu_boot_args_x86 *)(XNU_X86_VA_LO + ba_gpa);
 	struct xnu_efi_mem_range *mm = (struct xnu_efi_mem_range *)(XNU_X86_VA_LO + mmap_gpa);
@@ -1777,10 +2099,32 @@ static int run_m2_boot(void)
 
 	/* Wire hosted XNU control globals before entering linux64_i386_init. */
 	*(volatile unsigned long *)s_hook  = (unsigned long)xnu_world_upcall;
-	*(volatile unsigned long *)s_pbase = (unsigned long)img.region.pa;
-	*(volatile unsigned long *)s_msize = (unsigned long)img.region.size;
 	*(volatile unsigned long *)s_tsc   = (unsigned long)fki_counter_frequency();
 	*(volatile unsigned int *)s_ncpus  = (unsigned int)ncpus_active;
+	if (xnu_pmem_on) {
+		u64_t s_g2h    = macho_sym(&img, "_linux64_g2h_pfn");
+		u64_t s_g2h_pg = macho_sym(&img, "_linux64_g2h_pages");
+		u64_t s_h2g    = macho_sym(&img, "_linux64_h2g_l1");
+		u64_t s_mmin   = macho_sym(&img, "_linux64_mem_min_pages");
+		u64_t s_mbinit = macho_sym(&img, "_linux64_mem_backed_init");
+
+		if (!s_g2h || !s_g2h_pg || !s_h2g) {
+			logs("xnu: XNU kernel lacks _linux64_g2h_pfn/_linux64_h2g_l1 for paged mode (rebuild kernel or boot with paged_mem=0 / memmap=)");
+			return -22;
+		}
+		*(volatile unsigned long *)s_pbase = 0;
+		*(volatile unsigned long *)s_msize = (unsigned long)img.region.size;
+		*(void * volatile *)s_g2h = (void *)xnu_pmem.g2h_pfn;
+		*(volatile unsigned long *)s_g2h_pg = (unsigned long)xnu_pmem.max_pages;
+		*(void * volatile *)s_h2g = (void *)xnu_pmem.h2g_l1;
+		if (s_mmin)
+			*(volatile unsigned long *)s_mmin = (unsigned long)xnu_pmem.min_pages;
+		if (s_mbinit)
+			*(volatile unsigned long *)s_mbinit = (unsigned long)xnu_pmem.backed_pages;
+	} else {
+		*(volatile unsigned long *)s_pbase = (unsigned long)img.region.pa;
+		*(volatile unsigned long *)s_msize = (unsigned long)img.region.size;
+	}
 
 	u64_t s_cslots = macho_sym(&img, "_linux64_cpu_slots");
 	if (s_cslots) {
@@ -1839,24 +2183,24 @@ static int run_m2_boot(void)
 		logkv("xnu: secondary CPU threads ready", (u64_t)(ncpus_active - 1));
 	}
 
-	if (audio_bytes && img.region.va) {
-		if (fki_shm_register(FKI_SHM_AUDIO, img.region.pa + audio_off, (unsigned long)audio_bytes, 0, 0) == 0)
-			logkv("xnu: FKI_SHM_AUDIO registered, pa", img.region.pa + audio_off);
+	if (audio_bytes && (xnu_pmem_on || img.region.va)) {
+		if (xnu_shm_reg_guest(FKI_SHM_AUDIO, audio_off, audio_bytes, 0, 0) == 0)
+			logkv("xnu: FKI_SHM_AUDIO registered, gpa", audio_off);
 	}
-	if (clip_bytes && img.region.va) {
-		if (fki_shm_register(FKI_SHM_CLIP, img.region.pa + clip_off, (unsigned long)clip_bytes, 0, 0) == 0)
-			logkv("xnu: FKI_SHM_CLIP registered, pa", img.region.pa + clip_off);
+	if (clip_bytes && (xnu_pmem_on || img.region.va)) {
+		if (xnu_shm_reg_guest(FKI_SHM_CLIP, clip_off, clip_bytes, 0, 0) == 0)
+			logkv("xnu: FKI_SHM_CLIP registered, gpa", clip_off);
 	}
-	if (fb_bytes && img.region.va) {
+	if (fb_bytes && (xnu_pmem_on || img.region.va)) {
 		unsigned int hz = (fb_hz >= 24 && fb_hz <= 240) ? (unsigned int)fb_hz : 60U;
 		unsigned int sc = (fb_scale >= 0 && fb_scale <= 2) ? (unsigned int)fb_scale : 0U;
 		fki_u64 meta0 = ((fki_u64)(unsigned int)fb_width << 32) | (fki_u64)(unsigned int)fb_height;
 		fki_u64 meta1 = ((fki_u64)((unsigned int)fb_width * 4U) << 32) | ((fki_u64)sc << 16) | (fki_u64)hz;
 
-		if (fki_shm_register(FKI_SHM_FB, img.region.pa + fb_off, (unsigned long)fb_bytes, meta0, meta1) == 0)
-			logkv("xnu: FKI_SHM_FB registered, pa", img.region.pa + fb_off);
+		if (xnu_shm_reg_guest(FKI_SHM_FB, fb_off, fb_bytes, meta0, meta1) == 0)
+			logkv("xnu: FKI_SHM_FB registered, gpa", fb_off);
 	}
-	if (fb_bytes && fb_dump && fb_dump[0] && fb_dump_ms > 0 && img.region.va) {
+	if (fb_bytes && fb_dump && fb_dump[0] && fb_dump_ms > 0 && (xnu_pmem_on || img.region.va)) {
 		int fcpu = (ncpus_active < fki_num_cpus()) ? ncpus_active : 0;
 		fb_thread = fki_thread_start(fb_fn, 0, fcpu, "xnu-fb");
 		if (fb_thread)
@@ -2028,7 +2372,13 @@ static void xnu_cleanup(void)
 		window_pdpt = 0;
 		window_slot = 0;
 	}
+	boot_pinned_pages = 0;
 	if (mode == 3 || mode == 4) {
+		if (xnu_pmem_on) {
+			fki_pmem_free(&xnu_pmem);
+			xnu_pmem_on = 0;
+			__atomic_store_n(&ram_backed_mb, 0, __ATOMIC_RELAXED);
+		}
 		if (img.region.va)
 			fki_contig_free(&img.region);
 		if (pdpage.va)
@@ -2037,6 +2387,8 @@ static void xnu_cleanup(void)
 		fki_region_free(&img.region);
 	}
 	img.region.va = 0;
+	img.region.pa = 0;
+	img.region.size = 0;
 	img.region.handle = 0;
 	pdpage.va = 0;
 	pdpage.handle = 0;

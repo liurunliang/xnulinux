@@ -287,7 +287,7 @@ if [ "$CARVE_MB" -gt 0 ]; then
   echo "=== [1] insmod fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB ==="
   insmod /lib/modules/fki.ko carve_base=$CARVE_BASE carve_mb=$CARVE_MB
 else
-  echo "=== [1] insmod fki.ko (dynamic alloc_contig_pages, no memmap=) ==="
+  echo "=== [1] insmod fki.ko (paged fki_pmem, no memmap=) ==="
   insmod /lib/modules/fki.ko
 fi
 RC=\$?
@@ -510,11 +510,13 @@ if [ ! -f "$KIMG" ]; then
   exit 1
 fi
 
-QEMU_MEM=${QEMU_MEM:-6144}
-if [ "$RAM_MB" -ge 3072 ] && [ "$QEMU_MEM" -lt 10240 ]; then
-  QEMU_MEM=10240
-elif [ "$RAM_MB" -ge 1536 ] && [ "$QEMU_MEM" -lt 8192 ]; then
-  QEMU_MEM=8192
+if [ -z "${QEMU_MEM:-}" ]; then
+  QEMU_MEM=6144
+  if [ "$RAM_MB" -ge 3072 ] && [ "$QEMU_MEM" -lt 10240 ]; then
+    QEMU_MEM=10240
+  elif [ "$RAM_MB" -ge 1536 ] && [ "$QEMU_MEM" -lt 8192 ]; then
+    QEMU_MEM=8192
+  fi
 fi
 QEMU_SMP=${QEMU_SMP:-$([ "$REMOTE_GPU" = 1 ] && echo $((XNU_CPUS + 2)) || echo 4)}
 

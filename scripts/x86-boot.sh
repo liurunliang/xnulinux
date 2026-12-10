@@ -33,8 +33,12 @@
 #   TRUSTCACHE  (build/macos26-intel/macos26-os.tc)    merged static trustcache
 #   DATA_DISK   (empty; optional XnuDisk image/block device passed as disk=)
 #   CARVE_BASE  (0x120000000)   optional static carve-out address when memmap=${CARVE_MB}M\$${CARVE_BASE} is active
-#   CARVE_MB    (2048)          optional static carve-out size (MiB); omit memmap= for dynamic alloc_contig_pages
-#   RAM_MB      ($CARVE_MB)     RAM handed to XNU (MiB)
+#   CARVE_MB    (2048)          optional static carve-out size (MiB); omit memmap= for paged fki_pmem DRAM
+#   RAM_MB      ($CARVE_MB)     virtual guest RAM ceiling handed to XNU (MiB)
+#   RAM_INIT_MB (0)             initial backed RAM working set in MiB (0 = auto ~1408 MiB) in paged mode
+#   RAM_MIN_MB  (0)             hard balloon shrink floor in MiB (0 = auto ~1024 MiB) in paged mode
+#   HOST_RESERVE_MB (512)       minimum Linux MemAvailable floor in MiB respected by guest growth
+#   PAGED_MEM   (auto|1|0)      paged discontiguous DRAM mode (auto = on when no memmap= carve-out is active)
 #   CPUS        (4)             hosted XNU SMP CPU count (1..32)
 #   DISPLAY_MODE (viewer|drm)   viewer = /dev/xnu-fb zero-copy + xnu-viewer.py; drm = fullscreen DRM/KMS direct scanout
 #   DRM_CARD    (auto)          DRM KMS card path for DISPLAY_MODE=drm (e.g. /dev/dri/card0)
@@ -102,6 +106,10 @@ DATA_DISK=${DATA_DISK:-}
 CARVE_BASE=${CARVE_BASE:-0x120000000}
 CARVE_MB=${CARVE_MB:-2048}
 RAM_MB=${RAM_MB:-$CARVE_MB}
+RAM_INIT_MB=${RAM_INIT_MB:-0}
+RAM_MIN_MB=${RAM_MIN_MB:-0}
+HOST_RESERVE_MB=${HOST_RESERVE_MB:-512}
+PAGED_MEM=${PAGED_MEM:-auto}
 CPUS=${CPUS:-4}
 DISPLAY_MODE=${DISPLAY_MODE:-viewer}
 DRM_CARD=${DRM_CARD:-}
@@ -761,7 +769,7 @@ check_host() {
   if host_has_memmap; then
     echo "  [OK]   RAM: static carve-out memmap=${CARVE_MB}M\$${CARVE_BASE}"
   else
-    echo "  [OK]   RAM: dynamic contiguous allocation (${RAM_MB} MiB via alloc_contig_pages; optional install-grub for static carve-out)"
+    echo "  [OK]   RAM: paged discontiguous 4K memory (fki_pmem: max=${RAM_MB} MiB, init=${RAM_INIT_MB} MiB, min=${RAM_MIN_MB} MiB, reserve=${HOST_RESERVE_MB} MiB; no memmap= needed)"
   fi
 
   for item in "KC:$KC" "ROOTFS:$ROOTFS" "TRUSTCACHE:$TRUSTCACHE"; do
@@ -1006,7 +1014,7 @@ fi
 
 sudo dmesg -n "${CONLEVEL:-2}"
 
-# Load or reload fki.ko (use static memmap= carve-out if active, else dynamic alloc_contig_pages)
+# Load or reload fki.ko (use static memmap= carve-out if active, else paged fki_pmem)
 FKI_CARVE_ARGS=""
 if host_has_memmap; then
   FKI_CARVE_ARGS="carve_base=$CARVE_BASE carve_mb=$CARVE_MB"
@@ -1289,9 +1297,15 @@ ID_ARGS=(model="$MAC_MODEL" serial="$MAC_SERIAL")
 [ -n "$GPU_VENDOR" ] && [ "$GPU_VENDOR" != "0" ] && ID_ARGS+=(gpu_vendor="$GPU_VENDOR")
 [ -n "$GPU_VRAM_MB" ] && [ "$GPU_VRAM_MB" != "0" ] && ID_ARGS+=(gpu_vram_mb="$GPU_VRAM_MB")
 
+PMEM_ARGS=(ram_init_mb="$RAM_INIT_MB" ram_min_mb="$RAM_MIN_MB" host_reserve_mb="$HOST_RESERVE_MB")
+case "$PAGED_MEM" in
+  1|on|true) PMEM_ARGS+=(paged_mem=1) ;;
+  0|off|false) PMEM_ARGS+=(paged_mem=0) ;;
+esac
+
 START=$(date +%s)
 sudo setsid nohup insmod xnu-ko/xnu.ko mode=4 image=xnu/kc-x86_64.bin \
-  ram_mb="$RAM_MB" cpus="$CPUS" idle_max=0 \
+  ram_mb="$RAM_MB" "${PMEM_ARGS[@]}" cpus="$CPUS" idle_max=0 \
   $DISK_ARGS $TC_ARG \
   console_in="$CONSOLE_IN" input_in="$INPUT_IN" keystore="$KEYSTORE" nvram="$NVRAM" \
   "${ID_ARGS[@]}" $FB_ARGS \

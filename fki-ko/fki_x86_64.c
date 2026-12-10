@@ -33,10 +33,12 @@
 #include <asm/tlbflush.h>
 #include <asm/tsc.h>
 
+static int fki_has_carve_out(void);
+
 unsigned long fki_caps(void)
 {
 	/* Native Ring 0 x86_64: no EL0 host mode, no PAC, no hardware execute-only PTEs. */
-	return 0;
+	return FKI_CAP_PMEM | (fki_has_carve_out() ? FKI_CAP_CARVE_OUT : 0UL);
 }
 EXPORT_SYMBOL(fki_caps);
 
@@ -989,6 +991,895 @@ void fki_x86_kern_trap_set(unsigned long pf_fn, unsigned long gp_fn)
 }
 EXPORT_SYMBOL(fki_x86_kern_trap_set);
 
+/* ---- Paged discontiguous guest RAM (fki_pmem) + shrinker ---- */
+
+#include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
+#include <linux/sched/mm.h>
+#include <linux/shrinker.h>
+#include <linux/version.h>
+#include <linux/vmalloc.h>
+
+struct fki_pmem_priv {
+	struct mutex lock;
+	atomic64_t shrink_pending;
+	atomic64_t auto_shrink_pending;
+	unsigned long h2g_l2_pages;
+	struct page *boot_pd;
+	struct page *boot_pts[512];
+};
+
+static inline unsigned long fki_pmem_low_thresh(const struct fki_pmem *pm)
+{
+	return (unsigned long)(pm->host_reserve_pages + (pm->host_reserve_pages >> 2));
+}
+
+static inline void fki_pmem_sub_pending(atomic64_t *v, u64 freed)
+{
+	s64 cur = atomic64_read(v);
+
+	while (cur > 0) {
+		s64 next = (cur > (s64)freed) ? (cur - (s64)freed) : 0;
+
+		if (atomic64_try_cmpxchg(v, &cur, next))
+			break;
+	}
+}
+
+static inline u64 fki_pmem_effective_pending(struct fki_pmem *pm, unsigned long avail)
+{
+	struct fki_pmem_priv *priv = pm->priv;
+	s64 manual, auto_p;
+
+	if (avail >= fki_pmem_low_thresh(pm) &&
+	    atomic64_read(&priv->auto_shrink_pending) > 0)
+		atomic64_set(&priv->auto_shrink_pending, 0);
+
+	manual = atomic64_read(&priv->shrink_pending);
+	auto_p = atomic64_read(&priv->auto_shrink_pending);
+	if (auto_p > manual)
+		manual = auto_p;
+	return manual > 0 ? (u64)manual : 0ULL;
+}
+
+static DEFINE_MUTEX(fki_pmem_reg_lock);
+static struct fki_pmem *fki_active_pmem;
+static unsigned long reclaim_mb;
+
+static int fki_has_carve_out(void)
+{
+	return carve_mb > 0;
+}
+
+static int fki_reclaim_mb_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long mb = 0;
+	struct fki_pmem *pm;
+	int ret;
+
+	(void)kp;
+	ret = kstrtoul(val, 0, &mb);
+	if (ret)
+		return ret;
+
+	mutex_lock(&fki_pmem_reg_lock);
+	reclaim_mb = mb;
+	pm = fki_active_pmem;
+	if (pm && pm->priv) {
+		struct fki_pmem_priv *priv = pm->priv;
+
+		if (mb == 0) {
+			atomic64_set(&priv->shrink_pending, 0);
+			atomic64_set(&priv->auto_shrink_pending, 0);
+		} else {
+			u64 backed = READ_ONCE(pm->backed_pages);
+			u64 avail_reclaim = backed > pm->min_pages ? backed - pm->min_pages : 0;
+			u64 req_pages = (u64)mb << (20 - PAGE_SHIFT);
+
+			if (req_pages > avail_reclaim)
+				req_pages = avail_reclaim;
+			atomic64_set(&priv->shrink_pending, (s64)req_pages);
+			if (req_pages > 0)
+				fki_event_raise(FKI_EVENT_MEM);
+		}
+	}
+	mutex_unlock(&fki_pmem_reg_lock);
+	return 0;
+}
+
+static int fki_reclaim_mb_get(char *buffer, const struct kernel_param *kp)
+{
+	unsigned long pending_mb = 0;
+	struct fki_pmem *pm;
+
+	(void)kp;
+	mutex_lock(&fki_pmem_reg_lock);
+	pm = fki_active_pmem;
+	if (pm && pm->priv) {
+		u64 p = fki_pmem_effective_pending(pm, si_mem_available());
+
+		if (p > 0)
+			pending_mb = (unsigned long)((p + ((1ULL << (20 - PAGE_SHIFT)) - 1ULL)) >>
+						     (20 - PAGE_SHIFT));
+	} else {
+		pending_mb = reclaim_mb;
+	}
+	mutex_unlock(&fki_pmem_reg_lock);
+	return sysfs_emit(buffer, "%lu\n", pending_mb);
+}
+
+static const struct kernel_param_ops fki_reclaim_mb_ops = {
+	.set = fki_reclaim_mb_set,
+	.get = fki_reclaim_mb_get,
+};
+module_param_cb(reclaim_mb, &fki_reclaim_mb_ops, &reclaim_mb, 0644);
+MODULE_PARM_DESC(reclaim_mb, "Request asynchronous guest RAM reclaim in MiB via FKI_EVENT_MEM");
+
+static unsigned long fki_pmem_shrink_count(struct shrinker *s, struct shrink_control *sc)
+{
+	struct fki_pmem *pm;
+	unsigned long avail, low_thresh, ret = SHRINK_EMPTY;
+	u64 backed, reclaimable;
+
+	(void)s;
+	(void)sc;
+	rcu_read_lock();
+	pm = smp_load_acquire(&fki_active_pmem);
+	if (!pm || !READ_ONCE(pm->priv))
+		goto out;
+	backed = READ_ONCE(pm->backed_pages);
+	if (backed <= pm->min_pages)
+		goto out;
+	reclaimable = backed - pm->min_pages;
+	avail = si_mem_available();
+	low_thresh = fki_pmem_low_thresh(pm);
+	if (avail >= low_thresh)
+		goto out;
+	ret = (unsigned long)min_t(u64, reclaimable, (u64)(low_thresh - avail));
+out:
+	rcu_read_unlock();
+	return ret;
+}
+
+static unsigned long fki_pmem_shrink_scan(struct shrinker *s, struct shrink_control *sc)
+{
+	struct fki_pmem *pm;
+	struct fki_pmem_priv *priv;
+	unsigned long avail, low_thresh, want;
+	u64 backed, reclaimable;
+	s64 cur;
+
+	(void)s;
+	rcu_read_lock();
+	pm = smp_load_acquire(&fki_active_pmem);
+	if (!pm)
+		goto out;
+	priv = READ_ONCE(pm->priv);
+	if (!priv)
+		goto out;
+	backed = READ_ONCE(pm->backed_pages);
+	if (backed <= pm->min_pages)
+		goto out;
+	reclaimable = backed - pm->min_pages;
+	avail = si_mem_available();
+	low_thresh = fki_pmem_low_thresh(pm);
+	if (avail >= low_thresh)
+		goto out;
+
+	want = max_t(unsigned long, sc->nr_to_scan, 4096UL);
+	want = max_t(unsigned long, want, low_thresh - avail);
+	if ((u64)want > reclaimable)
+		want = (unsigned long)reclaimable;
+
+	cur = atomic64_read(&priv->auto_shrink_pending);
+	while (cur < (s64)want) {
+		if (atomic64_try_cmpxchg(&priv->auto_shrink_pending, &cur, (s64)want))
+			break;
+	}
+	fki_event_raise(FKI_EVENT_MEM);
+out:
+	rcu_read_unlock();
+	return SHRINK_STOP;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+static struct shrinker *fki_pmem_shrinker;
+
+static int fki_pmem_shrinker_init(void)
+{
+	fki_pmem_shrinker = shrinker_alloc(0, "fki-pmem");
+	if (!fki_pmem_shrinker)
+		return -ENOMEM;
+	fki_pmem_shrinker->count_objects = fki_pmem_shrink_count;
+	fki_pmem_shrinker->scan_objects = fki_pmem_shrink_scan;
+	fki_pmem_shrinker->seeks = DEFAULT_SEEKS;
+	shrinker_register(fki_pmem_shrinker);
+	return 0;
+}
+
+static void fki_pmem_shrinker_exit(void)
+{
+	if (fki_pmem_shrinker) {
+		shrinker_free(fki_pmem_shrinker);
+		fki_pmem_shrinker = NULL;
+	}
+}
+#else
+static struct shrinker fki_pmem_shrinker = {
+	.count_objects = fki_pmem_shrink_count,
+	.scan_objects  = fki_pmem_shrink_scan,
+	.seeks         = DEFAULT_SEEKS,
+};
+static int fki_pmem_shrinker_reg;
+
+static int fki_pmem_shrinker_init(void)
+{
+	int err;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+	err = register_shrinker(&fki_pmem_shrinker, "fki-pmem");
+#else
+	err = register_shrinker(&fki_pmem_shrinker);
+#endif
+	if (!err)
+		fki_pmem_shrinker_reg = 1;
+	return err;
+}
+
+static void fki_pmem_shrinker_exit(void)
+{
+	if (fki_pmem_shrinker_reg) {
+		unregister_shrinker(&fki_pmem_shrinker);
+		fki_pmem_shrinker_reg = 0;
+	}
+}
+#endif
+
+static int fki_pmem_map_one(struct fki_pmem *pm, struct fki_pmem_priv *priv,
+			    unsigned long gfn, struct page *pg)
+{
+	unsigned long hfn = page_to_pfn(pg);
+	unsigned long l1, l2;
+	fki_u32 *leaf;
+
+	if (!hfn || hfn >= (1UL << (FKI_X86_HOST_PA_BITS - PAGE_SHIFT)))
+		return -ERANGE;
+	l1 = hfn >> FKI_X86_H2G_L2_SHIFT;
+	l2 = hfn & FKI_X86_H2G_L2_MASK;
+	leaf = READ_ONCE(pm->h2g_l1[l1]);
+	if (!leaf) {
+		struct page *l2_pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+
+		if (!l2_pg)
+			return -ENOMEM;
+		leaf = page_address(l2_pg);
+		smp_store_release(&pm->h2g_l1[l1], leaf);
+		priv->h2g_l2_pages++;
+	}
+	if (WARN_ON_ONCE(leaf[l2] != 0))
+		return -EBUSY;
+	WRITE_ONCE(leaf[l2], (fki_u32)(gfn + 1UL));
+	smp_wmb();
+	WRITE_ONCE(pm->g2h_pfn[gfn], (fki_u32)hfn);
+	WRITE_ONCE(pm->backed_pages, pm->backed_pages + 1ULL);
+	return 0;
+}
+
+int fki_pmem_alloc(struct fki_pmem *pm, unsigned long max_pages,
+		   unsigned long min_pages, unsigned long host_reserve_pages)
+{
+	struct fki_pmem_priv *priv;
+	fki_u32 *g2h;
+	fki_u32 **h2g;
+
+	BUILD_BUG_ON(FKI_X86_H2G_L2_ENTRIES * sizeof(fki_u32) != PAGE_SIZE);
+
+	if (!pm || irqs_disabled() || !max_pages || max_pages >= 0xffffffffUL ||
+	    min_pages > max_pages)
+		return -EINVAL;
+
+	memset(pm, 0, sizeof(*pm));
+	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+	mutex_init(&priv->lock);
+	atomic64_set(&priv->shrink_pending, 0);
+	atomic64_set(&priv->auto_shrink_pending, 0);
+
+	g2h = vzalloc(max_pages * sizeof(fki_u32));
+	if (!g2h) {
+		kfree(priv);
+		return -ENOMEM;
+	}
+	h2g = vzalloc(FKI_X86_H2G_L1_ENTRIES * sizeof(fki_u32 *));
+	if (!h2g) {
+		vfree(g2h);
+		kfree(priv);
+		return -ENOMEM;
+	}
+
+	pm->max_pages = max_pages;
+	pm->min_pages = min_pages;
+	pm->host_reserve_pages = host_reserve_pages;
+	pm->backed_pages = 0;
+	pm->g2h_pfn = g2h;
+	pm->h2g_l1 = h2g;
+	pm->priv = priv;
+
+	mutex_lock(&fki_pmem_reg_lock);
+	smp_store_release(&fki_active_pmem, pm);
+	reclaim_mb = 0;
+	mutex_unlock(&fki_pmem_reg_lock);
+	fki_pmem_note(1);
+	return 0;
+}
+EXPORT_SYMBOL(fki_pmem_alloc);
+
+int fki_pmem_build_boot_pd(struct fki_pmem *pm, unsigned int first_pde,
+			   unsigned long map_pages, fki_u64 *pd_pa_out)
+{
+	struct fki_pmem_priv *priv;
+	unsigned long n_pde, i, j;
+	u64 *pd;
+	int err = 0;
+
+	if (!pm || !pm->priv || !pm->g2h_pfn || !pd_pa_out || irqs_disabled() ||
+	    first_pde >= 512 || !map_pages || map_pages > pm->max_pages)
+		return -EINVAL;
+
+	n_pde = DIV_ROUND_UP(map_pages, 512UL);
+	if (n_pde > 512UL - first_pde)
+		return -EINVAL;
+
+	priv = pm->priv;
+	mutex_lock(&priv->lock);
+	if (priv->boot_pd) {
+		mutex_unlock(&priv->lock);
+		return -EBUSY;
+	}
+	priv->boot_pd = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!priv->boot_pd) {
+		mutex_unlock(&priv->lock);
+		return -ENOMEM;
+	}
+	pd = page_address(priv->boot_pd);
+
+	for (i = 0; i < n_pde; i++) {
+		struct page *pt_pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		u64 *pt;
+
+		if (!pt_pg) {
+			err = -ENOMEM;
+			break;
+		}
+		priv->boot_pts[i] = pt_pg;
+		pt = page_address(pt_pg);
+		for (j = 0; j < 512UL; j++) {
+			unsigned long gfn = i * 512UL + j;
+			fki_u32 hfn;
+
+			if (gfn >= map_pages)
+				break;
+			hfn = READ_ONCE(pm->g2h_pfn[gfn]);
+			if (!hfn) {
+				err = -ENOENT;
+				break;
+			}
+			pt[j] = ((u64)hfn << PAGE_SHIFT) | 0x3ULL;
+		}
+		if (err)
+			break;
+		pd[first_pde + i] = (u64)page_to_phys(pt_pg) | 0x3ULL;
+	}
+
+	if (err) {
+		for (i = 0; i < 512; i++) {
+			if (priv->boot_pts[i]) {
+				__free_page(priv->boot_pts[i]);
+				priv->boot_pts[i] = NULL;
+			}
+		}
+		__free_page(priv->boot_pd);
+		priv->boot_pd = NULL;
+	} else {
+		*pd_pa_out = (fki_u64)page_to_phys(priv->boot_pd);
+	}
+	mutex_unlock(&priv->lock);
+	return err;
+}
+EXPORT_SYMBOL(fki_pmem_build_boot_pd);
+
+void fki_pmem_free(struct fki_pmem *pm)
+{
+	struct fki_pmem_priv *priv;
+	unsigned long i;
+	int was_active = 0;
+
+	if (!pm)
+		return;
+
+	mutex_lock(&fki_pmem_reg_lock);
+	if (fki_active_pmem == pm) {
+		WRITE_ONCE(fki_active_pmem, NULL);
+		fki_pmem_note(0);
+		was_active = 1;
+	}
+	mutex_unlock(&fki_pmem_reg_lock);
+	if (was_active)
+		synchronize_rcu();
+
+	priv = pm->priv;
+	if (priv) {
+		for (i = 0; i < 512; i++) {
+			if (priv->boot_pts[i]) {
+				__free_page(priv->boot_pts[i]);
+				priv->boot_pts[i] = NULL;
+			}
+		}
+		if (priv->boot_pd) {
+			__free_page(priv->boot_pd);
+			priv->boot_pd = NULL;
+		}
+	}
+	if (pm->g2h_pfn) {
+		for (i = 0; i < pm->max_pages; i++) {
+			fki_u32 hfn = pm->g2h_pfn[i];
+
+			if (hfn) {
+				pm->g2h_pfn[i] = 0;
+				__free_page(pfn_to_page((unsigned long)hfn));
+			}
+		}
+		vfree(pm->g2h_pfn);
+	}
+	if (pm->h2g_l1) {
+		for (i = 0; i < FKI_X86_H2G_L1_ENTRIES; i++) {
+			fki_u32 *leaf = pm->h2g_l1[i];
+
+			if (leaf) {
+				pm->h2g_l1[i] = NULL;
+				free_page((unsigned long)leaf);
+			}
+		}
+		vfree(pm->h2g_l1);
+	}
+	kfree(priv);
+	memset(pm, 0, sizeof(*pm));
+}
+EXPORT_SYMBOL(fki_pmem_free);
+
+struct pmem_pop_req {
+	struct fki_pmem *pm;
+	unsigned long gfn;
+	unsigned long count;
+	int zero;
+	int err;
+};
+
+static void pmem_populate_work(void *arg)
+{
+	struct pmem_pop_req *r = arg;
+	struct fki_pmem *pm = r->pm;
+	struct fki_pmem_priv *priv = pm->priv;
+	struct page *batch_pg = NULL;
+	unsigned int batch_idx = 0, batch_cnt = 0;
+	unsigned int nofs;
+	unsigned long i;
+	int err = 0;
+
+	nofs = memalloc_nofs_save();
+	mutex_lock(&priv->lock);
+	for (i = 0; i < r->count; i++) {
+		unsigned long gfn = r->gfn + i;
+		struct page *one;
+
+		if (READ_ONCE(pm->g2h_pfn[gfn]) != 0)
+			continue;
+
+		if (batch_idx >= batch_cnt) {
+			unsigned long rem = r->count - i;
+			gfp_t zflag = r->zero ? __GFP_ZERO : 0;
+			gfp_t hi_gfp = (GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN | zflag) &
+				       ~__GFP_COMP;
+			struct page *pg = NULL;
+
+			if (rem >= 512) {
+				pg = alloc_pages(hi_gfp, 9);
+				if (pg) {
+					split_page(pg, 9);
+					batch_pg = pg;
+					batch_idx = 0;
+					batch_cnt = 512;
+				}
+			}
+			if (!pg && rem >= 16) {
+				pg = alloc_pages(hi_gfp, 4);
+				if (pg) {
+					split_page(pg, 4);
+					batch_pg = pg;
+					batch_idx = 0;
+					batch_cnt = 16;
+				}
+			}
+			if (!pg) {
+				pg = alloc_page(GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN | zflag);
+				if (!pg) {
+					err = -ENOMEM;
+					break;
+				}
+				batch_pg = pg;
+				batch_idx = 0;
+				batch_cnt = 1;
+			}
+		}
+
+		one = nth_page(batch_pg, batch_idx++);
+		err = fki_pmem_map_one(pm, priv, gfn, one);
+		if (err) {
+			__free_page(one);
+			break;
+		}
+	}
+	while (batch_idx < batch_cnt)
+		__free_page(nth_page(batch_pg, batch_idx++));
+	mutex_unlock(&priv->lock);
+	memalloc_nofs_restore(nofs);
+	r->err = err;
+}
+
+static void pmem_populate_thunk(void *arg)
+{
+	struct pmem_pop_req *r = arg;
+	struct pmem_pop_req local = *r;
+
+	local_irq_enable();
+	preempt_enable();
+	pmem_populate_work(&local);
+	preempt_disable();
+	local_irq_disable();
+	r->err = local.err;
+}
+
+int fki_pmem_populate_range(struct fki_pmem *pm, unsigned long gfn,
+			    unsigned long count, int zero)
+{
+	struct pmem_pop_req req;
+
+	if (!pm || !pm->priv || !pm->g2h_pfn || gfn > pm->max_pages ||
+	    count > pm->max_pages - gfn)
+		return -EINVAL;
+	if (!count)
+		return 0;
+
+	req.pm = pm;
+	req.gfn = gfn;
+	req.count = count;
+	req.zero = zero;
+	req.err = -EINVAL;
+	if (irqs_disabled())
+		fki_linux_runs_ext(pmem_populate_thunk, &req);
+	else
+		pmem_populate_work(&req);
+	return req.err;
+}
+EXPORT_SYMBOL(fki_pmem_populate_range);
+
+struct pmem_vec_req {
+	struct fki_pmem *pm;
+	const fki_u64 *gfns;
+	unsigned long count;
+	long ret;
+};
+
+static void pmem_grow_work(void *arg)
+{
+	struct pmem_vec_req *r = arg;
+	struct fki_pmem *pm = r->pm;
+	struct fki_pmem_priv *priv = pm->priv;
+	struct page *batch_pg = NULL;
+	unsigned int batch_idx = 0, batch_cnt = 0;
+	unsigned long done = 0, budget = 0, i;
+	unsigned int nofs;
+	int err = 0;
+
+	nofs = memalloc_nofs_save();
+	mutex_lock(&priv->lock);
+	for (i = 0; i < r->count; i++) {
+		unsigned long gfn = (unsigned long)r->gfns[i];
+		struct page *one;
+
+		if (budget == 0) {
+			unsigned long avail = si_mem_available();
+
+			if (fki_pmem_effective_pending(pm, avail) > 0)
+				break;
+			if (avail <= pm->host_reserve_pages)
+				break;
+			budget = min_t(unsigned long, 64UL,
+				       avail - (unsigned long)pm->host_reserve_pages);
+		} else if (atomic64_read(&priv->shrink_pending) > 0 ||
+			   atomic64_read(&priv->auto_shrink_pending) > 0) {
+			break;
+		}
+		if (gfn >= pm->max_pages) {
+			err = -EINVAL;
+			break;
+		}
+		if (READ_ONCE(pm->g2h_pfn[gfn]) != 0) {
+			err = -EEXIST;
+			break;
+		}
+
+		if (batch_idx >= batch_cnt) {
+			unsigned long rem = min_t(unsigned long, r->count - i, budget);
+			gfp_t hi_gfp = (GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN | __GFP_ZERO) &
+				       ~__GFP_COMP;
+			struct page *pg = NULL;
+
+			if (rem >= 16) {
+				pg = alloc_pages(hi_gfp, 4);
+				if (pg) {
+					split_page(pg, 4);
+					batch_pg = pg;
+					batch_idx = 0;
+					batch_cnt = 16;
+				}
+			}
+			if (!pg) {
+				pg = alloc_page(GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN | __GFP_ZERO);
+				if (!pg)
+					break;
+				batch_pg = pg;
+				batch_idx = 0;
+				batch_cnt = 1;
+			}
+		}
+
+		one = nth_page(batch_pg, batch_idx++);
+		err = fki_pmem_map_one(pm, priv, gfn, one);
+		if (err) {
+			__free_page(one);
+			break;
+		}
+		done++;
+		budget--;
+	}
+	while (batch_idx < batch_cnt)
+		__free_page(nth_page(batch_pg, batch_idx++));
+	mutex_unlock(&priv->lock);
+	memalloc_nofs_restore(nofs);
+	r->ret = done > 0 ? (long)done : (long)err;
+}
+
+static void pmem_shrink_work(void *arg);
+
+static noinline void pmem_vec_thunk(void *arg, int is_grow)
+{
+	struct pmem_vec_req *r = arg;
+	struct fki_pmem *pm = r->pm;
+	const fki_u64 *src = r->gfns;
+	unsigned long count = r->count;
+	unsigned long off = 0;
+	long total = 0;
+	fki_u64 buf[64];
+
+	while (off < count) {
+		unsigned long n = min_t(unsigned long, count - off, 64UL);
+		struct pmem_vec_req local = {
+			.pm = pm,
+			.gfns = buf,
+			.count = n,
+			.ret = -EINVAL,
+		};
+
+		memcpy(buf, src + off, n * sizeof(fki_u64));
+		local_irq_enable();
+		preempt_enable();
+		if (is_grow)
+			pmem_grow_work(&local);
+		else
+			pmem_shrink_work(&local);
+		preempt_disable();
+		local_irq_disable();
+		if (local.ret < 0) {
+			if (!total)
+				total = local.ret;
+			break;
+		}
+		total += local.ret;
+		off += (unsigned long)local.ret;
+		if ((unsigned long)local.ret < n)
+			break;
+	}
+	r->ret = total;
+}
+
+static void pmem_grow_thunk(void *arg)
+{
+	pmem_vec_thunk(arg, 1);
+}
+
+static void pmem_shrink_thunk(void *arg)
+{
+	pmem_vec_thunk(arg, 0);
+}
+
+long fki_pmem_grow(struct fki_pmem *pm, const fki_u64 *gfns, unsigned long count)
+{
+	struct pmem_vec_req req;
+
+	if (!pm || !pm->priv || !pm->g2h_pfn || (!gfns && count))
+		return -EINVAL;
+	if (!count)
+		return 0;
+
+	req.pm = pm;
+	req.gfns = gfns;
+	req.count = count;
+	req.ret = -EINVAL;
+	if (irqs_disabled())
+		fki_linux_runs_ext(pmem_grow_thunk, &req);
+	else
+		pmem_grow_work(&req);
+	return req.ret;
+}
+EXPORT_SYMBOL(fki_pmem_grow);
+
+static void pmem_shrink_work(void *arg)
+{
+	struct pmem_vec_req *r = arg;
+	struct fki_pmem *pm = r->pm;
+	struct fki_pmem_priv *priv = pm->priv;
+	unsigned long freed = 0, i;
+	int err = 0;
+
+	mutex_lock(&priv->lock);
+	for (i = 0; i < r->count; i++) {
+		unsigned long gfn = (unsigned long)r->gfns[i];
+		unsigned long l1, l2;
+		fki_u32 *leaf;
+		fki_u32 hfn;
+
+		if (pm->backed_pages <= pm->min_pages)
+			break;
+		if (gfn >= pm->max_pages) {
+			err = -EINVAL;
+			break;
+		}
+		hfn = READ_ONCE(pm->g2h_pfn[gfn]);
+		if (!hfn) {
+			err = -ENOENT;
+			break;
+		}
+		l1 = (unsigned long)hfn >> FKI_X86_H2G_L2_SHIFT;
+		l2 = (unsigned long)hfn & FKI_X86_H2G_L2_MASK;
+		leaf = READ_ONCE(pm->h2g_l1[l1]);
+
+		WRITE_ONCE(pm->g2h_pfn[gfn], 0);
+		if (leaf)
+			WRITE_ONCE(leaf[l2], 0);
+		WRITE_ONCE(pm->backed_pages, pm->backed_pages - 1ULL);
+		smp_wmb();
+		__free_page(pfn_to_page((unsigned long)hfn));
+		freed++;
+	}
+	if (freed > 0) {
+		fki_pmem_sub_pending(&priv->shrink_pending, freed);
+		fki_pmem_sub_pending(&priv->auto_shrink_pending, freed);
+	}
+	mutex_unlock(&priv->lock);
+	r->ret = freed > 0 ? (long)freed : (long)err;
+}
+
+long fki_pmem_shrink(struct fki_pmem *pm, const fki_u64 *gfns, unsigned long count)
+{
+	struct pmem_vec_req req;
+
+	if (!pm || !pm->priv || !pm->g2h_pfn || (!gfns && count))
+		return -EINVAL;
+	if (!count)
+		return 0;
+
+	req.pm = pm;
+	req.gfns = gfns;
+	req.count = count;
+	req.ret = -EINVAL;
+	if (irqs_disabled())
+		fki_linux_runs_ext(pmem_shrink_thunk, &req);
+	else
+		pmem_shrink_work(&req);
+	return req.ret;
+}
+EXPORT_SYMBOL(fki_pmem_shrink);
+
+struct pmem_query_req {
+	struct fki_pmem *pm;
+	struct fki_pmem_stats stats;
+};
+
+static void pmem_query_work(void *arg)
+{
+	struct pmem_query_req *r = arg;
+	struct fki_pmem *pm = r->pm;
+	unsigned long avail = si_mem_available();
+	u64 backed = READ_ONCE(pm->backed_pages);
+	u64 pending = fki_pmem_effective_pending(pm, avail);
+	u64 flags = FKI_PMEM_FLAG_PAGED;
+	u64 target;
+
+	if ((u64)avail < pm->host_reserve_pages) {
+		u64 deficit = pm->host_reserve_pages - (u64)avail;
+
+		flags |= FKI_PMEM_FLAG_LOW_HOST;
+		if (deficit > pending)
+			pending = deficit;
+	}
+	if (pending > 0) {
+		target = (backed > pending) ? (backed - pending) : pm->min_pages;
+	} else {
+		u64 headroom = (u64)avail - pm->host_reserve_pages;
+
+		target = backed + headroom;
+	}
+	if (target < pm->min_pages)
+		target = pm->min_pages;
+	if (target > pm->max_pages)
+		target = pm->max_pages;
+
+	r->stats.max_pages = pm->max_pages;
+	r->stats.min_pages = pm->min_pages;
+	r->stats.backed_pages = backed;
+	r->stats.target_pages = target;
+	r->stats.host_avail_pages = (u64)avail;
+	r->stats.host_reserve_pages = pm->host_reserve_pages;
+	r->stats.shrink_pending_pages = pending;
+	r->stats.flags = flags;
+}
+
+static void pmem_query_thunk(void *arg)
+{
+	struct pmem_query_req *r = arg;
+	struct pmem_query_req local = { .pm = r->pm };
+
+	local_irq_enable();
+	preempt_enable();
+	pmem_query_work(&local);
+	preempt_disable();
+	local_irq_disable();
+	r->stats = local.stats;
+}
+
+int fki_pmem_query(struct fki_pmem *pm, struct fki_pmem_stats *out)
+{
+	struct pmem_query_req req;
+
+	if (!pm || !pm->priv || !out)
+		return -EINVAL;
+
+	req.pm = pm;
+	memset(&req.stats, 0, sizeof(req.stats));
+	if (irqs_disabled())
+		fki_linux_runs_ext(pmem_query_thunk, &req);
+	else
+		pmem_query_work(&req);
+	*out = req.stats;
+	return 0;
+}
+EXPORT_SYMBOL(fki_pmem_query);
+
+void *fki_pmem_kva(const struct fki_pmem *pm, unsigned long gfn)
+{
+	fki_u32 hfn;
+
+	if (!pm || !pm->g2h_pfn || gfn >= pm->max_pages)
+		return NULL;
+	hfn = READ_ONCE(pm->g2h_pfn[gfn]);
+	if (!hfn)
+		return NULL;
+	return page_address(pfn_to_page((unsigned long)hfn));
+}
+EXPORT_SYMBOL(fki_pmem_kva);
+
 /* ---- arch init / exit ---- */
 
 static void fki_free_alt_stacks(void)
@@ -1076,6 +1967,14 @@ int fki_arch_init(void)
 		ctx->xsaveopt_en = (u64)fki_x86_xsaveopt_active;
 		fki_user_ctx[cpu] = ctx;
 	}
+	{
+		int err = fki_pmem_shrinker_init();
+
+		if (err) {
+			fki_free_alt_stacks();
+			return err;
+		}
+	}
 	fki_reserve();
 	pr_info("fki: x86_64 Ring 0/3 backend ready (tsc_khz=%u, 4-level paging, FSGSBASE, RDTSCP, pcid=%d, ibt=%d, xsaveopt=%d, sysret=%d)\n",
 		tsc_khz, fki_x86_pcid_active, fki_x86_ibt_active, fki_x86_xsaveopt_active, fki_x86_sysret_active);
@@ -1084,6 +1983,7 @@ int fki_arch_init(void)
 
 void fki_arch_exit(void)
 {
+	fki_pmem_shrinker_exit();
 	if (resv_pg && !resv_used)
 		p_cma_release(*p_cma_area, resv_pg, resv_cnt);
 	fki_free_alt_stacks();

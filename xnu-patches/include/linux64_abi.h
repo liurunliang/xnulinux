@@ -95,6 +95,57 @@ enum linux64_call {
 #define LINUX64_EL0_CAP_EXEC_ONLY (1U << 0)	/* host supports execute-only (--x) user mappings */
 #define LINUX64_EL0_CAP_XO_COMPAT (1U << 1)	/* opt-in: relax --x to r-x when host lacks EXEC_ONLY */
 
+#if defined(__x86_64__)
+#define LINUX64_X86_HOST_PA_BITS    41U
+#define LINUX64_X86_H2G_L2_SHIFT    10U
+#define LINUX64_X86_H2G_L2_ENTRIES  (1U << LINUX64_X86_H2G_L2_SHIFT)
+#define LINUX64_X86_H2G_L2_MASK     (LINUX64_X86_H2G_L2_ENTRIES - 1U)
+#define LINUX64_X86_H2G_L1_SHIFT    (LINUX64_X86_HOST_PA_BITS - 12U - LINUX64_X86_H2G_L2_SHIFT)
+#define LINUX64_X86_H2G_L1_ENTRIES  (1U << LINUX64_X86_H2G_L1_SHIFT)
+
+#if !defined(__linux__) && !defined(ASSEMBLER) && !defined(__ASSEMBLER__)
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern unsigned long linux64_phys_base;
+extern unsigned long linux64_mem_size;
+extern unsigned int *linux64_g2h_pfn;
+extern unsigned long linux64_g2h_pages;
+extern unsigned int **linux64_h2g_l1;
+
+static inline int
+linux64_x86_is_guest_hpa_range(unsigned long long hpa, unsigned long long len)
+{
+	if (len == 0 || hpa + len < hpa)
+		return 1;
+	if (linux64_phys_base != 0) {
+		return (linux64_mem_size != 0 &&
+			hpa < (unsigned long long)linux64_phys_base + (unsigned long long)linux64_mem_size &&
+			(unsigned long long)linux64_phys_base < hpa + len) ? 1 : 0;
+	}
+	if (linux64_h2g_l1 != 0) {
+		unsigned long long pfn = hpa >> 12;
+		unsigned long long last = (hpa + len - 1ULL) >> 12;
+
+		for (; pfn <= last; pfn++) {
+			if (pfn < (1ULL << (LINUX64_X86_HOST_PA_BITS - 12U))) {
+				unsigned int *leaf = __atomic_load_n(
+				    &linux64_h2g_l1[pfn >> LINUX64_X86_H2G_L2_SHIFT], __ATOMIC_ACQUIRE);
+
+				if (leaf && __atomic_load_n(
+				    &leaf[pfn & LINUX64_X86_H2G_L2_MASK], __ATOMIC_RELAXED) != 0)
+					return 1;
+			}
+		}
+	}
+	return 0;
+}
+#ifdef __cplusplus
+}
+#endif
+#endif
+#endif
+
 /* High-window overwrite transaction ops (LINUX64_CALL_KMAP_TXN, passed in linux64_map_req.prot). */
 enum {
 	LINUX64_KMAP_TXN_BEGIN   = 0,
@@ -257,6 +308,7 @@ struct linux64_chan_req {
 #define LINUX64_EVENT_BIT_DISPLAY 21U
 #define LINUX64_EVENT_BIT_AUDIO   22U
 #define LINUX64_EVENT_BIT_GPU     23U
+#define LINUX64_EVENT_BIT_MEM     24U
 #define LINUX64_EVENT_BUS         (1U << LINUX64_EVENT_BIT_BUS)
 #define LINUX64_EVENT_INPUT       (1U << LINUX64_EVENT_BIT_INPUT)
 #define LINUX64_EVENT_POWER       (1U << LINUX64_EVENT_BIT_POWER)
@@ -265,9 +317,10 @@ struct linux64_chan_req {
 #define LINUX64_EVENT_DISPLAY     (1U << LINUX64_EVENT_BIT_DISPLAY)
 #define LINUX64_EVENT_AUDIO       (1U << LINUX64_EVENT_BIT_AUDIO)
 #define LINUX64_EVENT_GPU         (1U << LINUX64_EVENT_BIT_GPU)
+#define LINUX64_EVENT_MEM         (1U << LINUX64_EVENT_BIT_MEM)
 #define LINUX64_EVENT_BUS_MASK    (LINUX64_EVENT_BUS | LINUX64_EVENT_INPUT | LINUX64_EVENT_POWER | \
 				   LINUX64_EVENT_EXTDISK | LINUX64_EVENT_NET | LINUX64_EVENT_DISPLAY | \
-				   LINUX64_EVENT_AUDIO | LINUX64_EVENT_GPU)
+				   LINUX64_EVENT_AUDIO | LINUX64_EVENT_GPU | LINUX64_EVENT_MEM)
 
 /* Unified SHM slot indices (LINUX64_BUS_OP_SHM_NOTIFY / SHM_REGISTER). */
 enum linux64_shm_slot {
@@ -427,6 +480,24 @@ enum linux64_bus_op_code {
 	LINUX64_BUS_OP_DISK_SG         = 18,
 	LINUX64_BUS_OP_NET_TX_BATCH    = 19,
 	LINUX64_BUS_OP_NET_RX_BATCH    = 20,
+	LINUX64_BUS_OP_MEM_POPULATE    = 21,
+	LINUX64_BUS_OP_MEM_GROW        = 22,
+	LINUX64_BUS_OP_MEM_SHRINK      = 23,
+	LINUX64_BUS_OP_MEM_QUERY       = 24,
+};
+
+#define LINUX64_MEM_FLAG_PAGED     (1ULL << 0)
+#define LINUX64_MEM_FLAG_LOW_HOST  (1ULL << 1)
+
+struct linux64_mem_stats {
+	__UINT64_TYPE__ max_pages;
+	__UINT64_TYPE__ min_pages;
+	__UINT64_TYPE__ backed_pages;
+	__UINT64_TYPE__ target_pages;
+	__UINT64_TYPE__ host_avail_pages;
+	__UINT64_TYPE__ host_reserve_pages;
+	__UINT64_TYPE__ shrink_pending_pages;
+	__UINT64_TYPE__ flags;
 };
 
 struct linux64_bus_req {

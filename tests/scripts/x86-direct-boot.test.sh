@@ -212,7 +212,7 @@ echo 4 > "$T/nproc"
 plan=$(run_direct "$T/env" plan)
 check "4-core desktop reserves 1 host CPU (3+1)" grep -qx 'CPUS=3' <<< "$plan"
 check "4-core desktop sets HOSTCPUS=3" grep -qx 'HOSTCPUS=3' <<< "$plan"
-check "7.6 GiB desktop caps dynamic RAM conservatively inside 6112 MiB span (2560 MiB)" grep -qx 'RAM_MB=2560' <<< "$plan"
+check "7.6 GiB desktop sizes paged RAM to 6144 MiB (no contiguous span cap)" grep -qx 'RAM_MB=6144' <<< "$plan"
 check "non-Apple desktop picks iMac20,1" grep -qx 'MAC_MODEL=iMac20,1' <<< "$plan"
 check "non-Apple APFS auto-enables emulated SMC for native loginwindow" grep -qx 'SMC_EFFECTIVE=fake' <<< "$plan"
 check "split APFS with Metal GPU sets SIP 2050 (allows /Library/GPUBundles) and strict AMFI" bash -c 'grep -q "lp-sip0=2050" <<< "$1" && ! grep -q "amfi_get_out_of_my_way" <<< "$1"' _ "$plan"
@@ -452,6 +452,13 @@ check "generated GRUB entry boots xnulinux-direct.target with no5lvl" bash -c '
   grep -qF "systemd.unit=xnulinux-direct.target" "$T/inst/boot/grub/grub.cfg" &&
   grep -qF "no5lvl" "$T/inst/boot/grub/grub.cfg"
 '
+check "default install uses paged fki_pmem without memmap= in GRUB" bash -c '
+  ! grep -qF "memmap=" "$T/inst/boot/grub/grub.cfg" &&
+  grep -qF "CARVE_MB=\${CARVE_MB:-0}" "$T/inst/etc/xnulinux-direct.conf"
+'
+
+# Legacy explicit --carve-mb auto still computes static memmap= carve-outs
+CARVE_MB=auto run_install install >/dev/null
 check "CARVE_MB=auto on 8 GiB iGPU embeds literal \$ 4608M static carve-out (leaves ~3.1 GiB for iGPU/ANV)" grep -qF "'memmap=4608M\$0x140000000'" "$T/inst/boot/grub/grub.cfg"
 
 # Re-running install while booted inside an active memmap= carve-out reclaims it
@@ -463,7 +470,7 @@ cat > "$T/inst/proc/iomem" <<'IOMEM'
 104000000-263ffffff : Reserved
 264000000-27dffffff : System RAM
 IOMEM
-run_install install >/dev/null
+CARVE_MB=auto run_install install >/dev/null
 check "CARVE_MB=auto while booted with active memmap= reclaims and picks 4608M" grep -qF "'memmap=4608M\$0x140000000'" "$T/inst/boot/grub/grub.cfg"
 rm -f "$T/inst/proc/cmdline"
 
@@ -474,7 +481,7 @@ cat > "$T/inst/proc/iomem" <<'IOMEM'
 100000000-87fffffff : System RAM
 IOMEM
 printf '0x10de\n' > "$T/inst/sys/class/drm/renderD128/device/vendor"
-run_install install >/dev/null
+CARVE_MB=auto run_install install >/dev/null
 check "CARVE_MB=auto on 32 GiB dGPU embeds 29440M (~29 GiB) static carve-out" grep -qF "'memmap=29440M\$0x140000000'" "$T/inst/boot/grub/grub.cfg"
 
 : > "$T/calls"

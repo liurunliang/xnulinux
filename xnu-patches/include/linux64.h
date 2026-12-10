@@ -44,6 +44,26 @@ extern unsigned long linux64_mem_size;
 extern unsigned long linux64_tsc_hz;
 extern unsigned int linux64_ncpus;
 extern unsigned int linux64_cpu_slots[LINUX64_MAX_CPUS];
+extern unsigned int *linux64_g2h_pfn;
+extern unsigned long linux64_g2h_pages;
+extern unsigned int **linux64_h2g_l1;
+extern unsigned long linux64_mem_min_pages;
+extern unsigned long linux64_mem_backed_init;
+extern volatile unsigned long linux64_balloon_pages;
+extern unsigned int linux64_balloon_low_water;
+extern volatile unsigned int linux64_balloon_wake_pending;
+
+int linux64_early_populate_page(unsigned int gppn);
+void linux64_physmap_set_pte(unsigned int gppn, unsigned int hfn);
+void linux64_physmap_unmap_batch(const unsigned long long *gfns, unsigned int count);
+unsigned int linux64_balloon_pop_batch(unsigned long long *out_gfns, void **out_pages, unsigned int max_cnt);
+void linux64_balloon_push_batch(void **pages, unsigned int cnt);
+void linux64_balloon_release_backed(void **pages, const unsigned long long *gfns, unsigned int cnt);
+unsigned int linux64_balloon_grab_free_batch(unsigned long long *out_gfns, void **out_pages,
+    unsigned int max_cnt, unsigned int min_free_keep, unsigned int min_gfn);
+unsigned int linux64_vm_free_count(void);
+unsigned int linux64_vm_free_target(void);
+void linux64_balloon_init(void);
 #endif
 /* This CPU's slot in the per-CPU arrays: valid before XNU knows its cpu number */
 static inline unsigned

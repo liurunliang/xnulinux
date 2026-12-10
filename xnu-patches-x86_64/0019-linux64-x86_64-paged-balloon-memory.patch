@@ -1,0 +1,790 @@
+From: xnulinux <xnulinux@example.com>
+Subject: [PATCH 19/19] linux64: x86_64 discontiguous paged RAM and dynamic ballooning
+
+Replaces contiguous multi-GB guest RAM assumptions with discontiguous 4 KiB
+page translation (g2h/h2g), thin provisioning, and an in-kernel dynamic balloon thread.
+---
+diff --git a/osfmk/i386/pmap.h b/osfmk/i386/pmap.h
+--- a/osfmk/i386/pmap.h
++++ b/osfmk/i386/pmap.h
+@@ -320,6 +320,21 @@
+ 	if (linux64_hook && (a & LINUX64_X86_HOST_PA_TAG)) {
+ 		return (pt_entry_t)((a & ~LINUX64_X86_HOST_PA_MASK) & INTEL_PTE_PFN);
+ 	}
++	if (__probable(linux64_g2h_pfn != NULL)) {
++		uint64_t gppn = (uint64_t)a >> PAGE_SHIFT;
++		unsigned int hfn;
++
++		if (__improbable(gppn >= linux64_g2h_pages)) {
++			panic("pa_to_pte: guest PA 0x%llx out of range (max_pages=0x%lx)",
++			    (unsigned long long)a, linux64_g2h_pages);
++		}
++		hfn = __atomic_load_n(&linux64_g2h_pfn[gppn], __ATOMIC_RELAXED);
++		if (__improbable(hfn == 0)) {
++			panic("pa_to_pte: unbacked guest PA 0x%llx (gppn=0x%llx)",
++			    (unsigned long long)a, (unsigned long long)gppn);
++		}
++		return (pt_entry_t)(((uint64_t)hfn << PAGE_SHIFT) & INTEL_PTE_PFN);
++	}
+ 	return (pt_entry_t)((a + linux64_phys_base) & INTEL_PTE_PFN);
+ }
+ 
+@@ -331,6 +346,25 @@
+ 	if (pa == 0) {
+ 		return 0;
+ 	}
++	if (__probable(linux64_h2g_l1 != NULL)) {
++		uint64_t hfn = (uint64_t)pa >> PAGE_SHIFT;
++
++		if (__probable(hfn < (1ULL << (LINUX64_X86_HOST_PA_BITS - PAGE_SHIFT)))) {
++			unsigned int *leaf = __atomic_load_n(
++			    &linux64_h2g_l1[hfn >> LINUX64_X86_H2G_L2_SHIFT], __ATOMIC_ACQUIRE);
++
++			if (leaf != NULL) {
++				unsigned int g1 = __atomic_load_n(
++				    &leaf[hfn & LINUX64_X86_H2G_L2_MASK], __ATOMIC_RELAXED);
++
++				if (g1 != 0) {
++					return (pmap_paddr_t)((uint64_t)(g1 - 1U) << PAGE_SHIFT);
++				}
++			}
++		}
++		return pa | LINUX64_X86_HOST_PA_TAG |
++		    ((p & INTEL_PTE_NCACHE) ? LINUX64_X86_HOST_PA_UC : 0ULL);
++	}
+ 	if (linux64_phys_base && pa >= linux64_phys_base &&
+ 	    pa < linux64_phys_base + linux64_mem_size) {
+ 		return pa - linux64_phys_base;
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -138,6 +138,11 @@
+ unsigned int linux64_ncpus = 1;
+ unsigned int linux64_cpu_slots[LINUX64_MAX_CPUS];
+ unsigned int linux64_has_rdpid;
++unsigned int *linux64_g2h_pfn;
++unsigned long linux64_g2h_pages;
++unsigned int **linux64_h2g_l1;
++unsigned long linux64_mem_min_pages;
++unsigned long linux64_mem_backed_init;
+ unsigned int linux64_vint[LINUX64_CPU_SLOTS];
+ unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
+ unsigned int linux64_idle_polling[LINUX64_CPU_SLOTS];
+@@ -223,7 +228,11 @@
+ {
+ 	int i;
+ 	for (i = 0; i < count; i++) {
+-		base[index] = (src + linux64_phys_base) | prot | INTEL_PTE_VALID;
++		uint64_t hpa = (linux64_g2h_pfn != NULL)
++		    ? ((uint64_t)linux64_g2h_pfn[src >> PAGE_SHIFT] << PAGE_SHIFT)
++		    : (src + linux64_phys_base);
++
++		base[index] = hpa | prot | INTEL_PTE_VALID;
+ 		src += PAGE_SIZE;
+ 		index++;
+ 	}
+@@ -269,6 +278,35 @@
+ 	}
+ 
+ 	for (i = 0; i < NPDPG; i++) {
++		if (linux64_g2h_pfn != NULL) {
++			uint64_t base_gppn = *physStart >> PAGE_SHIFT;
++
++			if (base_gppn >= linux64_g2h_pages) {
++				*physStart += NBPD;
++				continue;
++			}
++			pt_entry_t *l1pt = ALLOCPAGES(1);
++			if (l1pt == NULL) {
++				DBG("physmap_init_L2 L1 PT alloc failed when initting L2 for physAddr 0x%llx.\n", *physStart);
++				*l2ptep = NULL;
++				return -1;
++			}
++			for (unsigned j = 0; j < PTE_PER_PAGE; j++) {
++				uint64_t gppn = base_gppn + j;
++				unsigned int hfn = (gppn < linux64_g2h_pages) ? linux64_g2h_pfn[gppn] : 0U;
++
++				l1pt[j] = hfn ? (((uint64_t)hfn << PAGE_SHIFT)
++				    | INTEL_PTE_VALID
++				    | INTEL_PTE_NX
++				    | INTEL_PTE_WRITE) : 0ULL;
++			}
++			physmapL2[i] = pa_to_pte((uintptr_t)ID_MAP_VTOP(l1pt))
++			    | INTEL_PTE_VALID
++			    | INTEL_PTE_NX
++			    | INTEL_PTE_WRITE;
++			*physStart += NBPD;
++			continue;
++		}
+ 		physmapL2[i] = (*physStart + linux64_phys_base)
+ 		    | INTEL_PTE_PS
+ 		    | INTEL_PTE_VALID
+diff --git a/osfmk/i386/i386_vm_init.c b/osfmk/i386/i386_vm_init.c
+--- a/osfmk/i386/i386_vm_init.c
++++ b/osfmk/i386/i386_vm_init.c
+@@ -85,6 +85,7 @@
+ 
+ #include <mach-o/loader.h>
+ #include <libkern/kernel_mach_header.h>
++#include <linux64/linux64.h>
+ 
+ #define P2ROUNDUP(x, align)             (-(-(x) & -(align)))
+ 
+@@ -903,6 +904,10 @@
+ 	ppnum_t              frag_start;
+ 	ppnum_t              lgpg;
+ 
++	if (linux64_g2h_pfn != NULL) {
++		return KERN_FAILURE;
++	}
++
+ 	if (avail_remaining < LG_PPNUM_PAGES) {
+ 		return KERN_FAILURE;
+ 	}
+@@ -955,6 +960,28 @@
+ 	return KERN_FAILURE;
+ }
+ 
++int
++linux64_early_populate_page(unsigned int gppn)
++{
++	struct linux64_bus_req q = {
++		.op = LINUX64_BUS_OP_MEM_POPULATE,
++		.arg0 = (uint64_t)gppn,
++		.arg1 = 1ULL,
++	};
++
++	if (linux64_hook == 0 || linux64_g2h_pfn == NULL || gppn >= linux64_g2h_pages) {
++		return -1;
++	}
++	if (__atomic_load_n(&linux64_g2h_pfn[gppn], __ATOMIC_RELAXED) == 0) {
++		linux64_call(LINUX64_CALL_BUS, &q);
++		if (q.result != 0 || __atomic_load_n(&linux64_g2h_pfn[gppn], __ATOMIC_ACQUIRE) == 0) {
++			return -1;
++		}
++	}
++	linux64_physmap_set_pte(gppn, linux64_g2h_pfn[gppn]);
++	return 0;
++}
++
+ boolean_t
+ pmap_next_page_hi(
+ 	ppnum_t              *pn,
+@@ -964,6 +991,26 @@
+ 	int                  n;
+ 
+ 	if (!might_free && pmap_next_page_reserved(pn)) {
++		if (linux64_g2h_pfn != NULL &&
++		    (*pn >= linux64_g2h_pages ||
++		     (__atomic_load_n(&linux64_g2h_pfn[*pn], __ATOMIC_RELAXED) == 0 &&
++		      linux64_early_populate_page(*pn) != 0))) {
++			panic("linux64_early_populate_page failed for reserved gppn=0x%x", *pn);
++		}
++		return TRUE;
++	}
++
++	if (linux64_g2h_pfn != NULL) {
++		if (!pmap_next_page(pn)) {
++			return FALSE;
++		}
++		if (*pn >= linux64_g2h_pages) {
++			return FALSE;
++		}
++		if (__atomic_load_n(&linux64_g2h_pfn[*pn], __ATOMIC_RELAXED) == 0 &&
++		    linux64_early_populate_page(*pn) != 0) {
++			panic("linux64_early_populate_page failed for gppn=0x%x", *pn);
++		}
+ 		return TRUE;
+ 	}
+ 
+diff --git a/osfmk/i386/pmap_x86_common.c b/osfmk/i386/pmap_x86_common.c
+--- a/osfmk/i386/pmap_x86_common.c
++++ b/osfmk/i386/pmap_x86_common.c
+@@ -2471,8 +2471,12 @@
+ 		if (pte_to_pa(*ptep)) {
+ 			doflush = TRUE;
+ 		}
+-		pmap_store_pte(FALSE, ptep, template);
+-		pte_increment_pa(template);
++		if (linux64_g2h_pfn != NULL) {
++			pmap_store_pte(FALSE, ptep, (template & ~INTEL_PTE_PFN) | pa_to_pte(caddr));
++		} else {
++			pmap_store_pte(FALSE, ptep, template);
++			pte_increment_pa(template);
++		}
+ 		virt += PAGE_SIZE;
+ 		caddr += PAGE_SIZE;
+ 	}
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -1178,8 +1178,9 @@
+ 	 */
+ 	if ((stext & I386_LPGMASK) == 0 && (sdata & I386_LPGMASK) == 0) {
+ 		kprintf("Kernel text is 2MB aligned");
+-		kernel_text_ps_4K = FALSE;
+-		if (PE_parse_boot_argn("-kernel_text_ps_4K",
++		kernel_text_ps_4K = (linux64_g2h_pfn != NULL) ? TRUE : FALSE;
++		if (linux64_g2h_pfn != NULL ||
++		    PE_parse_boot_argn("-kernel_text_ps_4K",
+ 		    &kernel_text_ps_4K,
+ 		    sizeof(kernel_text_ps_4K))) {
+ 			kprintf(" but will be mapped with 4K pages\n");
+@@ -3509,3 +3510,56 @@
+ 	return KERN_SUCCESS;
+ }
+ #endif /* DEVELOPMENT || DEBUG */
++
++void
++linux64_physmap_set_pte(unsigned int gppn, unsigned int hfn)
++{
++	vm_map_offset_t va = (vm_map_offset_t)PHYSMAP_PTOV((uint64_t)gppn << PAGE_SHIFT);
++	boolean_t lock = (current_thread() != THREAD_NULL && ml_get_interrupts_enabled());
++	pt_entry_t *ptep;
++
++	if (lock) {
++		PMAP_LOCK_EXCLUSIVE(kernel_pmap);
++	}
++	ptep = pmap_pte(kernel_pmap, va);
++	if (ptep == PT_ENTRY_NULL) {
++		panic("linux64_physmap_set_pte: missing PT for gppn 0x%x", gppn);
++	}
++	pmap_store_pte(FALSE, ptep,
++	    ((pt_entry_t)hfn << PAGE_SHIFT) | INTEL_PTE_VALID | INTEL_PTE_NX | INTEL_PTE_WRITE);
++	__asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory");
++	if (lock) {
++		PMAP_UNLOCK_EXCLUSIVE(kernel_pmap);
++	}
++}
++
++void
++linux64_physmap_unmap_batch(const unsigned long long *gfns, unsigned int count)
++{
++	vm_map_offset_t va_min = (vm_map_offset_t)-1ULL;
++	vm_map_offset_t va_max = 0;
++	unsigned int i;
++
++	if (gfns == NULL || count == 0) {
++		return;
++	}
++	PMAP_LOCK_EXCLUSIVE(kernel_pmap);
++	for (i = 0; i < count; i++) {
++		vm_map_offset_t va = (vm_map_offset_t)PHYSMAP_PTOV((uint64_t)gfns[i] << PAGE_SHIFT);
++		pt_entry_t *ptep = pmap_pte(kernel_pmap, va);
++
++		if (ptep != PT_ENTRY_NULL && (*ptep & INTEL_PTE_VALID)) {
++			pmap_store_pte(FALSE, ptep, 0);
++			if (va < va_min) {
++				va_min = va;
++			}
++			if (va > va_max) {
++				va_max = va;
++			}
++		}
++	}
++	if (va_min <= va_max) {
++		PMAP_UPDATE_TLBS(kernel_pmap, va_min, va_max + PAGE_SIZE);
++	}
++	PMAP_UNLOCK_EXCLUSIVE(kernel_pmap);
++}
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -2956,6 +2956,9 @@
+ 		*size = (*size + 2 * 1024 * 1024 - 1) & ~(2 * 1024 * 1024 - 1);
+ 		OS_FALLTHROUGH;
+ 	case SUPERPAGE_SIZE_2MB:
++		if (linux64_g2h_pfn != NULL) {
++			return KERN_INVALID_ARGUMENT;
++		}
+ 		break;
+ #endif
+ 	default:
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -113,6 +113,7 @@
+ 
+ #if defined (__x86_64__)
+ #include <i386/misc_protos.h>
++#include <linux64/linux64.h>
+ #endif
+ 
+ #if CONFIG_SPTM
+@@ -450,6 +451,13 @@
+ LCK_GRP_DECLARE(vm_page_lck_grp_bucket, "vm_page_bucket");
+ LCK_SPIN_DECLARE_ATTR(vm_objects_wired_lock, &vm_page_lck_grp_bucket, &vm_page_lck_attr);
+ LCK_TICKET_DECLARE(vm_allocation_sites_lock, &vm_page_lck_grp_bucket);
++#if defined(__x86_64__)
++LCK_SPIN_DECLARE_ATTR(linux64_balloon_lock, &vm_page_lck_grp_bucket, &vm_page_lck_attr);
++static vm_page_t linux64_balloon_head;
++volatile unsigned long linux64_balloon_pages;
++unsigned int linux64_balloon_low_water = 16384U;
++volatile unsigned int linux64_balloon_wake_pending;
++#endif
+ 
+ unsigned int    vm_page_local_q_soft_limit = 250;
+ unsigned int    vm_page_local_q_hard_limit = 500;
+@@ -2711,7 +2719,7 @@
+ 		delay_above_gb = DEFAULT_DELAY_ABOVE_PHYS_GB;
+ 	}
+ 
+-	if (delay_above_gb == 0) {
++	if (delay_above_gb == 0 || linux64_g2h_pfn != NULL) {
+ 		delay_above_pnum = PPNUM_MAX;
+ 	} else {
+ 		delay_above_pnum = delay_above_gb * (1024 * 1024 * 1024 / PAGE_SIZE);
+@@ -2767,23 +2775,37 @@
+ 		}
+ #endif /* !XNU_VM_HAS_LINEAR_PAGES_ARRAY */
+ 
++		vm_page_t mem = vm_page_get(i);
++
+ 		++vm_pages_count;
+-		vm_page_init(vm_page_get(i), phys_page);
++		vm_page_init(mem, phys_page);
++		if (linux64_g2h_pfn != NULL && phys_page < linux64_g2h_pages &&
++		    linux64_g2h_pfn[phys_page] == 0) {
++			mem->vmp_snext = linux64_balloon_head;
++			linux64_balloon_head = mem;
++			linux64_balloon_pages++;
++			continue;
++		}
+ 		if (fillval) {
+ 			fillPage(phys_page, fillval);
+ 		}
+ 		if (vm_himemory_mode) {
+-			vm_page_release_startup(vm_page_get(i));
++			vm_page_release_startup(mem);
+ 		}
+ 	}
+ 
+ 	vm_page_pages = vm_pages_count; /* used to report to user space */
+ 
+ 	if (!vm_himemory_mode) {
+-		for (uint32_t i = npages; i-- > 0;) {
+-			/* skip retired pages */
+-			if (!VMP_ERROR_GET(vm_page_get(i))) {
+-				vm_page_release_startup(vm_page_get(i));
++		for (uint32_t i = vm_pages_count; i-- > 0;) {
++			vm_page_t mem = vm_page_get(i);
++			ppnum_t pn = VM_PAGE_GET_PHYS_PAGE(mem);
++
++			/* skip retired and unbacked ballooned pages */
++			if (!VMP_ERROR_GET(mem) &&
++			    !(linux64_g2h_pfn != NULL && pn < linux64_g2h_pages &&
++			      linux64_g2h_pfn[pn] == 0)) {
++				vm_page_release_startup(mem);
+ 			}
+ 		}
+ 	}
+@@ -5226,6 +5248,14 @@
+ 
+ 	vm_free_page_unlock();
+ 
++#if defined(__x86_64__)
++	if (__improbable(linux64_balloon_pages > 0 &&
++	    vm_page_free_count < linux64_balloon_low_water &&
++	    !os_atomic_xchg(&linux64_balloon_wake_pending, 1U, relaxed))) {
++		thread_wakeup((event_t)(uintptr_t)&linux64_balloon_wake_pending);
++	}
++#endif
++
+ 	VM_CHECK_MEMORYSTATUS;
+ 
+ 	if (list.vmpl_head) {
+@@ -12113,3 +12143,133 @@
+  */
+ uint64_t ecc_panic_physical_address = 0;
+ 
++#if defined(__x86_64__)
++unsigned int
++linux64_balloon_pop_batch(unsigned long long *out_gfns, void **out_pages, unsigned int max_cnt)
++{
++	unsigned int n = 0;
++
++	if (out_gfns == NULL || out_pages == NULL || max_cnt == 0) {
++		return 0;
++	}
++	lck_spin_lock(&linux64_balloon_lock);
++	while (n < max_cnt && linux64_balloon_head != VM_PAGE_NULL) {
++		vm_page_t m = linux64_balloon_head;
++
++		linux64_balloon_head = m->vmp_snext;
++		m->vmp_snext = NULL;
++		linux64_balloon_pages--;
++		out_gfns[n] = (unsigned long long)VM_PAGE_GET_PHYS_PAGE(m);
++		out_pages[n] = m;
++		n++;
++	}
++	lck_spin_unlock(&linux64_balloon_lock);
++	return n;
++}
++
++void
++linux64_balloon_push_batch(void **pages, unsigned int cnt)
++{
++	unsigned int i;
++
++	if (pages == NULL || cnt == 0) {
++		return;
++	}
++	lck_spin_lock(&linux64_balloon_lock);
++	for (i = 0; i < cnt; i++) {
++		vm_page_t m = (vm_page_t)pages[i];
++
++		if (m != VM_PAGE_NULL) {
++			m->vmp_snext = linux64_balloon_head;
++			linux64_balloon_head = m;
++			linux64_balloon_pages++;
++		}
++	}
++	lck_spin_unlock(&linux64_balloon_lock);
++}
++
++void
++linux64_balloon_release_backed(void **pages, const unsigned long long *gfns, unsigned int cnt)
++{
++	unsigned int i;
++
++	if (pages == NULL || gfns == NULL || cnt == 0) {
++		return;
++	}
++	for (i = 0; i < cnt; i++) {
++		vm_page_t m = (vm_page_t)pages[i];
++		unsigned int gppn = (unsigned int)gfns[i];
++
++		if (m == VM_PAGE_NULL) {
++			continue;
++		}
++		if (linux64_g2h_pfn != NULL && gppn < linux64_g2h_pages && linux64_g2h_pfn[gppn] != 0) {
++			linux64_physmap_set_pte(gppn, linux64_g2h_pfn[gppn]);
++		}
++		m->vmp_pageq.next = 0;
++		m->vmp_pageq.prev = 0;
++		m->vmp_snext = NULL;
++		vm_page_release(m, VMP_RELEASE_NONE);
++	}
++}
++
++unsigned int
++linux64_balloon_grab_free_batch(unsigned long long *out_gfns, void **out_pages,
++    unsigned int max_cnt, unsigned int min_free_keep, unsigned int min_gfn)
++{
++	vm_page_t put_back[64];
++	unsigned int nb = 0;
++	unsigned int n = 0;
++	unsigned int tries = 0;
++	unsigned int max_tries = max_cnt * 2U + 16U;
++
++	if (out_gfns == NULL || out_pages == NULL || max_cnt == 0) {
++		return 0;
++	}
++	while (n < max_cnt && tries < max_tries) {
++		vm_page_t m;
++		ppnum_t gfn;
++
++		if (vm_page_free_count <= vm_page_free_min + min_free_keep) {
++			break;
++		}
++		tries++;
++		m = vm_page_grab_options(VM_PAGE_GRAB_NOPAGEWAIT);
++		if (m == VM_PAGE_NULL) {
++			break;
++		}
++		if (!vm_page_is_canonical(m)) {
++			vm_page_release_fictitious(m);
++			continue;
++		}
++		gfn = VM_PAGE_GET_PHYS_PAGE(m);
++		if (gfn < min_gfn || (linux64_g2h_pfn != NULL && gfn >= linux64_g2h_pages)) {
++			if (nb < (unsigned int)(sizeof(put_back) / sizeof(put_back[0]))) {
++				put_back[nb++] = m;
++			} else {
++				vm_page_release(m, VMP_RELEASE_NONE);
++			}
++			continue;
++		}
++		out_gfns[n] = (unsigned long long)gfn;
++		out_pages[n] = m;
++		n++;
++	}
++	for (unsigned int i = 0; i < nb; i++) {
++		vm_page_release(put_back[i], VMP_RELEASE_NONE);
++	}
++	return n;
++}
++
++unsigned int
++linux64_vm_free_count(void)
++{
++	return vm_page_free_count;
++}
++
++unsigned int
++linux64_vm_free_target(void)
++{
++	return vm_page_free_target;
++}
++#endif
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -23,8 +23,12 @@
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
+ #include <net/ethernet.h>
+ #include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
+ #include <kern/thread_call.h>
+ #include <os/atomic_private.h>
+ #include <linux64/linux64.h>
+@@ -659,3 +663,228 @@
+ 
+ 	(void)linux64_bus_op(&q);
+ }
++
++#if defined(__x86_64__)
++extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
++    void *parameter, integer_t priority, thread_t *new_thread);
++
++static uint64_t l64_bal_gfns[256];
++static void *l64_bal_pages[256];
++
++static uint64_t l64_mem_max_mb;
++static uint64_t l64_mem_min_mb;
++static uint64_t l64_mem_backed_mb;
++static uint64_t l64_mem_balloon_mb;
++static uint64_t l64_mem_target_mb;
++static uint64_t l64_mem_host_avail_mb;
++
++SYSCTL_QUAD(_kern, OID_AUTO, linux64_mem_max_mb, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &l64_mem_max_mb, "");
++SYSCTL_QUAD(_kern, OID_AUTO, linux64_mem_min_mb, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &l64_mem_min_mb, "");
++SYSCTL_QUAD(_kern, OID_AUTO, linux64_mem_backed_mb, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &l64_mem_backed_mb, "");
++SYSCTL_QUAD(_kern, OID_AUTO, linux64_mem_balloon_mb, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &l64_mem_balloon_mb, "");
++SYSCTL_QUAD(_kern, OID_AUTO, linux64_mem_target_mb, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &l64_mem_target_mb, "");
++SYSCTL_QUAD(_kern, OID_AUTO, linux64_mem_host_avail_mb, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &l64_mem_host_avail_mb, "");
++
++static long
++l64_mem_bus_call(uint32_t op, uint64_t arg0, void *buf, uint64_t len)
++{
++	struct linux64_bus_req q = {
++		.op = op,
++		.arg0 = arg0,
++		.buf = buf,
++		.len = len,
++	};
++	int intr = linux64_blocking_enter();
++	long r = linux64_bus_op(&q);
++
++	linux64_blocking_exit(intr);
++	return r;
++}
++
++static void
++l64_mem_update_sysctls(const struct linux64_mem_stats *st)
++{
++	os_atomic_store(&l64_mem_max_mb, st->max_pages >> 8, relaxed);
++	os_atomic_store(&l64_mem_min_mb, st->min_pages >> 8, relaxed);
++	os_atomic_store(&l64_mem_backed_mb, st->backed_pages >> 8, relaxed);
++	os_atomic_store(&l64_mem_balloon_mb, (uint64_t)linux64_balloon_pages >> 8, relaxed);
++	os_atomic_store(&l64_mem_target_mb, st->target_pages >> 8, relaxed);
++	os_atomic_store(&l64_mem_host_avail_mb, st->host_avail_pages >> 8, relaxed);
++}
++
++static uint64_t
++l64_balloon_do_shrink(uint64_t to_shrink)
++{
++	uint64_t total = 0;
++
++	while (to_shrink > 0) {
++		unsigned int want = (unsigned int)(to_shrink > 256ULL ? 256ULL : to_shrink);
++		unsigned int n = linux64_balloon_grab_free_batch(l64_bal_gfns, l64_bal_pages,
++		    want, 1024U, 256U);
++		long r;
++		unsigned int freed;
++
++		if (n == 0) {
++			break;
++		}
++		linux64_physmap_unmap_batch(l64_bal_gfns, n);
++		r = l64_mem_bus_call(LINUX64_BUS_OP_MEM_SHRINK, (uint64_t)n,
++		    l64_bal_gfns, (uint64_t)n * sizeof(uint64_t));
++		freed = (r > 0) ? (unsigned int)r : 0U;
++		if (freed > n) {
++			freed = n;
++		}
++		if (freed > 0) {
++			linux64_balloon_push_batch(l64_bal_pages, freed);
++			total += freed;
++			to_shrink -= freed;
++		}
++		if (freed < n) {
++			linux64_balloon_release_backed(&l64_bal_pages[freed],
++			    &l64_bal_gfns[freed], n - freed);
++			break;
++		}
++	}
++	return total;
++}
++
++static void
++linux64_mem_event_cb(__unused unsigned int events, __unused void *arg)
++{
++	os_atomic_store(&linux64_balloon_wake_pending, 1U, release);
++	thread_wakeup((event_t)(uintptr_t)&linux64_balloon_wake_pending);
++}
++
++__attribute__((noreturn))
++static void
++linux64_balloon_thread(__unused void *param, __unused wait_result_t wr)
++{
++	struct linux64_mem_stats st;
++
++	for (;;) {
++		if (!os_atomic_xchg(&linux64_balloon_wake_pending, 0U, acquire)) {
++			assert_wait_timeout((event_t)(uintptr_t)&linux64_balloon_wake_pending,
++			    THREAD_UNINT, 2000, NSEC_PER_MSEC);
++			if (os_atomic_xchg(&linux64_balloon_wake_pending, 0U, acquire)) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			} else {
++				(void)thread_block(THREAD_CONTINUE_NULL);
++			}
++		}
++
++		memset(&st, 0, sizeof(st));
++		if (l64_mem_bus_call(LINUX64_BUS_OP_MEM_QUERY, 0, &st, sizeof(st)) != 0) {
++			continue;
++		}
++
++		if (st.shrink_pending_pages > 0 || st.backed_pages > st.target_pages) {
++			uint64_t want = st.shrink_pending_pages;
++			uint64_t diff = (st.backed_pages > st.target_pages)
++			    ? (st.backed_pages - st.target_pages) : 0ULL;
++
++			if (diff > want) {
++				want = diff;
++			}
++			if (st.backed_pages > st.min_pages &&
++			    want > st.backed_pages - st.min_pages) {
++				want = st.backed_pages - st.min_pages;
++			}
++			if (want > 0) {
++				uint64_t shrunk = l64_balloon_do_shrink(want);
++
++				st.backed_pages -= MIN(st.backed_pages, shrunk);
++			}
++		} else if (linux64_vm_free_count() < linux64_balloon_low_water &&
++		    st.backed_pages < st.target_pages && linux64_balloon_pages > 0) {
++			uint64_t goal = (uint64_t)linux64_balloon_low_water + 8192ULL;
++
++			while (linux64_vm_free_count() < goal &&
++			    st.backed_pages < st.target_pages && linux64_balloon_pages > 0) {
++				uint64_t rem_target = st.target_pages - st.backed_pages;
++				uint64_t rem_free = goal - (uint64_t)linux64_vm_free_count();
++				unsigned int want = (unsigned int)MIN(256ULL, MIN(rem_target, rem_free));
++				unsigned int n;
++				long r;
++				unsigned int done;
++
++				if (want == 0) {
++					break;
++				}
++				n = linux64_balloon_pop_batch(l64_bal_gfns, l64_bal_pages, want);
++				if (n == 0) {
++					break;
++				}
++				r = l64_mem_bus_call(LINUX64_BUS_OP_MEM_GROW, (uint64_t)n,
++				    l64_bal_gfns, (uint64_t)n * sizeof(uint64_t));
++				done = (r > 0) ? (unsigned int)r : 0U;
++				if (done > n) {
++					done = n;
++				}
++				if (done > 0) {
++					linux64_balloon_release_backed(l64_bal_pages, l64_bal_gfns, done);
++					st.backed_pages += done;
++				}
++				if (done < n) {
++					linux64_balloon_push_batch(&l64_bal_pages[done], n - done);
++					break;
++				}
++			}
++		} else if (st.shrink_pending_pages == 0 && st.backed_pages > st.min_pages) {
++			unsigned int free_cnt = linux64_vm_free_count();
++			unsigned int high_water = linux64_balloon_low_water + 32768U;
++
++			if (free_cnt > high_water) {
++				uint64_t excess = ((uint64_t)(free_cnt - (linux64_balloon_low_water + 16384U))) >> 1;
++				uint64_t avail_shrink = st.backed_pages - st.min_pages;
++				uint64_t want = MIN(avail_shrink, MIN(excess, 4096ULL));
++
++				if (want >= 256ULL) {
++					uint64_t shrunk = l64_balloon_do_shrink(want);
++
++					st.backed_pages -= MIN(st.backed_pages, shrunk);
++				}
++			}
++		}
++
++		l64_mem_update_sysctls(&st);
++	}
++}
++
++void
++linux64_balloon_init(void)
++{
++	thread_t th = THREAD_NULL;
++	unsigned int target;
++
++	if (linux64_hook == 0) {
++		return;
++	}
++	if (linux64_g2h_pfn == NULL) {
++		uint64_t mb = (uint64_t)linux64_mem_size >> 20;
++
++		l64_mem_max_mb = mb;
++		l64_mem_min_mb = mb;
++		l64_mem_backed_mb = mb;
++		l64_mem_balloon_mb = 0;
++		l64_mem_target_mb = mb;
++		return;
++	}
++
++	target = linux64_vm_free_target();
++	linux64_balloon_low_water = (target * 4U > 16384U) ? (target * 4U) : 16384U;
++
++	l64_mem_max_mb = (uint64_t)linux64_g2h_pages >> 8;
++	l64_mem_min_mb = (uint64_t)linux64_mem_min_pages >> 8;
++	l64_mem_backed_mb = (uint64_t)linux64_mem_backed_init >> 8;
++	l64_mem_balloon_mb = (uint64_t)linux64_balloon_pages >> 8;
++	l64_mem_target_mb = l64_mem_backed_mb;
++
++	(void)linux64_event_register(LINUX64_EVENT_BIT_MEM, linux64_mem_event_cb, NULL);
++	if (kernel_thread_start_priority(linux64_balloon_thread, NULL,
++	    95 /* MAXPRI_KERNEL */, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		printf("LINUX64: warning: failed to start balloon thread\n");
++	}
++}
++#endif
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -805,6 +805,12 @@
+ 	bsd_init_kprintf("calling sysctl_mib_init\n");
+ 	sysctl_mib_init();
+ 
++#if defined(__x86_64__)
++	if (linux64_hook) {
++		linux64_balloon_init();
++	}
++#endif
++
+ 	bsd_init_kprintf("calling bsd_autoconf\n");
+ 	bsd_autoconf();
+ 

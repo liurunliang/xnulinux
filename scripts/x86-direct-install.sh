@@ -42,7 +42,7 @@ if [ -z "${ROOTFS:-}" ]; then
   fi
 fi
 
-CARVE_MB=${CARVE_MB:-auto}
+CARVE_MB=${CARVE_MB:-0}
 CARVE_BASE=${CARVE_BASE:-}
 INSTALL_DKMS=${INSTALL_DKMS:-auto}
 SIGN_MODULES=${SIGN_MODULES:-auto}
@@ -440,6 +440,9 @@ TRUSTCACHE=\${TRUSTCACHE:-$tc_line}
 ROOTFS=\${ROOTFS:-$ROOTFS}
 CPUS=\${CPUS:-auto}
 RAM_MB=\${RAM_MB:-auto}
+RAM_INIT_MB=\${RAM_INIT_MB:-}
+RAM_MIN_MB=\${RAM_MIN_MB:-}
+HOST_RESERVE_MB=\${HOST_RESERVE_MB:-}
 CARVE_MB=\${CARVE_MB:-$CARVE_MB}
 CARVE_BASE=\${CARVE_BASE:-$CARVE_BASE}
 AMFI=\${AMFI:-on}
@@ -479,9 +482,9 @@ install_grub_entry() {
     CARVE_MB="${auto_mb:-0}"
     CARVE_BASE="${auto_base:-}"
     if [ "$CARVE_MB" -gt 0 ] && [ -n "$CARVE_BASE" ]; then
-      echo "Auto-selected static carve-out: ${CARVE_MB} MiB at ${CARVE_BASE} (pass --carve-mb 0 for dynamic RAM)"
+      echo "Auto-selected static carve-out: ${CARVE_MB} MiB at ${CARVE_BASE} (pass --carve-mb 0 for paged fki_pmem)"
     else
-      echo "No >= 2048 MiB high-RAM carve-out available; using dynamic alloc_contig_pages()"
+      echo "No >= 2048 MiB high-RAM carve-out available; using paged fki_pmem"
       CARVE_MB=0
       CARVE_BASE=""
     fi

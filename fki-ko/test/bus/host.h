@@ -164,6 +164,7 @@ void misc_deregister(struct miscdevice *m);
 static inline void *kzalloc(size_t n, int gfp) { (void)gfp; return calloc(1, n); }
 static inline void kfree(const void *p) { free((void *)p); }
 static inline void *kvmalloc(size_t n, int gfp) { (void)gfp; return malloc(n); }
+static inline void *kvcalloc(size_t n, size_t sz, int gfp) { (void)gfp; return calloc(n, sz); }
 static inline void kvfree(const void *p) { free((void *)p); }
 
 static inline size_t strscpy(char *dst, const char *src, size_t size)

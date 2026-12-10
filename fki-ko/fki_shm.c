@@ -48,17 +48,108 @@ struct xnu_simple_shm_info {
 #define XNU_AUDIO_GET_INFO	_IOR('A', 1, struct xnu_simple_shm_info)
 #define XNU_CLIP_GET_INFO	_IOR('C', 1, struct xnu_simple_shm_info)
 
+struct fki_shm_pfn_vec {
+	unsigned long ref;
+	unsigned long npages;
+	fki_u32 pfns[];
+};
+
 struct fki_shm_slot_st {
 	spinlock_t lock;
 	wait_queue_head_t waitq;
 	atomic64_t seq;
 	fki_u64 pa;
+	struct fki_shm_pfn_vec *pfn_vec;
 	unsigned long size;
 	fki_u64 init_meta0;
 	fki_u64 meta0;
 	fki_u64 meta1;
 	u32 flags;
 };
+
+static void shm_vec_free_work(void *arg)
+{
+	local_irq_enable();
+	preempt_enable();
+	kvfree(arg);
+	preempt_disable();
+	local_irq_disable();
+}
+
+static void shm_vec_put(struct fki_shm_pfn_vec *vec)
+{
+	if (!vec)
+		return;
+	if (__atomic_sub_fetch(&vec->ref, 1UL, __ATOMIC_ACQ_REL) != 0)
+		return;
+	if (irqs_disabled())
+		fki_linux_runs_ext(shm_vec_free_work, vec);
+	else
+		kvfree(vec);
+}
+
+struct shm_alloc_pfns_req {
+	const fki_u32 *src;
+	unsigned long npages;
+	struct fki_shm_pfn_vec *vec;
+	int from_fki;
+	int err;
+};
+
+static void shm_alloc_pfns_work(void *arg)
+{
+	struct shm_alloc_pfns_req *r = arg;
+	const fki_u32 *src = r->src;
+	unsigned long npages = r->npages;
+	int from_fki = r->from_fki;
+	struct fki_shm_pfn_vec *v;
+	unsigned long i;
+	int err = 0;
+
+	if (npages > ((unsigned long)-1 - sizeof(*v)) / sizeof(fki_u32)) {
+		r->err = -EINVAL;
+		return;
+	}
+	if (from_fki) {
+		local_irq_enable();
+		preempt_enable();
+	}
+	v = kvcalloc(1, sizeof(*v) + npages * sizeof(fki_u32), GFP_KERNEL);
+	if (from_fki) {
+		preempt_disable();
+		local_irq_disable();
+	}
+	if (!v) {
+		r->err = -ENOMEM;
+		return;
+	}
+	v->ref = 1UL;
+	v->npages = npages;
+	for (i = 0; i < npages; i++) {
+		fki_u32 pfn = src[i];
+
+		if (!pfn) {
+			err = -EINVAL;
+			break;
+		}
+		v->pfns[i] = pfn;
+	}
+	if (err) {
+		if (from_fki) {
+			local_irq_enable();
+			preempt_enable();
+		}
+		kvfree(v);
+		if (from_fki) {
+			preempt_disable();
+			local_irq_disable();
+		}
+		r->err = err;
+		return;
+	}
+	r->vec = v;
+	r->err = 0;
+}
 
 struct fki_shm_alias_file {
 	unsigned int slot;
@@ -88,6 +179,7 @@ int fki_shm_register(unsigned int slot, fki_u64 pa, unsigned long size,
 		     fki_u64 meta0, fki_u64 meta1)
 {
 	struct fki_shm_slot_st *s;
+	struct fki_shm_pfn_vec *old_vec;
 	unsigned long flags;
 	unsigned long aligned_size;
 
@@ -97,6 +189,8 @@ int fki_shm_register(unsigned int slot, fki_u64 pa, unsigned long size,
 	aligned_size = PAGE_ALIGN(size);
 
 	spin_lock_irqsave(&s->lock, flags);
+	old_vec = s->pfn_vec;
+	s->pfn_vec = NULL;
 	s->pa = pa;
 	s->size = aligned_size;
 	s->init_meta0 = meta0;
@@ -105,6 +199,7 @@ int fki_shm_register(unsigned int slot, fki_u64 pa, unsigned long size,
 	s->flags = FKI_SHM_FLAG_ACTIVE;
 	spin_unlock_irqrestore(&s->lock, flags);
 
+	shm_vec_put(old_vec);
 	atomic64_inc(&s->seq);
 	shm_wake(s);
 	fki_bus_note_shm(slot, 1, aligned_size, meta0, meta1);
@@ -112,9 +207,57 @@ int fki_shm_register(unsigned int slot, fki_u64 pa, unsigned long size,
 }
 EXPORT_SYMBOL(fki_shm_register);
 
+int fki_shm_register_pfns(unsigned int slot, const fki_u32 *pfns, unsigned long npages,
+			  fki_u64 meta0, fki_u64 meta1)
+{
+	struct shm_alloc_pfns_req req;
+	struct fki_shm_slot_st *s;
+	struct fki_shm_pfn_vec *old_vec;
+	unsigned long flags;
+	unsigned long aligned_size;
+
+	if (slot >= FKI_SHM_SLOTS || !pfns || !npages ||
+	    npages > ((unsigned long)-1 >> PAGE_SHIFT))
+		return -EINVAL;
+
+	req.src = pfns;
+	req.npages = npages;
+	req.vec = NULL;
+	req.from_fki = irqs_disabled() ? 1 : 0;
+	req.err = -EINVAL;
+	if (req.from_fki)
+		fki_linux_runs_ext(shm_alloc_pfns_work, &req);
+	else
+		shm_alloc_pfns_work(&req);
+	if (req.err)
+		return req.err;
+
+	s = &shm_slots[slot];
+	aligned_size = npages << PAGE_SHIFT;
+
+	spin_lock_irqsave(&s->lock, flags);
+	old_vec = s->pfn_vec;
+	s->pa = 0;
+	s->pfn_vec = req.vec;
+	s->size = aligned_size;
+	s->init_meta0 = meta0;
+	s->meta0 = meta0;
+	s->meta1 = meta1;
+	s->flags = FKI_SHM_FLAG_ACTIVE;
+	spin_unlock_irqrestore(&s->lock, flags);
+
+	shm_vec_put(old_vec);
+	atomic64_inc(&s->seq);
+	shm_wake(s);
+	fki_bus_note_shm(slot, 1, aligned_size, meta0, meta1);
+	return 0;
+}
+EXPORT_SYMBOL(fki_shm_register_pfns);
+
 void fki_shm_unregister(unsigned int slot)
 {
 	struct fki_shm_slot_st *s;
+	struct fki_shm_pfn_vec *old_vec;
 	unsigned long flags;
 
 	if (slot >= FKI_SHM_SLOTS)
@@ -122,6 +265,8 @@ void fki_shm_unregister(unsigned int slot)
 	s = &shm_slots[slot];
 
 	spin_lock_irqsave(&s->lock, flags);
+	old_vec = s->pfn_vec;
+	s->pfn_vec = NULL;
 	s->pa = 0;
 	s->size = 0;
 	s->init_meta0 = 0;
@@ -130,6 +275,7 @@ void fki_shm_unregister(unsigned int slot)
 	s->flags = 0;
 	spin_unlock_irqrestore(&s->lock, flags);
 
+	shm_vec_put(old_vec);
 	atomic64_inc(&s->seq);
 	shm_wake(s);
 	fki_bus_note_shm(slot, 0, 0, 0, 0);
@@ -207,11 +353,14 @@ int fki_shm_get_info(unsigned int slot, struct fki_bus_uapi_shm_info *out)
 int fki_shm_mmap_slot(unsigned int slot, struct vm_area_struct *vma)
 {
 	struct fki_shm_slot_st *s;
+	struct fki_shm_pfn_vec *vec;
 	unsigned long flags;
 	fki_u64 pa;
 	unsigned long sz;
 	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
 	unsigned long len = vma->vm_end - vma->vm_start;
+	unsigned long first_pg, nr_pg, i = 0;
+	int err = 0;
 
 	if (slot >= FKI_SHM_SLOTS)
 		return -EINVAL;
@@ -224,15 +373,47 @@ int fki_shm_mmap_slot(unsigned int slot, struct vm_area_struct *vma)
 	}
 	pa = s->pa;
 	sz = s->size;
+	vec = s->pfn_vec;
+	if (vec)
+		__atomic_add_fetch(&vec->ref, 1UL, __ATOMIC_RELAXED);
 	spin_unlock_irqrestore(&s->lock, flags);
 
-	if (off >= sz || len > sz - off)
+	if (off >= sz || len > sz - off) {
+		shm_vec_put(vec);
 		return -EINVAL;
+	}
 
 	vm_flags_set(vma, VM_DONTDUMP | VM_DONTEXPAND | VM_IO);
-	return remap_pfn_range(vma, vma->vm_start,
-			       (unsigned long)((pa + off) >> PAGE_SHIFT),
-			       len, vma->vm_page_prot);
+	if (!vec)
+		return remap_pfn_range(vma, vma->vm_start,
+				       (unsigned long)((pa + off) >> PAGE_SHIFT),
+				       len, vma->vm_page_prot);
+
+	if ((off & ~PAGE_MASK) || (len & ~PAGE_MASK) || !len) {
+		shm_vec_put(vec);
+		return -EINVAL;
+	}
+	first_pg = off >> PAGE_SHIFT;
+	nr_pg = len >> PAGE_SHIFT;
+	if (first_pg > vec->npages || nr_pg > vec->npages - first_pg) {
+		shm_vec_put(vec);
+		return -EINVAL;
+	}
+	while (i < nr_pg) {
+		unsigned long run_pfn = vec->pfns[first_pg + i];
+		unsigned long run = 1;
+
+		while (i + run < nr_pg &&
+		       vec->pfns[first_pg + i + run] == run_pfn + run)
+			run++;
+		err = remap_pfn_range(vma, vma->vm_start + (i << PAGE_SHIFT),
+				      run_pfn, run << PAGE_SHIFT, vma->vm_page_prot);
+		if (err)
+			break;
+		i += run;
+	}
+	shm_vec_put(vec);
+	return err;
 }
 
 unsigned int fki_shm_poll_slot(unsigned int slot, struct file *f,
@@ -372,6 +553,7 @@ int fki_shm_init(void)
 		init_waitqueue_head(&shm_slots[i].waitq);
 		atomic64_set(&shm_slots[i].seq, 0);
 		shm_slots[i].pa = 0;
+		shm_slots[i].pfn_vec = NULL;
 		shm_slots[i].size = 0;
 		shm_slots[i].init_meta0 = 0;
 		shm_slots[i].meta0 = 0;

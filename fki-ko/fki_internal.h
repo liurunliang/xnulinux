@@ -45,6 +45,7 @@ void fki_bus_note_shm(unsigned int slot, int active, fki_u64 size, fki_u64 meta0
 
 /* Internal core helpers shared between fki_common.c, fki_bus.c, and arch backends. */
 void fki_contig_note(void *va, unsigned long size, int page_backed);
+void fki_pmem_note(int active);
 long fki_file_rw_unlocked(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 long fki_file_rw_sg_unlocked(void *file, int write, const struct fki_disk_sg_seg *segs,
 			     unsigned int nr_segs, fki_u64 off);

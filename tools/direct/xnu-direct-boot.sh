@@ -4,10 +4,10 @@
 #
 # Runs as ExecStart of xnulinux-direct.service on tty1 with zero desktop
 # environment and zero runtime kernel-module compilation:
-#   1. Auto-detects CPU reservation, RAM sizing (static memmap= or dynamic
-#      alloc_contig_pages capped to largest System RAM span), laptop/desktop/
-#      Intel Mac SMBIOS, AppleSMC (PMIO/T2/fake), APFS UUIDs, DRM display,
-#      Vulkan ICD, and ALSA audio.
+#   1. Auto-detects CPU reservation, RAM sizing (paged discontiguous 4 KiB
+#      fki_pmem + dynamic ballooning by default, or legacy static memmap=),
+#      laptop/desktop/Intel Mac SMBIOS, AppleSMC (PMIO/T2/fake), APFS UUIDs,
+#      DRM display, Vulkan ICD, and ALSA audio.
 #   2. Loads prebuilt fki.ko + xnu.ko and runs a single unified C device proxy
 #      daemon (xnud) handling DRM/KMS + display hotplug, evdev HID + hotplug,
 #      ALSA audio + card hotplug, automatic USB disk hotplug, power telemetry,
@@ -53,6 +53,9 @@ APFS_LAYOUT=${APFS_LAYOUT:-}
 
 CPUS=${CPUS:-auto}
 RAM_MB=${RAM_MB:-auto}
+RAM_INIT_MB=${RAM_INIT_MB:-}
+RAM_MIN_MB=${RAM_MIN_MB:-}
+HOST_RESERVE_MB=${HOST_RESERVE_MB:-}
 CARVE_BASE=${CARVE_BASE:-}
 CARVE_MB=${CARVE_MB:-0}
 FKI_ARGS=${FKI_ARGS:-}
@@ -235,7 +238,7 @@ resolve_memory() {
     return 0
   fi
 
-  local total_kb=0 total_mb=0 host_res=1536 cand=2048 max_span_mb=0
+  local total_kb=0 total_mb=0 host_res=1536 cand=2048
   if [ -r "$PROC_ROOT/meminfo" ]; then
     total_kb=$(awk '/^MemTotal:/ {print $2; exit}' "$PROC_ROOT/meminfo" 2>/dev/null || echo 0)
     total_mb=$((total_kb / 1024))
@@ -250,28 +253,8 @@ resolve_memory() {
   [ "$host_res" -gt 3072 ] && host_res=3072
   cand=$((total_mb - host_res))
 
-  if [ -r "$PROC_ROOT/iomem" ]; then
-    local line lo_hex hi_hex lo hi mb
-    while IFS= read -r line; do
-      if [[ "$line" =~ ^([0-9a-fA-F]+)-([0-9a-fA-F]+)[[:space:]]*:[[:space:]]*System\ RAM[[:space:]]*$ ]]; then
-        lo_hex="${BASH_REMATCH[1]}"
-        hi_hex="${BASH_REMATCH[2]}"
-        lo=$((16#$lo_hex))
-        hi=$((16#$hi_hex + 1))
-        mb=$(( (hi - lo) / 1048576 ))
-        [ "$mb" -gt "$max_span_mb" ] && max_span_mb="$mb"
-      fi
-    done < "$PROC_ROOT/iomem"
-    if [ "$max_span_mb" -gt 1536 ]; then
-      # Dynamic alloc_contig_pages() shares the span with Linux slab/page tables;
-      # keep dynamic requests <= 45% of the largest span (use memmap= for larger RAM).
-      local span_cap=$(( (max_span_mb * 45) / 100 ))
-      [ "$span_cap" -lt 2048 ] && span_cap=$((max_span_mb - 1024))
-      [ "$cand" -gt "$span_cap" ] && cand="$span_cap"
-    fi
-  fi
-
-  # Round down to a 256 MiB multiple for clean 2 MiB contiguous alignment
+  # Paged fki_pmem allocates discontiguous 4 KiB pages on demand and balloons
+  # dynamically, so no contiguous iomem span cap is needed. Round to 256 MiB.
   cand=$(( (cand / 256) * 256 ))
   if [ "$total_mb" -ge 3072 ]; then
     [ "$cand" -lt 2048 ] && cand=2048
@@ -1498,12 +1481,6 @@ run_one_session() {
 
   host_tuning_apply
 
-  # Reclaim page cache right before dynamic contiguous allocation
-  if [ "$ACTIVE_CARVE_MB" -eq 0 ] && [ -w "$PROC_ROOT/sys/vm/drop_caches" ]; then
-    sync 2>/dev/null || true
-    echo 3 > "$PROC_ROOT/sys/vm/drop_caches" 2>/dev/null || true
-  fi
-
   local disk_args=()
   if [ -n "$ROOT_UUID" ]; then
     disk_args=(disk="$ROOTFS" root_uuid="$ROOT_UUID")
@@ -1526,6 +1503,11 @@ run_one_session() {
 
   local xnu_extra=()
   [ -n "$tc_arg" ] && xnu_extra+=("$tc_arg")
+  if [ "$ACTIVE_CARVE_MB" -eq 0 ]; then
+    [ -n "$RAM_INIT_MB" ] && xnu_extra+=(ram_init_mb="$RAM_INIT_MB")
+    [ -n "$RAM_MIN_MB" ] && xnu_extra+=(ram_min_mb="$RAM_MIN_MB")
+    [ -n "$HOST_RESERVE_MB" ] && xnu_extra+=(host_reserve_mb="$HOST_RESERVE_MB")
+  fi
   if [ -n "$XNU_ARGS" ]; then
     # shellcheck disable=SC2206
     xnu_extra+=($XNU_ARGS)

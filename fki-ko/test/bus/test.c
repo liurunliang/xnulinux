@@ -14,6 +14,12 @@ static struct miscdevice *registered[16];
 static int nregistered;
 static unsigned long last_mmap_pfn;
 static unsigned long last_mmap_size;
+static struct {
+	unsigned long addr;
+	unsigned long pfn;
+	unsigned long size;
+} mmap_log[32];
+static unsigned int mmap_log_n;
 static int host_fsyncs;
 static int host_discards;
 
@@ -41,9 +47,15 @@ void misc_deregister(struct miscdevice *m)
 int remap_pfn_range(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn,
 		    unsigned long size, unsigned long prot)
 {
-	(void)vma; (void)addr; (void)prot;
+	(void)vma; (void)prot;
 	last_mmap_pfn = pfn;
 	last_mmap_size = size;
+	if (mmap_log_n < 32) {
+		mmap_log[mmap_log_n].addr = addr;
+		mmap_log[mmap_log_n].pfn = pfn;
+		mmap_log[mmap_log_n].size = size;
+		mmap_log_n++;
+	}
 	return 0;
 }
 struct file *filp_open(const char *path, int flags, int mode)
@@ -113,6 +125,10 @@ void fki_linux_runs_ext(void (*fn)(void *), void *arg)
 	host_runs_ext++;
 	fn(arg);
 	host_irqs_off = saved;
+}
+void fki_wake_host(void (*fn)(void *), void *arg)
+{
+	fki_linux_runs_ext(fn, arg);
 }
 void fki_event_raise(unsigned int e)
 {
@@ -985,11 +1001,74 @@ static void t_net_batch(void)
 	CK(fki_bus_op(&req) == 0, "third RX batch expected empty");
 }
 
+static void t_shm_pfn_vec_coalesce(void)
+{
+	static const fki_u32 pfns[6] = { 0x100, 0x101, 0x250, 0x300, 0x301, 0x302 };
+	static const fki_u32 zero_pfns[2] = { 0x100, 0 };
+	struct vm_area_struct vma;
+	int saved_irqs;
+
+	CK(fki_shm_register_pfns(FKI_SHM_SLOTS, pfns, 6, 0, 0) == -EINVAL,
+	   "bad slot must fail");
+	CK(fki_shm_register_pfns(FKI_SHM_FB, NULL, 6, 0, 0) == -EINVAL,
+	   "NULL pfns must fail");
+	CK(fki_shm_register_pfns(FKI_SHM_FB, pfns, 0, 0, 0) == -EINVAL,
+	   "zero npages must fail");
+	CK(fki_shm_register_pfns(FKI_SHM_FB, zero_pfns, 2, 0, 0) == -EINVAL,
+	   "zero pfn entry must fail");
+
+	/* Register discontiguous PFN vector under irqs_disabled() to test IRQ-safe alloc. */
+	saved_irqs = host_irqs_off;
+	host_irqs_off = 1;
+	CK(fki_shm_register_pfns(FKI_SHM_FB, pfns, 6, 0xabcULL, 0xdefULL) == 0,
+	   "register_pfns failed");
+	host_irqs_off = saved_irqs;
+
+	mmap_log_n = 0;
+	memset(&vma, 0, sizeof(vma));
+	vma.vm_start = 0x70000000UL;
+	vma.vm_end = vma.vm_start + 6UL * 4096UL;
+	vma.vm_pgoff = 0;
+	CK(fki_shm_mmap_slot(FKI_SHM_FB, &vma) == 0, "full mmap_slot failed");
+	CK(mmap_log_n == 3, "expected 3 coalesced remap runs got %u", mmap_log_n);
+	CK(mmap_log[0].addr == 0x70000000UL && mmap_log[0].pfn == 0x100 && mmap_log[0].size == 8192,
+	   "run 0 mismatch");
+	CK(mmap_log[1].addr == 0x70002000UL && mmap_log[1].pfn == 0x250 && mmap_log[1].size == 4096,
+	   "run 1 mismatch");
+	CK(mmap_log[2].addr == 0x70003000UL && mmap_log[2].pfn == 0x300 && mmap_log[2].size == 12288,
+	   "run 2 mismatch");
+
+	/* Partial sub-range mmap starting mid-run (page 1..2 -> pfn 0x101 + pfn 0x250). */
+	mmap_log_n = 0;
+	vma.vm_start = 0x80000000UL;
+	vma.vm_end = vma.vm_start + 2UL * 4096UL;
+	vma.vm_pgoff = 1;
+	CK(fki_shm_mmap_slot(FKI_SHM_FB, &vma) == 0, "sub-range mmap_slot failed");
+	CK(mmap_log_n == 2, "expected 2 sub-range runs got %u", mmap_log_n);
+	CK(mmap_log[0].addr == 0x80000000UL && mmap_log[0].pfn == 0x101 && mmap_log[0].size == 4096,
+	   "sub-range run 0 mismatch");
+	CK(mmap_log[1].addr == 0x80001000UL && mmap_log[1].pfn == 0x250 && mmap_log[1].size == 4096,
+	   "sub-range run 1 mismatch");
+
+	/* Unaligned or OOB range must return -EINVAL. */
+	vma.vm_end = vma.vm_start + 4095UL;
+	CK(fki_shm_mmap_slot(FKI_SHM_FB, &vma) == -EINVAL, "unaligned mmap must fail");
+
+	/* IRQ-disabled unregister frees vector cleanly. */
+	host_irqs_off = 1;
+	fki_shm_unregister(FKI_SHM_FB);
+	host_irqs_off = saved_irqs;
+	vma.vm_end = vma.vm_start + 4096UL;
+	vma.vm_pgoff = 0;
+	CK(fki_shm_mmap_slot(FKI_SHM_FB, &vma) == -ENODEV, "mmap after unregister must fail");
+}
+
 int main(void)
 {
 	static const struct { const char *name; void (*fn)(void); } cases[] = {
 		{ "devices & table", t_devices_and_table },
 		{ "shm unified & aliases", t_shm_unified_and_aliases },
+		{ "shm pfn vector & coalesce", t_shm_pfn_vec_coalesce },
 		{ "input event-driven", t_input_event_driven },
 		{ "power & backlight push", t_power_and_backlight_push },
 		{ "extdisk multi-slot 0..7", t_extdisk_multislot },

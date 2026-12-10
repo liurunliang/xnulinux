@@ -1,0 +1,67 @@
+From: xnulinux <xnulinux@example.com>
+Subject: [PATCH 20/20] linux64: x86_64 keep eager ifps->fp_valid invariant
+
+Under hosted x86_64 (linux64_hook), fki_x86_run_user eagerly saves and restores
+pcb->ifps on every Ring 3 <-> Ring 0 boundary and CR0.TS is never set.
+Clearing ifps->fp_valid to FALSE in fpnoextflt() (via ml_fp_save_area_prealloc)
+or fp_setvalid(FALSE) (via sendsig) causes thread_fpsimd_hash() and
+fpu_switch_context() to read live host XMM registers instead of pcb->ifps,
+tripping FP/SIMD state hash mismatch panics when Linux runs during vm_fault().
+---
+diff --git a/osfmk/i386/fpu.c b/osfmk/i386/fpu.c
+--- a/osfmk/i386/fpu.c
++++ b/osfmk/i386/fpu.c
+@@ -95,6 +95,8 @@
+ 	thread_t        thr_act);
+ extern void             fp_load(
+ 	thread_t        thr_act);
++extern void            *linux64_fpu_ensure(
++	thread_t        thread);
+ 
+ static void configure_mxcsr_capability_mask(x86_ext_thread_state_t *fps);
+ static xstate_t thread_xstate(thread_t);
+@@ -1338,6 +1340,11 @@
+ 	struct x86_fx_thread_state *ifps = 0;
+ 	xstate_t        xstate = current_xstate();
+ 
++	if (linux64_hook) {
++		(void)linux64_fpu_ensure(current_thread());
++		return;
++	}
++
+ 	thr_act = current_thread();
+ 	pcb = THREAD_TO_PCB(thr_act);
+ 
+@@ -1754,6 +1761,32 @@
+ 	thread_t        thr_act = current_thread();
+ 	struct x86_fx_thread_state *ifps = thr_act->machine.ifps;
+ 
++	if (linux64_hook) {
++		if (ifps) {
++			if (value == FALSE) {
++				xstate_t xs = THREAD_TO_PCB(thr_act)->xstate;
++				if (xs == AVX512) {
++					bcopy(&default_avx512_state, ifps, fp_state_size(AVX512));
++					ifps->fp_save_layout = XSAVE64;
++				} else if (xs == AVX) {
++					bcopy(&default_avx_state, ifps, fp_state_size(AVX));
++					ifps->fp_save_layout = XSAVE64;
++				} else {
++					if (default_fx_state.fx.fx_MXCSR != 0) {
++						bcopy(&default_fx_state.fx, ifps, sizeof(*ifps));
++					} else {
++						bzero(ifps, sizeof(*ifps));
++						ifps->fx_control = 0x037f;
++						ifps->fx_MXCSR = 0x1f80;
++					}
++					ifps->fp_save_layout = FXSAVE64;
++				}
++			}
++			ifps->fp_valid = TRUE;
++		}
++		return;
++	}
++
+ 	if (ifps) {
+ 		ifps->fp_valid = value;
+ 

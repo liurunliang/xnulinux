@@ -219,22 +219,28 @@ void fki_linux_runs_ext(void (*fn)(void *), void *arg)
 struct fki_idle_args { fki_u64 ns; const volatile unsigned int *wake; };
 
 static struct task_struct *fki_idle_task[NR_CPUS];	/* the task sleeping in fki_idle_until on each CPU, for wakeups */
+static atomic_t fki_wake_pending[NR_CPUS];		/* coalesce wake_up_process calls per idle transition */
 static atomic_t fki_event_bits;				/* host events raised and not taken yet (fki_events) */
 
 static void fki_idle_body(void *p)
 {
 	struct fki_idle_args *a = p;
 	ktime_t t = ns_to_ktime(a->ns);
+	int cpu = smp_processor_id();
+	u64 slack = min_t(u64, a->ns >> 3, 10000ULL);
 
 	local_irq_enable();
 	preempt_enable();
+	atomic_set(&fki_wake_pending[cpu], 0);
+	smp_wmb();
 	set_current_state(TASK_IDLE);
-	WRITE_ONCE(fki_idle_task[smp_processor_id()], current);
+	WRITE_ONCE(fki_idle_task[cpu], current);
 	smp_mb();	/* pairs with fki_kick_cpu: it sees this task, or this sees the word (or the host event) it set first */
-	if ((!a->wake || !READ_ONCE(*a->wake)) && !(smp_processor_id() == fki_cpu_map(0) && atomic_read(&fki_event_bits)))
-		schedule_hrtimeout_range(&t, 50000, HRTIMER_MODE_REL);
+	if ((!a->wake || !READ_ONCE(*a->wake)) && !(cpu == fki_cpu_map(0) && atomic_read(&fki_event_bits)))
+		schedule_hrtimeout_range(&t, slack, HRTIMER_MODE_REL);
 	__set_current_state(TASK_RUNNING);
-	WRITE_ONCE(fki_idle_task[smp_processor_id()], NULL);
+	WRITE_ONCE(fki_idle_task[cpu], NULL);
+	atomic_set_release(&fki_wake_pending[cpu], 0);
 	preempt_disable();
 	local_irq_disable();
 }
@@ -291,9 +297,10 @@ void fki_kick_cpu(int cpu)
 		return;
 	smp_mb();	/* the caller's pending word before the idle task: pairs with fki_idle_body */
 	t = READ_ONCE(fki_idle_task[cpu]);
-	if (t)
-		wake_up_process(t);
-	else if (cpu != smp_processor_id() && atomic_cmpxchg_acquire(&fki_kick_claimed[cpu], 0, 1) == 0) {
+	if (t) {
+		if (atomic_cmpxchg_acquire(&fki_wake_pending[cpu], 0, 1) == 0)
+			wake_up_process(t);
+	} else if (cpu != smp_processor_id() && atomic_cmpxchg_acquire(&fki_kick_claimed[cpu], 0, 1) == 0) {
 		/* irq_work_queue_on is not exported; an IPI already on its way (claimed) is just as good */
 		if (smp_call_function_single_async(cpu, per_cpu_ptr(&fki_kick_csd, cpu)))
 			atomic_set_release(&fki_kick_claimed[cpu], 0);
@@ -348,7 +355,7 @@ void fki_kick_idle_cpu0(void)
 	if (first < 0 || first >= nr_cpu_ids)
 		return;
 	t = READ_ONCE(fki_idle_task[first]);
-	if (t)
+	if (t && atomic_cmpxchg_acquire(&fki_wake_pending[first], 0, 1) == 0)
 		wake_up_process(t);
 }
 
@@ -604,6 +611,7 @@ EXPORT_SYMBOL(fki_file_open);
 static void *fki_contig_va;
 static unsigned long fki_contig_size;
 static int fki_contig_page_backed;
+static int fki_pmem_active;
 
 static void *fki_bounce_pool[FKI_BOUNCE_SLOTS];
 static atomic_t fki_bounce_busy[FKI_BOUNCE_SLOTS];
@@ -613,6 +621,21 @@ void fki_contig_note(void *va, unsigned long size, int page_backed)
 	fki_contig_va = va;
 	fki_contig_size = size;
 	fki_contig_page_backed = page_backed;
+}
+
+void fki_pmem_note(int active)
+{
+	WRITE_ONCE(fki_pmem_active, active ? 1 : 0);
+}
+
+static inline int fki_pmem_direct_va_ok(const void *buf, unsigned long len)
+{
+	unsigned long addr = (unsigned long)buf;
+
+	return READ_ONCE(fki_pmem_active) && len > 0 &&
+	       addr + len - 1 >= addr &&
+	       virt_addr_valid(buf) &&
+	       virt_addr_valid((const char *)buf + len - 1);
 }
 
 static inline int fki_in_contig(const void *buf, unsigned long len)
@@ -665,16 +688,17 @@ static noinline int fki_file_dio_sg(struct file *f, int write,
 	unsigned int i, si = 0;
 	u32 soff = 0;
 
-	if (!fki_contig_page_backed || !(f->f_mode & FMODE_CAN_ODIRECT) ||
-	    !nr_segs || (off & ~PAGE_MASK))
+	if ((!fki_contig_page_backed && !READ_ONCE(fki_pmem_active)) ||
+	    !(f->f_mode & FMODE_CAN_ODIRECT) || !nr_segs || (off & ~PAGE_MASK))
 		return 0;
 
 	for (i = 0; i < nr_segs; i++) {
 		const void *va = (const void *)(unsigned long)segs[i].addr;
 
 		if (!segs[i].len || (segs[i].addr & ~PAGE_MASK) ||
-		    (segs[i].len & ~PAGE_MASK) || !fki_in_contig(va, segs[i].len) ||
-		    !virt_addr_valid(va))
+		    (segs[i].len & ~PAGE_MASK) || !virt_addr_valid(va) ||
+		    !virt_addr_valid((const char *)va + segs[i].len - 1) ||
+		    (!fki_in_contig(va, segs[i].len) && !READ_ONCE(fki_pmem_active)))
 			return 0;
 	}
 
@@ -750,7 +774,7 @@ long fki_file_rw_unlocked(void *file, int write, void *buf, unsigned long len, f
 	if (!len)
 		return 0;
 
-	if (fki_in_contig(buf, len)) {
+	if (fki_in_contig(buf, len) || fki_pmem_direct_va_ok(buf, len)) {
 		if (len <= 0x40000000UL) {
 			struct fki_disk_sg_seg seg = {
 				.addr = (fki_u64)(unsigned long)buf,

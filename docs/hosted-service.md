@@ -150,5 +150,5 @@ Apple's installer (`tart` or another Virtualization.framework installer).
 | AMFI relaxed (`amfi_get_out_of_my_way=1`) and SIP partly off (`lp-sip0`); the OS cryptex merged into the system volume | the hosted macOS is less locked down than a real Mac. State this in the service's documentation (`docs/production.md` §3) |
 | The keystore is fresh at every boot | FileVault-style data protection does not persist across reboots |
 | GPU bridge: virtio-gpu (Venus), or virglrenderer on the host's own Vulkan driver (tested on a DGX Spark) | Mac hosts and the DGX Spark get the host GPU; other bare-metal hosts are untested |
-| Bare-metal hosts need their own carve-out layout (`mem=`, `carve_base`) | one layout per host model, set up when it is provisioned |
+| Bare-metal arm64 hosts need their own static carve-out (`mem=`, `carve_base`) | one layout per arm64 host model. On **x86_64**, stock 4-level kernels allocate discontiguous 4 KiB paged guest RAM dynamically via `fki_pmem` with thin provisioning, bidirectional ballooning, and a Linux `shrinker` (`memmap=` optional) |
 | `xnu.ko` built on the host at boot | needs kernel headers and a compiler on the host. Package it as DKMS |
