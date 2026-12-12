@@ -40,10 +40,12 @@ extern unsigned int linux64_el0;
 extern unsigned int linux64_el0_caps;
 #if defined(__x86_64__)
 extern unsigned long linux64_phys_base;
+extern unsigned long linux64_host_physmap_base;
 extern unsigned long linux64_mem_size;
 extern unsigned long linux64_tsc_hz;
 extern unsigned int linux64_ncpus;
 extern unsigned int linux64_cpu_slots[LINUX64_MAX_CPUS];
+extern unsigned int linux64_has_rdpid;
 extern unsigned int *linux64_g2h_pfn;
 extern unsigned long linux64_g2h_pages;
 extern unsigned int **linux64_h2g_l1;
@@ -70,6 +72,12 @@ static inline unsigned
 linux64_cpu_slot(void)
 {
 #if defined(__x86_64__)
+	if (__builtin_expect(linux64_has_rdpid != 0, 1)) {
+		unsigned long aux64;
+
+		__asm__ volatile (".byte 0xf3, 0x0f, 0xc7, 0xf8" : "=a"(aux64));
+		return (unsigned)aux64 & (LINUX64_CPU_SLOTS - 1);
+	}
 	unsigned int aux;
 
 	__asm__ volatile ("rdtscp" : "=c"(aux) :: "rax", "rdx");
@@ -194,6 +202,8 @@ void linux64_el0_run(void *saved_state, unsigned long arg) __attribute__((noretu
 void linux64_x86_user_return(void) __attribute__((noreturn));
 struct thread;
 void *linux64_fpu_ensure(struct thread *thread);
+int linux64_blocking_enter(void);
+void linux64_blocking_exit(int intr);
 #endif
 struct thread;
 void linux64_el0_fpu_switch_out(struct thread *old);

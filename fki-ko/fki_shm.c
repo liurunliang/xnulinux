@@ -47,6 +47,7 @@ struct xnu_simple_shm_info {
 };
 #define XNU_AUDIO_GET_INFO	_IOR('A', 1, struct xnu_simple_shm_info)
 #define XNU_CLIP_GET_INFO	_IOR('C', 1, struct xnu_simple_shm_info)
+#define XNU_CURSOR_GET_INFO	_IOR('R', 1, struct xnu_simple_shm_info)
 
 struct fki_shm_pfn_vec {
 	unsigned long ref;
@@ -170,7 +171,7 @@ static void shm_wake(struct fki_shm_slot_st *s)
 	if (!wq_has_sleeper(&s->waitq))
 		return;
 	if (irqs_disabled())
-		fki_linux_runs_ext(shm_wake_fn, &s->waitq);
+		fki_wake_host(shm_wake_fn, &s->waitq);
 	else
 		wake_up_interruptible(&s->waitq);
 }
@@ -439,9 +440,15 @@ unsigned int fki_shm_poll_slot(unsigned int slot, struct file *f,
 
 /* ---- Thin backward-compatible aliases: /dev/xnu-fb, /dev/xnu-audio, /dev/xnu-clip ---- */
 
-static struct miscdevice shm_alias_devs[3];
-static int shm_alias_up[3];
-static const char *const shm_alias_names[3] = { "xnu-fb", "xnu-audio", "xnu-clip" };
+#define SHM_ALIAS_CNT 4U
+static struct miscdevice shm_alias_devs[SHM_ALIAS_CNT];
+static int shm_alias_up[SHM_ALIAS_CNT];
+static const char *const shm_alias_names[SHM_ALIAS_CNT] = {
+	"xnu-fb", "xnu-audio", "xnu-clip", "xnu-cursor"
+};
+static const unsigned int shm_alias_slots[SHM_ALIAS_CNT] = {
+	FKI_SHM_FB, FKI_SHM_AUDIO, FKI_SHM_CLIP, FKI_SHM_CURSOR
+};
 
 static int shm_alias_open(struct inode *ino, struct file *f)
 {
@@ -450,9 +457,11 @@ static int shm_alias_open(struct inode *ino, struct file *f)
 	unsigned int slot;
 
 	(void)ino;
-	if (m < shm_alias_devs || m >= shm_alias_devs + 3)
+	if (m < shm_alias_devs || m >= shm_alias_devs + SHM_ALIAS_CNT)
 		return -ENODEV;
-	slot = (unsigned int)(m - shm_alias_devs);
+	slot = shm_alias_slots[(unsigned int)(m - shm_alias_devs)];
+	if (slot == FKI_SHM_CURSOR && (f->f_flags & O_ACCMODE) != O_RDONLY)
+		return -EACCES;
 	af = kzalloc(sizeof(*af), GFP_KERNEL);
 	if (!af)
 		return -ENOMEM;
@@ -473,6 +482,11 @@ static int shm_alias_mmap(struct file *f, struct vm_area_struct *vma)
 {
 	struct fki_shm_alias_file *af = f->private_data;
 
+	if (af->slot == FKI_SHM_CURSOR) {
+		if (vma->vm_flags & VM_WRITE)
+			return -EACCES;
+		vm_flags_clear(vma, VM_MAYWRITE);
+	}
 	return fki_shm_mmap_slot(af->slot, vma);
 }
 
@@ -522,7 +536,8 @@ static long shm_alias_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return copy_to_user((void __user *)arg, &cur, sizeof(cur)) ? -EFAULT : 0;
 	}
 	if ((af->slot == FKI_SHM_AUDIO && cmd == XNU_AUDIO_GET_INFO) ||
-	    (af->slot == FKI_SHM_CLIP && cmd == XNU_CLIP_GET_INFO)) {
+	    (af->slot == FKI_SHM_CLIP && cmd == XNU_CLIP_GET_INFO) ||
+	    (af->slot == FKI_SHM_CURSOR && cmd == XNU_CURSOR_GET_INFO)) {
 		struct xnu_simple_shm_info si = {};
 
 		fki_shm_get_info(af->slot, &sh);
@@ -560,11 +575,11 @@ int fki_shm_init(void)
 		shm_slots[i].meta1 = 0;
 		shm_slots[i].flags = 0;
 	}
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < SHM_ALIAS_CNT; i++) {
 		shm_alias_devs[i].minor = MISC_DYNAMIC_MINOR;
 		shm_alias_devs[i].name = shm_alias_names[i];
 		shm_alias_devs[i].fops = &shm_alias_fops;
-		shm_alias_devs[i].mode = 0660;
+		shm_alias_devs[i].mode = (shm_alias_slots[i] == FKI_SHM_CURSOR) ? 0444 : 0660;
 		if (misc_register(&shm_alias_devs[i]) == 0)
 			shm_alias_up[i] = 1;
 		else
@@ -579,7 +594,7 @@ void fki_shm_exit(void)
 
 	for (i = 0; i < FKI_SHM_SLOTS; i++)
 		fki_shm_unregister(i);
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < SHM_ALIAS_CNT; i++) {
 		if (shm_alias_up[i]) {
 			misc_deregister(&shm_alias_devs[i]);
 			shm_alias_up[i] = 0;

@@ -175,7 +175,7 @@ struct fki_bus_uapi_display_present {
 	__u32 surf_id[FKI_BUS_UAPI_DISPLAYS];
 	__u32 width[FKI_BUS_UAPI_DISPLAYS];
 	__u32 height[FKI_BUS_UAPI_DISPLAYS];
-	__u64 seq[FKI_BUS_UAPI_DISPLAYS];
+	__u64 seq[FKI_BUS_UAPI_DISPLAYS]; /* guest per-surface write_seq (0 if untracked / no GPU write) */
 };
 
 #define FKI_BUS_TELEM_VALID_CPU_TEMP (1U << 0)

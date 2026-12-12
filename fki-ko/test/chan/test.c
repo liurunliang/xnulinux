@@ -40,6 +40,7 @@ void misc_deregister(struct miscdevice *m) { nregistered--; }
 #include "../../fki_chan.c"
 
 void fki_linux_runs_ext(void (*fn)(void *), void *arg) { runs++; fn(arg); }
+void fki_wake_host(void (*fn)(void *), void *arg) { runs++; fn(arg); }
 void fki_event_raise(unsigned int e) { __atomic_or_fetch(&events, e, __ATOMIC_SEQ_CST); __atomic_add_fetch(&raised, 1, __ATOMIC_SEQ_CST); }
 
 static int bad;

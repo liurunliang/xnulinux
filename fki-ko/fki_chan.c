@@ -324,7 +324,7 @@ static void chan_wake(struct chan *c)
 	if (!wq_has_sleeper(&c->wait))
 		return;
 	if (irqs_disabled())
-		fki_linux_runs_ext(chan_wake_body, c);
+		fki_wake_host(chan_wake_body, c);
 	else
 		chan_wake_body(c);
 }

@@ -53,6 +53,8 @@ typedef long long host_loff_t;
 #define EPOLLRDNORM 0x040U
 #define EPOLLWRNORM 0x100U
 
+#define VM_WRITE      0x00000002UL
+#define VM_MAYWRITE   0x00000020UL
 #define VM_IO         0x00004000UL
 #define VM_DONTEXPAND 0x00040000UL
 #define VM_DONTDUMP   0x04000000UL
@@ -138,6 +140,7 @@ struct vm_area_struct {
 	unsigned long vm_page_prot;
 };
 static inline void vm_flags_set(struct vm_area_struct *vma, unsigned long f) { vma->vm_flags |= f; }
+static inline void vm_flags_clear(struct vm_area_struct *vma, unsigned long f) { vma->vm_flags &= ~f; }
 
 struct file_operations {
 	void *owner;

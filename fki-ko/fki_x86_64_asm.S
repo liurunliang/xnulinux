@@ -110,6 +110,11 @@ SYM_CODE_START(fki_x86_user_enter)
 	movq	%rdi, %r12			/* %r12 = ctx */
 	movq	CTX_REGS_PTR(%r12), %r13	/* %r13 = regs */
 
+	/* Switch CR3 to the user task's pmap before xrstor64 so XNU PHYSMAP
+	 * (PML4[258..271], mirrored into every user pmap) is directly accessible. */
+	movq	REGS_CR3(%r13), %rax
+	movq	%rax, %cr3
+
 	/* Restore optional user XSAVE64 (x87/SSE/AVX/AVX-512) or FXSAVE64 state before entering Ring 3. */
 	movq	REGS_FX_PTR(%r13), %rcx
 	testq	%rcx, %rcx
@@ -153,13 +158,12 @@ SYM_CODE_START(fki_x86_user_enter)
 	/* Install our temporary 256-entry Ring 3 IDT. */
 	lidt	CTX_USER_IDTR(%r12)
 
-	/* Switch CR3 to the user task's pmap (which mirrors Linux's full kernel half). */
-	movq	REGS_CR3(%r13), %rax
-	movq	%rax, %cr3
-
-	/* Load user TLS bases (macOS x86_64 uses GSBASE for pthread TSD). */
+	/* Load user TLS bases (macOS x86_64 uses GSBASE for pthread TSD; skip wrfsbase when unchanged). */
 	movq	REGS_FSBASE(%r13), %rax
+	cmpq	CTX_LINUX_FSBASE(%r12), %rax
+	je	.Lskip_user_fsbase
 	wrfsbase %rax
+.Lskip_user_fsbase:
 	movq	REGS_GSBASE(%r13), %rax
 	wrgsbase %rax
 
@@ -393,6 +397,8 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	movl	$FKI_STOP_PAGEFAULT_V, STOP_KIND(%rsi)
 	jmp	.Ltrap_kind_done
 .Ltrap_not_pf:
+	cmpl	$2, %r14d
+	je	.Ltrap_is_irq
 	cmpl	$32, %r14d
 	jae	.Ltrap_is_irq
 	movl	$FKI_STOP_EXCEPTION_V, STOP_KIND(%rsi)
@@ -409,16 +415,23 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 
 	lidt	CTX_LINUX_IDTR(%r12)
 
+	rdfsbase %rdx
 	movq	CTX_LINUX_FSBASE(%r12), %rax
+	cmpq	%rdx, %rax
+	je	.Lskip_linux_fsbase
 	wrfsbase %rax
+.Lskip_linux_fsbase:
 	movq	CTX_LINUX_GSBASE(%r12), %rax
 	wrgsbase %rax
 
 	/* Keep TSS.sp0 / MSR_LSTAR / MSR_KERNEL_GS_BASE armed across syscalls and
-	 * traps (vector < 32); only disarm them and re-enable Kernel IBT when
-	 * forwarding an external hardware IRQ (vector >= 32) to Linux. */
+	 * traps (vector < 32, except NMI vector 2); disarm them and re-enable Kernel
+	 * IBT when forwarding NMI or an external hardware IRQ (vector >= 32) to Linux. */
+	cmpl	$2, %r14d
+	je	.Lforward_linux_vec
 	cmpl	$32, %r14d
 	jb	.Ldone_return
+.Lforward_linux_vec:
 
 	movq	CTX_SP0_PTR(%r12), %rax
 	movq	CTX_LINUX_SP0(%r12), %rcx
@@ -478,8 +491,20 @@ SYM_CODE_START_LOCAL(fki_x86_user_trap_common)
 	iretq
 
 .Ldone_return:
+	cmpl	$2, %r14d
+	jne	.Lnot_user_nmi
+	movq	%rsp, %rcx
+	pushq	CTX_KERN_DS(%r12)
+	pushq	%rcx
+	pushq	$0x2
+	pushq	CTX_KERN_CS(%r12)
+	leaq	.Lrearm_xnu_ibt(%rip), %rax
+	pushq	%rax
+	iretq
+.Lnot_user_nmi:
 	cmpl	$32, %r14d
 	jb	.Ldone_pop
+.Lrearm_xnu_ibt:
 	cmpl	$0, fki_x86_ibt_active(%rip)
 	jz	.Ldone_pop
 	movq	fki_x86_linux_s_cet(%rip), %rax
@@ -632,6 +657,17 @@ SYM_CODE_START(fki_x86_kern_gp_entry)
 	addq	$8, %rsp			/* drop hardware error code */
 	iretq
 SYM_CODE_END(fki_x86_kern_gp_entry)
+
+/*
+ * XNU Ring 0 NMI (vector 2) handler.
+ * Acknowledge NMI latching directly via iretq without invoking Linux IDT handlers
+ * while XNU's CR3 and GSBASE are live.
+ */
+SYM_CODE_START(fki_x86_kern_nmi_entry)
+	UNWIND_HINT_ENTRY
+	ANNOTATE_NOENDBR
+	iretq
+SYM_CODE_END(fki_x86_kern_nmi_entry)
 
 /*
  * Catch-all XNU Ring 0 trap handler for all vectors other than 13 (#GP) and 14 (#PF).

@@ -533,6 +533,11 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 	write_sysreg(daif, daif);
 }
 
+void fki_wake_host(void (*fn)(void *), void *arg)
+{
+	fki_arch_linux_runs(fn, arg);
+}
+
 static void fki_read_mpidr(void *p) { *(u64 *)p = read_cpuid_mpidr(); }
 
 int fki_cpu_mpidr(int cpu, fki_u64 *mpidr)

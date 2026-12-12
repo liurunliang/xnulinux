@@ -282,7 +282,7 @@ static void t_devices_and_table(void)
 	struct fki_bus_dev guest_devs[FKI_BUS_MAX_DEVS];
 	struct fki_bus_req req = {};
 
-	CK(nregistered == 5, "expected 5 miscdevices (fki-bus, xnu-input, xnu-fb, xnu-audio, xnu-clip), got %d", nregistered);
+	CK(nregistered == 6, "expected 6 miscdevices (fki-bus, xnu-input, xnu-fb, xnu-audio, xnu-clip, xnu-cursor), got %d", nregistered);
 	CK(bus_fops.open(&dummy_ino, &bf) == 0, "open /dev/fki-bus failed");
 	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_GET_INFO, (unsigned long)&info) == 0, "GET_INFO failed");
 	CK(info.fki_version == 6 && info.max_extdisks == 8 && info.max_chans == 16 && info.max_shm_slots == 8,
@@ -580,6 +580,7 @@ static void t_multidisplay_and_dmabuf(void)
 		.op = FKI_BUS_OP_DISPLAY_PRESENT, .unit = 0,
 		.arg0 = (1920ULL << 32) | 1080ULL,
 		.arg1 = (0x1234ULL << 32) | (1920U * 4U),
+		.len = 42ULL,
 	};
 	CK(fki_bus_op(&p0) == 0, "unregistered surf must return 0 (SHM fallback)");
 
@@ -595,8 +596,16 @@ static void t_multidisplay_and_dmabuf(void)
 	CK((bus_fops.poll(&bf, NULL) & EPOLLIN) != 0, "dmabuf present must wake /dev/fki-bus poll");
 	struct fki_bus_uapi_display_present dp = {};
 	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DISPLAY_TAKE_PRESENT, (unsigned long)&dp) == 0, "take present");
-	CK(dp.pending_mask == 1U && dp.surf_id[0] == 0x1234U && dp.width[0] == 1920U && dp.seq[0] == 1ULL,
-	   "take present mismatch: mask=0x%x surf=0x%x", dp.pending_mask, dp.surf_id[0]);
+	CK(dp.pending_mask == 1U && dp.surf_id[0] == 0x1234U && dp.width[0] == 1920U && dp.seq[0] == 42ULL,
+	   "take present mismatch: mask=0x%x surf=0x%x seq=%llu",
+	   dp.pending_mask, dp.surf_id[0], (unsigned long long)dp.seq[0]);
+
+	/* Guest present with write_seq=0 (no GPU write) propagates seq=0. */
+	p0.len = 0ULL;
+	CK(fki_bus_op(&p0) == 1, "write_seq=0 present must succeed");
+	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DISPLAY_TAKE_PRESENT, (unsigned long)&dp) == 0 &&
+	   dp.pending_mask == 1U && dp.seq[0] == 0ULL,
+	   "write_seq=0 must propagate as 0");
 
 	/* Second take must be empty. */
 	CK(bus_fops.unlocked_ioctl(&bf, FKI_BUS_DISPLAY_TAKE_PRESENT, (unsigned long)&dp) == 0 && dp.pending_mask == 0,
@@ -620,6 +629,21 @@ static void t_multidisplay_and_dmabuf(void)
 	   (csh.flags & (FKI_SHM_FLAG_ACTIVE | FKI_SHM_FLAG_NOTIFIED)) == (FKI_SHM_FLAG_ACTIVE | FKI_SHM_FLAG_NOTIFIED) &&
 	   csh.size == 4096ULL + 4ULL * 256ULL * 256ULL * 4ULL,
 	   "CURSOR shm info");
+	{
+		struct file cur_w = { .private_data = &shm_alias_devs[3], .f_flags = O_RDWR };
+		struct file cur_r = { .private_data = &shm_alias_devs[3], .f_flags = O_RDONLY };
+		struct xnu_simple_shm_info cinfo = {};
+		struct vm_area_struct cvma = { .vm_start = 0, .vm_end = 4096, .vm_flags = VM_WRITE | VM_MAYWRITE };
+		CK(shm_alias_fops.open(&dummy_ino, &cur_w) == -EACCES, "cursor open O_RDWR must fail");
+		CK(shm_alias_fops.open(&dummy_ino, &cur_r) == 0, "cursor open O_RDONLY must succeed");
+		CK(shm_alias_fops.unlocked_ioctl(&cur_r, XNU_CURSOR_GET_INFO, (unsigned long)&cinfo) == 0 &&
+		   cinfo.size == csh.size, "XNU_CURSOR_GET_INFO size mismatch");
+		CK(shm_alias_fops.mmap(&cur_r, &cvma) == -EACCES, "cursor writable mmap must fail");
+		cvma.vm_flags = VM_MAYWRITE;
+		CK(shm_alias_fops.mmap(&cur_r, &cvma) == 0 && !(cvma.vm_flags & VM_MAYWRITE),
+		   "cursor read-only mmap must clear VM_MAYWRITE");
+		shm_alias_fops.release(&dummy_ino, &cur_r);
+	}
 	fki_shm_unregister(FKI_SHM_CURSOR);
 
 	/* Hot-unplug display 1. */

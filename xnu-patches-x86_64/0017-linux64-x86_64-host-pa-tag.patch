@@ -1,0 +1,83 @@
+SPDX-License-Identifier: APSL-2.0
+
+Tag hosted x86_64 external host physical addresses (XnuDrm/XnuSmcNub) so pmap
+bypasses guest GPA offsetting and managed-page PV tracking while keeping WB
+coherency for Linux SHM buffers and resolving PHYSMAP_PTOV() via host PAGE_OFFSET.
+
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -132,6 +132,7 @@
+ unsigned int linux64_el0;
+ unsigned int linux64_el0_caps;
+ unsigned long linux64_phys_base;
++unsigned long linux64_host_physmap_base;
+ unsigned long linux64_mem_size;
+ unsigned long linux64_tsc_hz;
+ unsigned int linux64_ncpus = 1;
+diff --git a/osfmk/i386/pmap.h b/osfmk/i386/pmap.h
+--- a/osfmk/i386/pmap.h
++++ b/osfmk/i386/pmap.h
+@@ -317,6 +317,9 @@
+ 	if (a == 0) {
+ 		return 0;
+ 	}
++	if (linux64_hook && (a & LINUX64_X86_HOST_PA_TAG)) {
++		return (pt_entry_t)((a & ~LINUX64_X86_HOST_PA_MASK) & INTEL_PTE_PFN);
++	}
+ 	return (pt_entry_t)((a + linux64_phys_base) & INTEL_PTE_PFN);
+ }
+ 
+@@ -332,6 +335,10 @@
+ 	    pa < linux64_phys_base + linux64_mem_size) {
+ 		return pa - linux64_phys_base;
+ 	}
++	if (linux64_hook) {
++		return pa | LINUX64_X86_HOST_PA_TAG |
++		    ((p & INTEL_PTE_NCACHE) ? LINUX64_X86_HOST_PA_UC : 0ULL);
++	}
+ 	return pa;
+ }
+ #else
+@@ -537,12 +544,24 @@
+ static inline boolean_t
+ physmap_enclosed(addr64_t a)
+ {
++#if !defined(ASSEMBLER) && defined(XNU_KERNEL_PRIVATE) && defined(__x86_64__)
++	if (((a & LINUX64_X86_HOST_PA_MASK) == LINUX64_X86_HOST_PA_TAG) &&
++	    linux64_host_physmap_base != 0) {
++		return TRUE;
++	}
++#endif
+ 	return a < (NPHYSMAP * GB);
+ }
+ 
+ static  inline void *
+ PHYSMAP_PTOV_check(void *paddr)
+ {
++#if !defined(ASSEMBLER) && defined(XNU_KERNEL_PRIVATE) && defined(__x86_64__)
++	if (__improbable((((uint64_t)paddr & LINUX64_X86_HOST_PA_MASK) == LINUX64_X86_HOST_PA_TAG) &&
++	    linux64_host_physmap_base != 0)) {
++		return (void *)(linux64_host_physmap_base + ((uint64_t)paddr & ~LINUX64_X86_HOST_PA_MASK));
++	}
++#endif
+ 	uint64_t pvaddr = (uint64_t)paddr + physmap_base;
+ 
+ 	if (__improbable(pvaddr >= physmap_max)) {
+diff --git a/osfmk/i386/pmap_common.c b/osfmk/i386/pmap_common.c
+--- a/osfmk/i386/pmap_common.c
++++ b/osfmk/i386/pmap_common.c
+@@ -150,6 +150,13 @@
+ 	}
+ 
+ 	if (!IS_MANAGED_PAGE(ppn_to_pai(pn))) {
++#if defined(__x86_64__)
++		if (linux64_hook &&
++		    (((pn & LINUX64_X86_HOST_PPN_MASK) == LINUX64_X86_HOST_PPN_TAG) ||
++		     ((uint64_t)pn < ((uint64_t)linux64_mem_size >> PAGE_SHIFT)))) {
++			return is_ept ? INTEL_EPT_WB : 0;
++		}
++#endif
+ 		return PTE_NCACHE(is_ept);
+ 	}
+ 

@@ -12,6 +12,8 @@ struct fki_bus_uapi_shm_info;
 
 /* Run fn(arg) where Linux may run it (a Linux-compliant stack), keeping the caller's exception mask. */
 void fki_linux_runs_ext(void (*fn)(void *), void *arg);
+/* Fast host wakeup from XNU: switches to Linux stack/CR3/IBT without disarming user env or forgetting FPSIMD. */
+void fki_wake_host(void (*fn)(void *), void *arg);
 
 /* Architecture backend hooks (fki_arm64.c / fki_x86_64.c). */
 int fki_arch_init(void);

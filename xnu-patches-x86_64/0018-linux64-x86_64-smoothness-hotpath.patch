@@ -1,0 +1,394 @@
+From: xnulinux <xnulinux@example.com>
+Subject: [PATCH 18/18] linux64: x86_64 smoothness and kernel hotpath fixes
+
+Reduces Ring 0/Ring 3/FPU/TLB/blocking overhead on x86_64.
+---
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -1976,7 +1976,7 @@
+ 		uint64_t fx_ptr = (uint64_t)(uintptr_t)fx_area;
+ 		boolean_t fx_bounced = FALSE;
+ 		if (fx_area != NULL &&
+-		    (fx_ptr < 0xffffff8000000000ULL || (xsave_mask != 0 && (fx_ptr & 63ULL) != 0))) {
++		    (fx_ptr < 0xffff810000000000ULL || (xsave_mask != 0 && (fx_ptr & 63ULL) != 0))) {
+ 			bcopy(fx_area, fx_bounce, fx_size);
+ 			fx_ptr = (uint64_t)(uintptr_t)fx_bounce;
+ 			fx_bounced = TRUE;
+@@ -1996,6 +1996,9 @@
+ 		req.rflags = regs->isf.rflags;
+ 		req.fsbase = 0;
+ 		req.gsbase = pcb->cthread_self;
++		if (current_cpu_datap()->cpu_tlb_invalid) {
++			pmap_update_interrupt();
++		}
+ 		{
+ 			uint64_t user_cr3 = pmap->pm_cr3;
+ 			if (pmap_pcid_ncpus && current_cpu_datap()->cpu_pmap_pcid_enabled &&
+@@ -2020,7 +2023,14 @@
+ 		req.fx_ptr = fx_ptr;
+ 		req.xsave_mask = xsave_mask;
+ 
++		current_cpu_datap()->cpu_active_cr3 = pmap->pm_cr3;
++		mfence();
+ 		linux64_call(LINUX64_CALL_X86_USER_RUN, &req);
++		current_cpu_datap()->cpu_active_cr3 = kernel_pmap->pm_cr3;
++		mfence();
++		if (current_cpu_datap()->cpu_tlb_invalid) {
++			pmap_update_interrupt();
++		}
+ 		if (fx_bounced) {
+ 			bcopy(fx_bounce, fx_area, fx_size);
+ 		}
+diff --git a/osfmk/i386/mp.c b/osfmk/i386/mp.c
+--- a/osfmk/i386/mp.c
++++ b/osfmk/i386/mp.c
+@@ -628,6 +628,36 @@
+ 	linux64_in_ipi[slot] = 0;
+ }
+ 
++int
++linux64_blocking_enter(void)
++{
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++
++	if (linux64_hook && smp_initialized &&
++	    current_cpu_datap() != NULL && current_cpu_datap()->cpu_running) {
++		CPU_CR3_MARK_INACTIVE();
++		mfence();
++	}
++	return (int)intr;
++}
++
++void
++linux64_blocking_exit(int intr)
++{
++	if (linux64_hook && smp_initialized &&
++	    current_cpu_datap() != NULL && current_cpu_datap()->cpu_running) {
++		CPU_CR3_MARK_ACTIVE();
++		mfence();
++		if (current_cpu_datap()->cpu_tlb_invalid) {
++			pmap_update_interrupt();
++		}
++	}
++	linux64_ipi_take();
++	if (intr) {
++		ml_set_interrupts_enabled(TRUE);
++	}
++}
++
+ void
+ linux64_spin_relax(void)
+ {
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -137,6 +137,7 @@
+ unsigned long linux64_tsc_hz;
+ unsigned int linux64_ncpus = 1;
+ unsigned int linux64_cpu_slots[LINUX64_MAX_CPUS];
++unsigned int linux64_has_rdpid;
+ unsigned int linux64_vint[LINUX64_CPU_SLOTS];
+ unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
+ unsigned int linux64_idle_polling[LINUX64_CPU_SLOTS];
+@@ -890,6 +891,17 @@
+ 	guard &= ~(0xffULL << 8);
+ 	__stack_chk_guard[0] = (long)guard;
+ 
++	{
++		uint32_t cpuid_regs[4] = { 0 };
++		do_cpuid(0, cpuid_regs);
++		if (cpuid_regs[eax] >= 7) {
++			do_cpuid(7, cpuid_regs);
++			if (cpuid_regs[ecx] & (1U << 22)) {
++				linux64_has_rdpid = 1U;
++			}
++		}
++	}
++
+ 	kernelBootArgs = (boot_args *)ml_static_ptovirt(boot_args_gpa);
+ 	lphysfree = kernelBootArgs->kaddr + kernelBootArgs->ksize;
+ 	physfree = (char *)(uintptr_t)((lphysfree + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
+diff --git a/osfmk/i386/fpu.c b/osfmk/i386/fpu.c
+--- a/osfmk/i386/fpu.c
++++ b/osfmk/i386/fpu.c
+@@ -436,9 +436,11 @@
+ 
+ 	if (fpu_ZMM_capable) {
+ 		xsave64((struct x86_fx_thread_state *)&default_avx512_state, xstate_xmask[AVX512]);
++		default_avx512_state.avx512._xh.xstate_bv &= (XFEM_SSE | XFEM_X87);
+ 	}
+ 	if (fpu_YMM_capable) {
+ 		xsave64((struct x86_fx_thread_state *)&default_avx_state, xstate_xmask[AVX]);
++		default_avx_state.avx._xh.xstate_bv &= (XFEM_SSE | XFEM_X87);
+ 	} else {
+ 		fxsave64((struct x86_fx_thread_state *)&default_fx_state);
+ 	}
+diff --git a/osfmk/x86_64/pmap_pcid.c b/osfmk/x86_64/pmap_pcid.c
+--- a/osfmk/x86_64/pmap_pcid.c
++++ b/osfmk/x86_64/pmap_pcid.c
+@@ -140,6 +140,9 @@
+ #if DEVELOPMENT || DEBUG
+ 		PE_parse_boot_argn("pmap_inp_max", &INP_MAX, sizeof(INP_MAX));
+ #endif
++		if (linux64_hook && INP_MAX == 0) {
++			INP_MAX = 16 * PAGE_SIZE;
++		}
+ 		pmap_pcid_log("Pre-PCID:CR0: 0x%lx, CR3: 0x%lx, CR4(CPU %d): 0x%lx\n", get_cr0(), get_cr3_raw(), ccpu, cr4);
+ 
+ 		if (cpu_number() >= PMAP_PCID_MAX_CPUS) {
+@@ -440,14 +443,14 @@
+ 			/* TODO: separate large page invalidation check */
+ 			if ((endv - startv) >= INP_MAX) {
+ 				invpcid(INP_ASPACE, pcid, 0ULL);
+-				if (pcid) {
++				if (pcid && !linux64_hook) {
+ 					invpcid(INP_ASPACE, (pcid + PMAP_PCID_MAX_PCID), 0ULL);
+ 				}
+ 			} else {
+ 				uint64_t cv = startv;
+ 				for (; cv < endv; cv += PAGE_SIZE) {
+ 					invpcid(INP_SINGLE, pcid, cv);
+-					if (pcid) {
++					if (pcid && !linux64_hook) {
+ 						invpcid(INP_SINGLE, (pcid + PMAP_PCID_MAX_PCID), cv);
+ 					}
+ 				}
+diff --git a/osfmk/i386/pmap_x86_common.c b/osfmk/i386/pmap_x86_common.c
+--- a/osfmk/i386/pmap_x86_common.c
++++ b/osfmk/i386/pmap_x86_common.c
+@@ -363,7 +363,7 @@
+ 
+ 	if ((pmap != kernel_pmap) && not_in_kdp &&
+ 	    get_preemption_level() == 0 && ml_get_interrupts_enabled()) {
+-		PMAP_LOCK_EXCLUSIVE(pmap);
++		PMAP_LOCK_SHARED(pmap);
+ 		locked = TRUE;
+ 	} else {
+ 		mp_disable_preemption();
+@@ -387,7 +387,7 @@
+ 	}
+ pfp_exit:
+ 	if (locked) {
+-		PMAP_UNLOCK_EXCLUSIVE(pmap);
++		PMAP_UNLOCK_SHARED(pmap);
+ 	} else {
+ 		mp_enable_preemption();
+ 	}
+@@ -446,7 +446,7 @@
+ 
+ 	if ((pmap != kernel_pmap) && not_in_kdp &&
+ 	    get_preemption_level() == 0 && ml_get_interrupts_enabled()) {
+-		PMAP_LOCK_EXCLUSIVE(pmap);
++		PMAP_LOCK_SHARED(pmap);
+ 		locked = TRUE;
+ 	} else {
+ 		mp_disable_preemption();
+@@ -487,7 +487,7 @@
+ 
+ pfp_exit:
+ 	if (locked) {
+-		PMAP_UNLOCK_EXCLUSIVE(pmap);
++		PMAP_UNLOCK_SHARED(pmap);
+ 	} else {
+ 		mp_enable_preemption();
+ 	}
+@@ -514,7 +514,7 @@
+ 
+ 	if ((pmap != kernel_pmap) && not_in_kdp &&
+ 	    get_preemption_level() == 0 && ml_get_interrupts_enabled()) {
+-		PMAP_LOCK_EXCLUSIVE(pmap);
++		PMAP_LOCK_SHARED(pmap);
+ 		locked = TRUE;
+ 	} else {
+ 		mp_disable_preemption();
+@@ -552,7 +552,7 @@
+ 
+ out:
+ 	if (locked) {
+-		PMAP_UNLOCK_EXCLUSIVE(pmap);
++		PMAP_UNLOCK_SHARED(pmap);
+ 	} else {
+ 		mp_enable_preemption();
+ 	}
+diff --git a/osfmk/x86_64/copyio.c b/osfmk/x86_64/copyio.c
+--- a/osfmk/x86_64/copyio.c
++++ b/osfmk/x86_64/copyio.c
+@@ -215,31 +215,47 @@
+ 		case COPYIN:
+ 			bcopy(kva, kernel_addr + done, chunk);
+ 			break;
+-		case COPYOUT:
++		case COPYOUT: {
++			ppnum_t mod_pn = (ppnum_t)i386_btop(pa);
+ 			bcopy(kernel_addr + done, kva, chunk);
+-			pmap_set_modify((ppnum_t)i386_btop(pa));
++			if (!pmap_is_modified(mod_pn)) {
++				pmap_set_modify(mod_pn);
++			}
+ 			break;
++		}
+ 		case COPYINPHYS:
+ 			bcopy(kva, (void *)PHYSMAP_PTOV((addr64_t)(uintptr_t)kernel_addr + done), chunk);
+ 			break;
+-		case COPYOUTPHYS:
++		case COPYOUTPHYS: {
++			ppnum_t mod_pn = (ppnum_t)i386_btop(pa);
+ 			bcopy((const void *)PHYSMAP_PTOV((addr64_t)(uintptr_t)kernel_addr + done), kva, chunk);
+-			pmap_set_modify((ppnum_t)i386_btop(pa));
++			if (!pmap_is_modified(mod_pn)) {
++				pmap_set_modify(mod_pn);
++			}
+ 			break;
++		}
+ 		case COPYINATOMIC32:
+ 			*(uint32_t *)(void *)kernel_addr = __atomic_load_n((uint32_t *)(void *)kva, __ATOMIC_RELAXED);
+ 			return 0;
+ 		case COPYINATOMIC64:
+ 			*(uint64_t *)(void *)kernel_addr = __atomic_load_n((uint64_t *)(void *)kva, __ATOMIC_RELAXED);
+ 			return 0;
+-		case COPYOUTATOMIC32:
++		case COPYOUTATOMIC32: {
++			ppnum_t mod_pn = (ppnum_t)i386_btop(pa);
+ 			__atomic_store_n((uint32_t *)(void *)kva, *(uint32_t *)(void *)kernel_addr, __ATOMIC_RELAXED);
+-			pmap_set_modify((ppnum_t)i386_btop(pa));
++			if (!pmap_is_modified(mod_pn)) {
++				pmap_set_modify(mod_pn);
++			}
+ 			return 0;
+-		case COPYOUTATOMIC64:
++		}
++		case COPYOUTATOMIC64: {
++			ppnum_t mod_pn = (ppnum_t)i386_btop(pa);
+ 			__atomic_store_n((uint64_t *)(void *)kva, *(uint64_t *)(void *)kernel_addr, __ATOMIC_RELAXED);
+-			pmap_set_modify((ppnum_t)i386_btop(pa));
++			if (!pmap_is_modified(mod_pn)) {
++				pmap_set_modify(mod_pn);
++			}
+ 			return 0;
++		}
+ 		case COPYINSTR: {
+ 			for (vm_size_t i = 0; i < chunk; i++) {
+ 				char c = kva[i];
+diff --git a/osfmk/i386/pmCPU.c b/osfmk/i386/pmCPU.c
+--- a/osfmk/i386/pmCPU.c
++++ b/osfmk/i386/pmCPU.c
+@@ -209,10 +209,12 @@
+ 			}
+ 			os_atomic_store(&linux64_idle_polling[slot], 1U, seq_cst);
+ 			while (!os_atomic_load(&linux64_ipi_pending[slot], relaxed) &&
++			    (cnum != 0 || os_atomic_load(&linux64_host_events, relaxed) == 0) &&
+ 			    (now = mach_absolute_time()) < end) {
+-				cpu_pause();
++				__builtin_ia32_pause();
+ 			}
+ 			os_atomic_store(&linux64_idle_polling[slot], 0U, seq_cst);
+ 			os_atomic_thread_fence(seq_cst);
+-			signaled = os_atomic_load(&linux64_ipi_pending[slot], seq_cst) != 0;
++			signaled = os_atomic_load(&linux64_ipi_pending[slot], seq_cst) != 0 ||
++			    (cnum == 0 && os_atomic_load(&linux64_host_events, seq_cst) != 0);
+ 		}
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -87,7 +87,13 @@
+ 	if (linux64_hook == 0) {
+ 		return -L64_ENXIO;
+ 	}
++#if defined(__x86_64__)
++	int intr = linux64_blocking_enter();
++#endif
+ 	linux64_call(call, &q);
++#if defined(__x86_64__)
++	linux64_blocking_exit(intr);
++#endif
+ 	return q.result;
+ }
+ 
+@@ -127,7 +133,13 @@
+ 	int64_t result = -L64_ENXIO;
+ 
+ 	if (linux64_hook != 0) {
++#if defined(__x86_64__)
++		int intr = linux64_blocking_enter();
++#endif
+ 		linux64_call(LINUX64_CALL_DISK_SYNC, &result);
++#if defined(__x86_64__)
++		linux64_blocking_exit(intr);
++#endif
+ 	}
+ 	return (long)result;
+ }
+@@ -138,7 +150,13 @@
+ linux64_disk_discard(uint64_t off, uint64_t len)
+ {
+ 	if (linux64_hook != 0 && len != 0) {
++#if defined(__x86_64__)
++		int intr = linux64_blocking_enter();
++#endif
+ 		linux64_call2(LINUX64_CALL_DISK_DISCARD, (unsigned long)off, (unsigned long)len);
++#if defined(__x86_64__)
++		linux64_blocking_exit(intr);
++#endif
+ 	}
+ }
+ 
+@@ -155,7 +173,13 @@
+ 	if (linux64_hook == 0) {
+ 		return -L64_ENXIO;
+ 	}
++#if defined(__x86_64__)
++	int intr = linux64_blocking_enter();
++#endif
+ 	linux64_call(LINUX64_CALL_HOSTCALL, &q);
++#if defined(__x86_64__)
++	linux64_blocking_exit(intr);
++#endif
+ 	return q.result;
+ }
+ 
+diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -254,13 +254,25 @@
+ 				if (status) {
+ 					break;
+ 				}
++#if defined(__x86_64__)
++				int intr = linux64_blocking_enter();
++#endif
+ 				linux64_call(LINUX64_CALL_RAMDISK_RW, &q);
++#if defined(__x86_64__)
++				linux64_blocking_exit(intr);
++#endif
+ 				if (q.result < 0) {
+ 					status = EIO;
+ 					break;
+ 				}
+ 			} else {
++#if defined(__x86_64__)
++				int intr = linux64_blocking_enter();
++#endif
+ 				linux64_call(LINUX64_CALL_RAMDISK_RW, &q);
++#if defined(__x86_64__)
++				linux64_blocking_exit(intr);
++#endif
+ 				if (q.result < 0) {
+ 					status = EIO;
+ 					break;
+@@ -359,7 +371,15 @@
+ 		q.len    = buf_count(bp);
+ 		q.buf    = (void *)vaddr;
+ 		q.result = -5;
++#if defined(__x86_64__)
++		{
++			int intr = linux64_blocking_enter();
++			linux64_call(LINUX64_CALL_RAMDISK_RW, &q);
++			linux64_blocking_exit(intr);
++		}
++#else
+ 		linux64_call(LINUX64_CALL_RAMDISK_RW, &q);
++#endif
+ 		if (q.result < 0) {
+ 			buf_unmap(bp);
+ 			buf_seterror(bp, EIO);

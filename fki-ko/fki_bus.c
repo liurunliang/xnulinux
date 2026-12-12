@@ -88,7 +88,7 @@ static void bus_wake_host(u32 ev_bits)
 	if (!wq_has_sleeper(&bus_waitq))
 		return;
 	if (irqs_disabled())
-		fki_linux_runs_ext(bus_wake_fn, NULL);
+		fki_wake_host(bus_wake_fn, NULL);
 	else
 		wake_up_interruptible(&bus_waitq);
 }
@@ -884,7 +884,7 @@ long fki_bus_op(struct fki_bus_req *req)
 						bus_disp_present[unit].surf_id = surf_id;
 						bus_disp_present[unit].width = w ? w : bus_dmabufs[i].width;
 						bus_disp_present[unit].height = h ? h : bus_dmabufs[i].height;
-						bus_disp_present[unit].seq++;
+						bus_disp_present[unit].seq = req->len;
 						bus_disp_present_mask |= (1U << unit);
 						direct = 1;
 						break;

@@ -10,7 +10,9 @@
 #include <linux/ioport.h>
 #include <linux/irqflags.h>
 #include <linux/kprobes.h>
+#include <linux/memory_hotplug.h>
 #include <linux/mm.h>
+#include <linux/mmzone.h>
 #include <linux/module.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
@@ -429,6 +431,117 @@ static struct page *fki_alloc_contig_nodes(unsigned long cnt, gfp_t gfp)
 	return NULL;
 }
 
+#ifndef MAX_ORDER_NR_PAGES
+#define MAX_ORDER_NR_PAGES (1UL << (MAX_ORDER - 1))
+#endif
+
+static int fki_try_alloc_contig_range(unsigned long start_pfn, unsigned long end_pfn, gfp_t gfp)
+{
+#ifdef ACR_FLAGS_NONE
+	return alloc_contig_range(start_pfn, end_pfn, ACR_FLAGS_NONE, gfp);
+#else
+	return alloc_contig_range(start_pfn, end_pfn, MIGRATE_MOVABLE, gfp);
+#endif
+}
+
+static struct page *fki_alloc_contig_zone(struct zone *zone, int zidx, unsigned long cnt,
+					  unsigned long step, gfp_t gfp)
+{
+	unsigned long alloc_cnt = ALIGN(cnt, step);
+	unsigned long headroom = (zidx == ZONE_DMA32) ? (SZ_256M >> PAGE_SHIFT) : (SZ_128M >> PAGE_SHIFT);
+	unsigned long z_end, start_pfn;
+
+	if (!zone || !populated_zone(zone) || zone->spanned_pages < alloc_cnt)
+		return NULL;
+	if (zone_managed_pages(zone) < alloc_cnt + headroom)
+		return NULL;
+
+	start_pfn = max_t(unsigned long, ALIGN(zone->zone_start_pfn, step), step);
+	z_end = zone_end_pfn(zone);
+	while (start_pfn + alloc_cnt <= z_end) {
+		unsigned long p, bad = 0;
+		bool ok = true;
+
+		cond_resched();
+		for (p = start_pfn; p < start_pfn + alloc_cnt; p++) {
+			struct page *pg = pfn_to_online_page(p);
+
+			if (!pg || page_zone(pg) != zone || PageReserved(pg) || PageSlab(pg)) {
+				ok = false;
+				bad = p;
+				break;
+			}
+			if (!PageBuddy(pg) && page_count(pg) != 0 && !PageLRU(pg)) {
+				ok = false;
+				bad = p;
+				break;
+			}
+		}
+		if (!ok) {
+			unsigned long next = ALIGN(bad + 1, step);
+
+			start_pfn = (next > start_pfn) ? next : (start_pfn + step);
+			continue;
+		}
+		if (fki_try_alloc_contig_range(start_pfn, start_pfn + alloc_cnt, gfp) == 0) {
+			if (alloc_cnt > cnt)
+				free_contig_range(start_pfn + cnt, alloc_cnt - cnt);
+			return pfn_to_page(start_pfn);
+		}
+		start_pfn += step;
+	}
+	return NULL;
+}
+
+static struct page *fki_alloc_contig_scan_node(int nid, unsigned long cnt,
+					       unsigned long step, gfp_t gfp)
+{
+	struct pglist_data *pgdat;
+	int zidx;
+
+	if (nid < 0 || !node_online(nid))
+		return NULL;
+	pgdat = NODE_DATA(nid);
+	if (!pgdat)
+		return NULL;
+	for (zidx = MAX_NR_ZONES - 1; zidx >= 0; zidx--) {
+		struct page *pg;
+
+#ifdef CONFIG_ZONE_DEVICE
+		if (zidx == ZONE_DEVICE)
+			continue;
+#endif
+#ifdef CONFIG_ZONE_DMA
+		if (zidx == ZONE_DMA)
+			continue;
+#endif
+		pg = fki_alloc_contig_zone(&pgdat->node_zones[zidx], zidx, cnt, step, gfp);
+		if (pg)
+			return pg;
+	}
+	return NULL;
+}
+
+static struct page *fki_alloc_contig_scan_nodes(unsigned long cnt, gfp_t gfp)
+{
+	const unsigned long step = max_t(unsigned long, MAX_ORDER_NR_PAGES, SZ_2M >> PAGE_SHIFT);
+	int cur = numa_node_id();
+	int nid;
+	struct page *pg;
+
+	pg = fki_alloc_contig_scan_node(cur, cnt, step, gfp);
+	if (pg)
+		return pg;
+	for_each_online_node(nid) {
+		if (nid == cur)
+			continue;
+		pg = fki_alloc_contig_scan_node(nid, cnt, step, gfp);
+		if (pg)
+			return pg;
+	}
+	return NULL;
+}
+
 static struct page *fki_alloc_contig_2m(unsigned long cnt)
 {
 	const unsigned long align_pages = SZ_2M >> PAGE_SHIFT;
@@ -445,7 +558,7 @@ static struct page *fki_alloc_contig_2m(unsigned long cnt)
 	/* Defensive over-allocation path if pageblock alignment is < 2 MiB. */
 	pg = fki_alloc_contig_nodes(cnt + align_pages, gfp);
 	if (!pg)
-		return NULL;
+		return fki_alloc_contig_scan_nodes(cnt, gfp);
 	pfn = page_to_pfn(pg);
 	aligned_pfn = ALIGN(pfn, align_pages);
 	head = aligned_pfn - pfn;
@@ -548,7 +661,8 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	r->pa = page_to_phys(pg);
 	r->size = cnt << PAGE_SHIFT;
 	r->handle = pg;
-	fki_contig_note(r->va, r->size, virt_addr_valid(r->va));
+	if (r->size >= SZ_2M)
+		fki_contig_note(r->va, r->size, virt_addr_valid(r->va));
 	return 0;
 }
 EXPORT_SYMBOL(fki_contig_alloc);
@@ -632,6 +746,29 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 
 	local_save_flags(flags);
 	fki_x86_disarm_user_env(cpu);
+#ifdef X86_FEATURE_IBT
+	if (fki_x86_ibt_active)
+		wrmsrl(MSR_IA32_S_CET, fki_x86_linux_s_cet);
+#endif
+	asm volatile("movq %%rsp, %0" : "=r"(sp));
+	if (object_is_on_stack((void *)sp))
+		fn(arg);
+	else
+		fki_run_on_stack(fn, arg, (char *)fki_alt_stack[cpu] + (2 * THREAD_SIZE));
+	local_irq_restore(flags);
+#ifdef X86_FEATURE_IBT
+	if (fki_x86_ibt_active && irqs_disabled_flags(flags))
+		wrmsrl(MSR_IA32_S_CET, fki_x86_linux_s_cet & ~CET_ENDBR_EN);
+#endif
+}
+
+void fki_wake_host(void (*fn)(void *), void *arg)
+{
+	unsigned long flags;
+	unsigned long sp;
+	int cpu = smp_processor_id();
+
+	local_save_flags(flags);
 #ifdef X86_FEATURE_IBT
 	if (fki_x86_ibt_active)
 		wrmsrl(MSR_IA32_S_CET, fki_x86_linux_s_cet);
@@ -928,6 +1065,7 @@ EXPORT_SYMBOL(fki_x86_run_user);
 
 extern void fki_x86_kern_pf_entry(void);
 extern void fki_x86_kern_gp_entry(void);
+extern void fki_x86_kern_nmi_entry(void);
 extern char fki_x86_kern_other_stubs[];
 
 static gate_desc fki_x86_kern_idt[256] __page_aligned_bss;
@@ -980,6 +1118,7 @@ void fki_x86_kern_trap_set(unsigned long pf_fn, unsigned long gp_fn)
 		}
 		fki_x86_set_gate(fki_x86_kern_idt, 13, (unsigned long)fki_x86_kern_gp_entry);
 	}
+	fki_x86_set_gate(fki_x86_kern_idt, 2, (unsigned long)fki_x86_kern_nmi_entry);
 	if (pf_fn)
 		fki_x86_set_gate(fki_x86_kern_idt, 14, (unsigned long)fki_x86_kern_pf_entry);
 	fki_x86_kern_idtr.size = sizeof(fki_x86_kern_idt) - 1;

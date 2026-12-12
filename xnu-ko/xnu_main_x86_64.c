@@ -211,8 +211,16 @@ static u64_t diag_macho_va;
 #define XNU_X86_VA_HI     0xffffffef00000000ULL
 #define XNU_X86_PDPT_LAST 443
 
+static int has_rdpid;
+
 static inline unsigned this_slot(void)
 {
+	if (__builtin_expect(has_rdpid, 1)) {
+		unsigned long aux64;
+
+		__asm__ volatile (".byte 0xf3, 0x0f, 0xc7, 0xf8" : "=a"(aux64));
+		return (unsigned)aux64 & (LINUX64_CPU_SLOTS - 1);
+	}
 	unsigned int aux;
 
 	__asm__ volatile ("rdtscp" : "=c"(aux) :: "rax", "rdx");
@@ -632,9 +640,9 @@ static char *put_dec(char *p, char *end, unsigned long v)
 static int perf_fn(void *arg)
 {
 	u64_t last_t = 0;
-	unsigned long last_ticks[ACCT_N];
-	unsigned long last_calls[ACCT_N];
-	unsigned long last_bus[ACCT_BUS_OPS];
+	static unsigned long last_ticks[ACCT_N];
+	static unsigned long last_calls[ACCT_N];
+	static unsigned long last_bus[ACCT_BUS_OPS];
 
 	(void)arg;
 	x_zero(last_ticks, sizeof(last_ticks));
@@ -2125,6 +2133,21 @@ static int run_m2_boot(void)
 		*(volatile unsigned long *)s_pbase = (unsigned long)img.region.pa;
 		*(volatile unsigned long *)s_msize = (unsigned long)img.region.size;
 	}
+	{
+		u64_t s_hpbase = macho_sym(&img, "_linux64_host_physmap_base");
+		if (s_hpbase) {
+			if (xnu_pmem_on) {
+				void *va0 = fki_pmem_kva(&xnu_pmem, 0);
+				if (va0 && xnu_pmem.g2h_pfn && xnu_pmem.g2h_pfn[0]) {
+					unsigned long pa0 = (unsigned long)xnu_pmem.g2h_pfn[0] << 12;
+					if ((unsigned long)va0 > pa0)
+						*(volatile unsigned long *)s_hpbase = (unsigned long)va0 - pa0;
+				}
+			} else if (pdpage.va && (unsigned long)pdpage.va > (unsigned long)pdpage.pa) {
+				*(volatile unsigned long *)s_hpbase = (unsigned long)pdpage.va - (unsigned long)pdpage.pa;
+			}
+		}
+	}
 
 	u64_t s_cslots = macho_sym(&img, "_linux64_cpu_slots");
 	if (s_cslots) {
@@ -2412,6 +2435,18 @@ static int __init xnu_init(void)
 
 	if (fki_version() != FKI_VERSION)
 		return -22;
+	{
+		unsigned int max_leaf = 0, ebx = 0, ecx = 0, edx = 0;
+
+		__asm__ volatile ("cpuid" : "=a"(max_leaf), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+		if (max_leaf >= 7) {
+			unsigned int eax7 = 7;
+
+			__asm__ volatile ("cpuid" : "=a"(eax7), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(eax7), "c"(0));
+			if (ecx & (1U << 22))
+				has_rdpid = 1;
+		}
+	}
 	err = setup_boot_world();
 	if (err)
 		return err;

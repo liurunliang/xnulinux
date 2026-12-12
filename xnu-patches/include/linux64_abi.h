@@ -95,6 +95,27 @@ enum linux64_call {
 #define LINUX64_EL0_CAP_EXEC_ONLY (1U << 0)	/* host supports execute-only (--x) user mappings */
 #define LINUX64_EL0_CAP_XO_COMPAT (1U << 1)	/* opt-in: relax --x to r-x when host lacks EXEC_ONLY */
 
+/*
+ * Hosted x86_64 external host physical address tags (bits 41..42, ppnum_t bits 29..30):
+ * XNU's managed DRAM uses guest-relative GPAs [0, linux64_mem_size), which pa_to_pte()
+ * offsets by linux64_phys_base. Host physical pages outside XNU's carve-out (Linux SHM/GEM
+ * pages mapped by XnuDrm, or host MMIO windows mapped by XnuSmcNub) carry
+ * LINUX64_X86_HOST_PA_TAG (plus LINUX64_X86_HOST_PA_UC for uncached MMIO):
+ *   - Survives 32-bit ppnum_t (atop_64 / ptoa_64) losslessly for any host PA < 2 TiB.
+ *   - Keeps signed ppn_to_pai(pn) positive (0x40000000 .. 0x7fffffff), strictly above
+ *     last_managed_page and away from vm_page_guard_addr / vm_page_fictitious_addr.
+ *   - Emits the raw host PA in pa_to_pte(), restores the tag(s) in pte_to_pa(), selects
+ *     WB vs UC default cache attributes in pmap_get_cache_attributes(), and resolves
+ *     WB host DRAM via linux64_host_physmap_base in PHYSMAP_PTOV().
+ */
+#define LINUX64_X86_HOST_PA_UC    (1ULL << 41)
+#define LINUX64_X86_HOST_PA_TAG   (1ULL << 42)
+#define LINUX64_X86_HOST_PA_MASK  (LINUX64_X86_HOST_PA_TAG | LINUX64_X86_HOST_PA_UC)
+#define LINUX64_X86_HOST_PA_LIMIT LINUX64_X86_HOST_PA_UC
+#define LINUX64_X86_HOST_PPN_UC   ((unsigned int)(LINUX64_X86_HOST_PA_UC >> 12))
+#define LINUX64_X86_HOST_PPN_TAG  ((unsigned int)(LINUX64_X86_HOST_PA_TAG >> 12))
+#define LINUX64_X86_HOST_PPN_MASK (LINUX64_X86_HOST_PPN_TAG | LINUX64_X86_HOST_PPN_UC)
+
 #if defined(__x86_64__)
 #define LINUX64_X86_HOST_PA_BITS    41U
 #define LINUX64_X86_H2G_L2_SHIFT    10U

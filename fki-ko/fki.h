@@ -534,7 +534,7 @@ enum fki_bus_op_code {
 	FKI_BUS_OP_EXTDISK_DISCARD = 10, /* unit = slot, arg0 = off, arg1 = len; ret = 0 or -errno */
 	FKI_BUS_OP_SHM_NOTIFY      = 11, /* unit = shm_slot, arg0, arg1; ret = 0 or -errno */
 	FKI_BUS_OP_DISPLAY_GET     = 12, /* unit = 0..3, buf = fki_bus_display, len = sizeof; ret = 0 or -errno */
-	FKI_BUS_OP_DISPLAY_PRESENT = 13, /* unit = 0..3, arg0 = (w<<32)|h, arg1 = ((u64)surf_id<<32)|stride; ret = 1(dmabuf)/0(shm)/-errno */
+	FKI_BUS_OP_DISPLAY_PRESENT = 13, /* unit = 0..3, arg0 = (w<<32)|h, arg1 = ((u64)surf_id<<32)|stride, len = guest write_seq (0 if untracked); ret = 1(dmabuf)/0(shm)/-errno */
 	FKI_BUS_OP_SHM_REGISTER    = 14, /* handled by xnu.ko: unit = FB1..3, arg0 = gpa, arg1 = size, buf = u64 meta[2] */
 	FKI_BUS_OP_SHM_UNREGISTER  = 15, /* handled by xnu.ko: unit = FB1..3 */
 	FKI_BUS_OP_TELEM_READ      = 16, /* buf = fki_bus_telemetry, len = sizeof; ret = 0 or -errno */

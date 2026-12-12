@@ -325,7 +325,24 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
  
  unsigned int    vm_page_local_q_soft_limit = 250;
  unsigned int    vm_page_local_q_hard_limit = 500;
-@@ -2711,7 +2719,7 @@
+@@ -2375,6 +2383,16 @@
+ 	 * vm_page_release_startup().
+ 	 */
+ 	vm_page_wire_count -= pmap_tag_storage_in_range_count();
++#endif
++#if defined(__x86_64__)
++	/*
++	 * Discount unbacked balloon pages kept off the free list during
++	 * pmap_startup(); otherwise they inflate vm_page_wire_count above
++	 * vm_global_user_wire_limit and break mlock() for userspace.
++	 */
++	if (linux64_balloon_pages <= vm_page_wire_count) {
++		vm_page_wire_count -= (unsigned int)linux64_balloon_pages;
++	}
+ #endif
+ 	vm_page_wire_count_initial = vm_page_wire_count;
+ 
+@@ -2711,7 +2729,7 @@
  		delay_above_gb = DEFAULT_DELAY_ABOVE_PHYS_GB;
  	}
  
@@ -334,7 +351,7 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
  		delay_above_pnum = PPNUM_MAX;
  	} else {
  		delay_above_pnum = delay_above_gb * (1024 * 1024 * 1024 / PAGE_SIZE);
-@@ -2767,23 +2775,37 @@
+@@ -2767,23 +2785,37 @@
  		}
  #endif /* !XNU_VM_HAS_LINEAR_PAGES_ARRAY */
  
@@ -378,7 +395,7 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
  			}
  		}
  	}
-@@ -5226,6 +5248,14 @@
+@@ -5226,6 +5258,14 @@
  
  	vm_free_page_unlock();
  
@@ -393,7 +410,7 @@ diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
  	VM_CHECK_MEMORYSTATUS;
  
  	if (list.vmpl_head) {
-@@ -12113,3 +12143,133 @@
+@@ -12113,3 +12153,133 @@
   */
  uint64_t ecc_panic_physical_address = 0;
  
