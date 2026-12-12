@@ -34,6 +34,9 @@ typedef void (*linux64_event_handler_t)(unsigned int events, void *arg);
 long linux64_hostcall(const void *req, unsigned long len, void *reply, unsigned long max);
 long linux64_bus_op(struct linux64_bus_req *q);
 int linux64_event_register(unsigned int bit, linux64_event_handler_t handler, void *arg);
+#if defined(__x86_64__)
+extern unsigned long linux64_hook;
+#endif
 }
 
 static IOLock *gCallLock;	// one host call at a time (the bounce buffers are shared)
@@ -232,8 +235,33 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 		return kIOReturnNoMemory;
 	}
 	const xnudrm_range *rg = (const xnudrm_range *)(gOut + sizeof(xnudrm_hdr));
-	for (uint32_t i = 0; i < nr; i++) ranges[i] = (IOAddressRange){ rg[i].pa, rg[i].len };
+	bool badRange = false;
+	for (uint32_t i = 0; i < nr; i++) {
+		uint64_t pa = rg[i].pa, len = rg[i].len;
+		if (pa == 0 || len == 0 || ((pa | len) & 0xfffULL) != 0 || pa + len < pa) {
+			badRange = true;
+			break;
+		}
+#if defined(__x86_64__)
+		if (linux64_hook) {
+			if (pa + len > LINUX64_X86_HOST_PA_LIMIT ||
+			    linux64_x86_is_guest_hpa_range(pa, len)) {
+				badRange = true;
+				break;
+			}
+			pa |= LINUX64_X86_HOST_PA_TAG;
+		}
+#endif
+		ranges[i] = (IOAddressRange){ pa, len };
+	}
 	IOLockUnlock(gCallLock);
+	if (badRange) {
+		IOFreeData(ranges, nr * sizeof(IOAddressRange));
+		xnudrm_hdr ur;
+		simple(XNUDRM_UNMAP, id, 0, &ur);
+		IOLog("XnuDrm: rejected invalid host physical range for handle %llu\n", handle);
+		return kIOReturnBadArgument;
+	}
 
 	// Linux's pages, outside of XNU's own memory: normal cacheable memory, as Linux maps them (the host keeps blob memory
 	// coherent with the GPU)

@@ -15,11 +15,13 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -43,7 +45,14 @@ extern Xm2vDmaBuf *xm2v_host_dmabuf_new(Xm2vDevice *dev, uint32_t width, uint32_
                                         uint32_t bytes_per_row, Xm2vDmaBufInfo *out_info);
 extern bool xm2v_host_dmabuf_blit_texture(Xm2vDmaBuf *db, const Xm2vTexture *tex,
                                           uint32_t width, uint32_t height);
+extern bool xm2v_host_dmabuf_blit_sync(const Xm2vQueue *queue, Xm2vDmaBuf *db,
+                                       const Xm2vTexture *tex, uint32_t width, uint32_t height,
+                                       int *out_fence_fd, bool *out_host_waited);
 extern void xm2v_host_dmabuf_release(Xm2vDmaBuf *db);
+extern bool xm2v_host_dump_work_counts(const Xm2vDevice *dev, const char *path);
+
+static volatile sig_atomic_t g_dump_work_counts = 0;
+static void on_sigusr1(int sig) { (void)sig; g_dump_work_counts = 1; }
 
 /* ---- Shared process-wide state ---- */
 static const char *loader, *icd, *cache = "/tmp/m2v-cache";
@@ -58,17 +67,18 @@ static const uint8_t sv_zero[4096];
 
 /* ---- Per-connection state ---- */
 #define SV_DMABUF_SLOTS 16
-#define SV_DMABUF_PAIR  2
+#define SV_DMABUF_RING  3
 struct sv_dmabuf_slot {
     uint32_t surface_id;
-    uint32_t generation[SV_DMABUF_PAIR];
+    uint32_t generation[SV_DMABUF_RING];
     uint32_t width;
     uint32_t height;
     uint32_t stride;
     uint32_t drm_format;
     uint32_t last_idx;
     uint64_t last_used;
-    Xm2vDmaBuf *db[SV_DMABUF_PAIR];
+    Xm2vDmaBuf *db[SV_DMABUF_RING];
+    bool busy[SV_DMABUF_RING];
 };
 
 struct sbuf { Xm2vBuffer *buf; uint8_t *mem; uint64_t len, opts, *hash, shm_handle; int refs; bool released, shared; };	// what the client has of a buffer
@@ -200,6 +210,10 @@ struct sv_conn {
 
     void **obj;
     uint8_t *obj_kind;
+    uint64_t *obj_cb;
+    uint64_t *cb_queue;
+    uint8_t *cb_failed;
+    char **cb_err;
     struct sbuf **sbufs;
     struct sarg *sargs;
     struct sv_iosurf_entry **iosurf_refs;
@@ -292,7 +306,10 @@ static uint64_t dmabuf_now_ns(void) {
 }
 
 static bool dmabuf_slot_used(const struct sv_dmabuf_slot *sl) {
-    return sl->db[0] != 0 || sl->db[1] != 0;
+    for (int j = 0; j < SV_DMABUF_RING; j++) {
+        if (sl->db[j]) return true;
+    }
+    return false;
 }
 
 static uint32_t mtl_fmt_to_drm(uint64_t fmt) {
@@ -306,10 +323,24 @@ static uint32_t mtl_fmt_to_drm(uint64_t fmt) {
 
 static void dmabuf_drop_all_local(void) {
     for (int i = 0; i < SV_DMABUF_SLOTS; i++) {
-        for (int j = 0; j < SV_DMABUF_PAIR; j++) {
+        for (int j = 0; j < SV_DMABUF_RING; j++) {
             if (C->dmabuf_slots[i].db[j]) xm2v_host_dmabuf_release(C->dmabuf_slots[i].db[j]);
         }
         memset(&C->dmabuf_slots[i], 0, sizeof C->dmabuf_slots[i]);
+    }
+}
+
+static void dmabuf_handle_event(const struct xm2v_dmabuf_event *ev) {
+    if (ev->magic != XM2V_DMABUF_EV_MAGIC || ev->op != XM2V_DMABUF_OP_RELEASED) return;
+    for (int i = 0; i < SV_DMABUF_SLOTS; i++) {
+        struct sv_dmabuf_slot *sl = &C->dmabuf_slots[i];
+        if (!dmabuf_slot_used(sl) || sl->surface_id != ev->surface_id) continue;
+        for (int j = 0; j < SV_DMABUF_RING; j++) {
+            if (sl->db[j] && sl->generation[j] == ev->generation) {
+                sl->busy[j] = false;
+                return;
+            }
+        }
     }
 }
 
@@ -336,8 +367,53 @@ static int dmabuf_ensure_sock(void) {
     return C->dmabuf_sock;
 }
 
-/* Returns 0 on success, negative errno from peer, or -EPIPE on socket disconnect. */
-static int dmabuf_rpc(const struct xm2v_dmabuf_msg *msg, int send_fd, struct xm2v_dmabuf_reply *out_rep) {
+/* Drain pending async OP_RELEASED events from xnud.
+ * When block=true, waits up to timeout_ms for at least one packet.
+ * Returns >= 0 (number of events drained), -ETIMEDOUT, or -EPIPE on disconnect. */
+static int dmabuf_drain_events(bool block, int timeout_ms) {
+    if (C->dmabuf_sock < 0) return -ENOTCONN;
+    int got = 0;
+    for (;;) {
+        if (block && got == 0) {
+            struct pollfd pfd = { .fd = C->dmabuf_sock, .events = POLLIN };
+            int pr;
+            do { pr = poll(&pfd, 1, timeout_ms); } while (pr < 0 && errno == EINTR);
+            if (pr == 0) return -ETIMEDOUT;
+            if (pr < 0) {
+                close(C->dmabuf_sock); C->dmabuf_sock = -1;
+                C->dmabuf_retry_after_ns = 0;
+                dmabuf_drop_all_local();
+                return -EPIPE;
+            }
+        }
+        union {
+            struct xm2v_dmabuf_reply rep;
+            struct xm2v_dmabuf_event ev;
+        } pkt;
+        memset(&pkt, 0, sizeof pkt);
+        ssize_t r;
+        do { r = recv(C->dmabuf_sock, &pkt, sizeof pkt, MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
+        if (r < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return got;
+            close(C->dmabuf_sock); C->dmabuf_sock = -1;
+            C->dmabuf_retry_after_ns = 0;
+            dmabuf_drop_all_local();
+            return -EPIPE;
+        }
+        if (r == 0) {
+            close(C->dmabuf_sock); C->dmabuf_sock = -1;
+            C->dmabuf_retry_after_ns = 0;
+            dmabuf_drop_all_local();
+            return -EPIPE;
+        }
+        if ((size_t)r == sizeof pkt.ev && pkt.ev.magic == XM2V_DMABUF_EV_MAGIC) {
+            dmabuf_handle_event(&pkt.ev);
+            got++;
+        }
+    }
+}
+
+static int dmabuf_send_msg(const struct xm2v_dmabuf_msg *msg, int send_fd) {
     int s = dmabuf_ensure_sock();
     if (s < 0) return -ENOTCONN;
     struct iovec iov = { .iov_base = (void *)msg, .iov_len = sizeof *msg };
@@ -366,17 +442,38 @@ static int dmabuf_rpc(const struct xm2v_dmabuf_msg *msg, int send_fd, struct xm2
         C->dmabuf_retry_after_ns = 0; /* allow immediate reconnect after VT resume */
         return -EPIPE;
     }
-    struct xm2v_dmabuf_reply rep;
-    memset(&rep, 0, sizeof rep);
-    ssize_t r;
-    do { r = recv(s, &rep, sizeof rep, 0); } while (r < 0 && errno == EINTR);
-    if (r != (ssize_t)sizeof rep || rep.magic != XM2V_DMABUF_MAGIC) {
-        close(C->dmabuf_sock); C->dmabuf_sock = -1;
-        C->dmabuf_retry_after_ns = 0;
-        return -EPIPE;
+    return 0;
+}
+
+/* Request-reply RPC (REGISTER / UNREGISTER); consumes any interleaved OP_RELEASED events. */
+static int dmabuf_rpc(const struct xm2v_dmabuf_msg *msg, int send_fd, struct xm2v_dmabuf_reply *out_rep) {
+    int src = dmabuf_send_msg(msg, send_fd);
+    if (src != 0) return src;
+    for (;;) {
+        union {
+            struct xm2v_dmabuf_reply rep;
+            struct xm2v_dmabuf_event ev;
+        } pkt;
+        memset(&pkt, 0, sizeof pkt);
+        ssize_t r;
+        do { r = recv(C->dmabuf_sock, &pkt, sizeof pkt, 0); } while (r < 0 && errno == EINTR);
+        if (r != (ssize_t)sizeof pkt) {
+            close(C->dmabuf_sock); C->dmabuf_sock = -1;
+            C->dmabuf_retry_after_ns = 0;
+            return -EPIPE;
+        }
+        if (pkt.ev.magic == XM2V_DMABUF_EV_MAGIC) {
+            dmabuf_handle_event(&pkt.ev);
+            continue;
+        }
+        if (pkt.rep.magic != XM2V_DMABUF_MAGIC) {
+            close(C->dmabuf_sock); C->dmabuf_sock = -1;
+            C->dmabuf_retry_after_ns = 0;
+            return -EPIPE;
+        }
+        if (out_rep) *out_rep = pkt.rep;
+        return pkt.rep.status;
     }
-    if (out_rep) *out_rep = rep;
-    return rep.status;
 }
 
 static void dmabuf_drop_slot(struct sv_dmabuf_slot *sl) {
@@ -388,10 +485,10 @@ static void dmabuf_drop_slot(struct sv_dmabuf_slot *sl) {
         msg.version = XM2V_DMABUF_VERSION;
         msg.op = XM2V_DMABUF_OP_UNREGISTER;
         msg.surface_id = sl->surface_id;
-        msg.generation = 0; /* unregister all ping-pong buffers for this surface */
+        msg.generation = 0; /* unregister all ring buffers for this surface */
         (void)dmabuf_rpc(&msg, -1, 0);
     }
-    for (int j = 0; j < SV_DMABUF_PAIR; j++) {
+    for (int j = 0; j < SV_DMABUF_RING; j++) {
         if (sl->db[j]) xm2v_host_dmabuf_release(sl->db[j]);
     }
     memset(sl, 0, sizeof *sl);
@@ -446,102 +543,132 @@ static bool dmabuf_alloc_member(Xm2vDevice *dev, struct sv_dmabuf_slot *slot, in
     slot->drm_format = drm_fmt;
     slot->generation[idx] = gen;
     slot->db[idx] = db;
+    slot->busy[idx] = false;
     return true;
 }
 
 static void sv_fail(uint32_t op);
-static bool dmabuf_present_surface(Xm2vDevice *dev, const Xm2vTexture *tex,
-                                   uint32_t sid, uint32_t w, uint32_t h, uint64_t fmt) {
+static bool dmabuf_present_surface_sync(Xm2vDevice *dev, const Xm2vQueue *q, const Xm2vTexture *tex,
+                                        uint32_t sid, uint32_t w, uint32_t h, uint64_t fmt,
+                                        uint64_t write_seq) {
     uint32_t drm_fmt = mtl_fmt_to_drm(fmt);
     if (!dev || !tex || !sid || !w || !h || !drm_fmt) return false;
-    if (dmabuf_ensure_sock() < 0) return false;
 
-    /* Query DRM busy generations first; also detects VT suspend/resume disconnect cleanly. */
-    struct xm2v_dmabuf_msg qmsg;
-    memset(&qmsg, 0, sizeof qmsg);
-    qmsg.magic = XM2V_DMABUF_MAGIC;
-    qmsg.version = XM2V_DMABUF_VERSION;
-    qmsg.op = XM2V_DMABUF_OP_ACQUIRE;
-    qmsg.surface_id = sid;
-    struct xm2v_dmabuf_reply qrep;
-    memset(&qrep, 0, sizeof qrep);
-    int qrc = dmabuf_rpc(&qmsg, -1, &qrep);
-    if (qrc == -EPIPE) {
-        /* xnud released all DMA-BUFs (e.g. VT switch) and closed the socket: reset & reconnect once. */
-        dmabuf_drop_all_local();
+    for (int attempt = 0; attempt < 2; attempt++) {
         if (dmabuf_ensure_sock() < 0) return false;
-        qrc = dmabuf_rpc(&qmsg, -1, &qrep);
-    }
-    if (qrc != 0) return false;
-
-    struct sv_dmabuf_slot *slot = 0, *free_sl = 0, *lru_sl = &C->dmabuf_slots[0];
-    for (int i = 0; i < SV_DMABUF_SLOTS; i++) {
-        if (dmabuf_slot_used(&C->dmabuf_slots[i]) && C->dmabuf_slots[i].surface_id == sid) {
-            slot = &C->dmabuf_slots[i];
-            break;
+        int drc = dmabuf_drain_events(false, 0);
+        if (drc == -EPIPE) {
+            /* xnud closed socket (e.g. VT switch): drop stale BOs and reconnect once. */
+            continue;
         }
-        if (!dmabuf_slot_used(&C->dmabuf_slots[i]) && !free_sl) free_sl = &C->dmabuf_slots[i];
-        if (C->dmabuf_slots[i].last_used < lru_sl->last_used) lru_sl = &C->dmabuf_slots[i];
-    }
-    if (slot && (slot->width != w || slot->height != h || slot->drm_format != drm_fmt)) {
-        dmabuf_drop_slot(slot);
-        free_sl = slot;
-        slot = 0;
-    }
-    if (!slot) {
-        slot = free_sl ? free_sl : lru_sl;
-        if (dmabuf_slot_used(slot)) dmabuf_drop_slot(slot);
-        if (!dmabuf_alloc_member(dev, slot, 0, sid, w, h, drm_fmt, false)) return false;
-    }
 
-    /* Choose an idle ping-pong buffer (neither actively scanning nor pending flip). */
-    int idx = -1;
-    int pref = (int)(slot->last_idx % SV_DMABUF_PAIR);
-    for (int k = 0; k < SV_DMABUF_PAIR; k++) {
-        int i = (pref + k) % SV_DMABUF_PAIR;
-        if (slot->db[i] &&
-            slot->generation[i] != qrep.active_gen &&
-            slot->generation[i] != qrep.pending_gen) {
-            idx = i;
-            break;
+        struct sv_dmabuf_slot *slot = 0, *free_sl = 0, *lru_sl = &C->dmabuf_slots[0];
+        for (int i = 0; i < SV_DMABUF_SLOTS; i++) {
+            if (dmabuf_slot_used(&C->dmabuf_slots[i]) && C->dmabuf_slots[i].surface_id == sid) {
+                slot = &C->dmabuf_slots[i];
+                break;
+            }
+            if (!dmabuf_slot_used(&C->dmabuf_slots[i]) && !free_sl) free_sl = &C->dmabuf_slots[i];
+            if (C->dmabuf_slots[i].last_used < lru_sl->last_used) lru_sl = &C->dmabuf_slots[i];
         }
-    }
-    if (idx < 0) {
-        /* Current buffer is busy on DRM scanout/flip: lazily allocate its ping-pong sibling. */
-        for (int i = 0; i < SV_DMABUF_PAIR; i++) {
-            if (!slot->db[i]) {
-                if (!dmabuf_alloc_member(dev, slot, i, sid, w, h, drm_fmt, true)) return false;
+        if (slot && (slot->width != w || slot->height != h || slot->drm_format != drm_fmt)) {
+            dmabuf_drop_slot(slot);
+            free_sl = slot;
+            slot = 0;
+        }
+        if (!slot) {
+            slot = free_sl ? free_sl : lru_sl;
+            if (dmabuf_slot_used(slot)) dmabuf_drop_slot(slot);
+            if (!dmabuf_alloc_member(dev, slot, 0, sid, w, h, drm_fmt, false)) {
+                if (C->dmabuf_sock < 0) continue;
+                return false;
+            }
+        }
+
+        /* Pick a free BO from the 3-BO ring, lazily allocating up to SV_DMABUF_RING, or wait for OP_RELEASED. */
+        int idx = -1;
+        int pref = (int)((slot->last_idx + 1U) % SV_DMABUF_RING);
+        for (int k = 0; k < SV_DMABUF_RING; k++) {
+            int i = (pref + k) % SV_DMABUF_RING;
+            if (slot->db[i] && !slot->busy[i]) {
                 idx = i;
                 break;
             }
         }
-    }
-    if (idx < 0) {
-        /* Both buffers busy (e.g. multi-output scanning two different gens): prefer non-active one. */
-        idx = (slot->generation[0] != qrep.active_gen) ? 0 : 1;
-    }
+        if (idx < 0) {
+            for (int i = 0; i < SV_DMABUF_RING; i++) {
+                if (!slot->db[i]) {
+                    if (!dmabuf_alloc_member(dev, slot, i, sid, w, h, drm_fmt, true)) {
+                        if (C->dmabuf_sock < 0) break;
+                        return false;
+                    }
+                    idx = i;
+                    break;
+                }
+            }
+            if (C->dmabuf_sock < 0) continue;
+        }
+        if (idx < 0) {
+            /* All 3 BOs are busy in xnud: apply deterministic backpressure until OP_RELEASED arrives. */
+            uint64_t deadline = dmabuf_now_ns() + 500000000ULL;
+            while (idx < 0) {
+                uint64_t now = dmabuf_now_ns();
+                if (now >= deadline) {
+                    fprintf(stderr, "[c%llu] dmabuf backpressure timed out waiting for OP_RELEASED (surf=0x%x)\n",
+                            (unsigned long long)C->id, sid);
+                    return false;
+                }
+                int rem_ms = (int)((deadline - now) / 1000000ULL);
+                if (rem_ms < 1) rem_ms = 1;
+                int wrc = dmabuf_drain_events(true, rem_ms);
+                if (wrc == -EPIPE) break;
+                if (wrc == -ETIMEDOUT) continue;
+                for (int i = 0; i < SV_DMABUF_RING; i++) {
+                    if (slot->db[i] && !slot->busy[i]) {
+                        idx = i;
+                        break;
+                    }
+                }
+            }
+            if (C->dmabuf_sock < 0) continue;
+            if (idx < 0) return false;
+        }
 
-    slot->last_idx = (uint32_t)idx;
-    slot->last_used = ++C->dmabuf_clock;
-    if (!xm2v_host_dmabuf_blit_texture(slot->db[idx], tex, w, h)) {
-        sv_fail(OP_xm2v_dmabuf_present);
+        int fence_fd = -1;
+        bool host_waited = false;
+        if (!xm2v_host_dmabuf_blit_sync(q, slot->db[idx], tex, w, h, &fence_fd, &host_waited)) {
+            if (fence_fd >= 0) close(fence_fd);
+            sv_fail(OP_xm2v_dmabuf_present);
+            return false;
+        }
+
+        struct xm2v_dmabuf_msg pmsg;
+        memset(&pmsg, 0, sizeof pmsg);
+        pmsg.magic = XM2V_DMABUF_MAGIC;
+        pmsg.version = XM2V_DMABUF_VERSION;
+        pmsg.op = XM2V_DMABUF_OP_PRESENT;
+        pmsg.surface_id = sid;
+        pmsg.generation = slot->generation[idx];
+        pmsg.width = w;
+        pmsg.height = h;
+        pmsg.flags = (fence_fd >= 0 ? XM2V_DMABUF_FLAG_HAS_FENCE : 0U) |
+                     (host_waited ? XM2V_DMABUF_FLAG_HOST_WAITED : 0U);
+        pmsg.write_seq = write_seq;
+        int prc = dmabuf_send_msg(&pmsg, fence_fd);
+        if (fence_fd >= 0) close(fence_fd);
+        if (prc == -EPIPE) {
+            dmabuf_drop_all_local();
+            continue;
+        }
+        if (prc == 0) {
+            slot->busy[idx] = true;
+            slot->last_idx = (uint32_t)idx;
+            slot->last_used = ++C->dmabuf_clock;
+            return true;
+        }
         return false;
     }
-
-    /* Publish completed generation to xnud so the next flip uses this exact BO. */
-    struct xm2v_dmabuf_msg pmsg;
-    memset(&pmsg, 0, sizeof pmsg);
-    pmsg.magic = XM2V_DMABUF_MAGIC;
-    pmsg.version = XM2V_DMABUF_VERSION;
-    pmsg.op = XM2V_DMABUF_OP_PRESENT;
-    pmsg.surface_id = sid;
-    pmsg.generation = slot->generation[idx];
-    int prc = dmabuf_rpc(&pmsg, -1, 0);
-    if (prc == -EPIPE) {
-        dmabuf_drop_all_local();
-        return false;
-    }
-    return prc == 0;
+    return false;
 }
 
 /* ---- Zero-copy shared memfd buffers ($XNUD_SHM_SOCK -> xnud -> XnuDrm) ---- */
@@ -557,10 +684,13 @@ static uint64_t shm_alloc_handle(void) {
 }
 
 static void shm_buf_dealloc(void *ptr, uint64_t length, void *ctx) {
-    (void)ctx;
-    uint64_t mem_len = (length + 4095ULL) & ~4095ULL;
+    uint64_t mem_len = ctx ? (uint64_t)(uintptr_t)ctx : ((length + 4095ULL) & ~4095ULL);
     if (ptr && mem_len) munmap(ptr, (size_t)mem_len);
 }
+
+extern Xm2vBuffer *xm2v_buffer_new_shared_memfd(Xm2vDevice *dev, void *ptr, uint64_t length,
+                                                uint64_t opts, int memfd, uint64_t memfd_len,
+                                                Xm2vDeallocatorFn fn, void *ctx);
 
 static int shm_ensure_sock_locked(void) {
     if (g_shm_disabled) return -ENOTCONN;
@@ -685,6 +815,44 @@ static bool rd(void *p, size_t n) {
     return true;
 }
 
+/* Pull any already-arrived bytes from C->fd into C->rbuf without blocking, then check if a
+ * newer OP_xm2v_present_mark for the same surface_id is already queued in the stream. */
+static bool sv_has_later_present_mark(uint32_t sid, uint64_t write_seq) {
+    if (!sid || !write_seq) return false;
+    if (C->rpos > 0) {
+        size_t rem = C->rlen - C->rpos;
+        if (rem) memmove(C->rbuf, C->rbuf + C->rpos, rem);
+        C->rpos = 0;
+        C->rlen = rem;
+    }
+    while (C->rlen < SV_RBUF_SIZE) {
+        ssize_t r = recv(C->fd, C->rbuf + C->rlen, SV_RBUF_SIZE - C->rlen, MSG_DONTWAIT);
+        if (r > 0) {
+            C->rlen += (size_t)r;
+            __atomic_fetch_add(&st_bytes, (unsigned long)r, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    size_t pos = C->rpos;
+    while (pos + sizeof(struct xr_hdr) <= C->rlen) {
+        struct xr_hdr nh;
+        memcpy(&nh, C->rbuf + pos, sizeof nh);
+        if (nh.len > XR_MAX_MSG || nh.len > C->rlen - pos - sizeof(nh))
+            break;
+        if (nh.op == OP_xm2v_present_mark && nh.len >= 40) {
+            uint64_t nsid = 0, nwseq = 0;
+            memcpy(&nsid, C->rbuf + pos + sizeof(nh) + 24, 8);
+            memcpy(&nwseq, C->rbuf + pos + sizeof(nh) + 32, 8);
+            if ((uint32_t)nsid == sid && nwseq > write_seq)
+                return true;
+        }
+        pos += sizeof(nh) + (size_t)nh.len;
+    }
+    return false;
+}
+
 static void answer2_conn(struct sv_conn *conn, uint64_t req, const void *a, uint64_t an, const void *b, uint64_t bn) {
     struct xr_ans h = { req, an + bn };
     struct iovec iov[3];
@@ -745,23 +913,36 @@ static void sv_set_kind(uint64_t id, void *p, uint8_t kind) {
         size_t n = C->nobj ? C->nobj : 4096; while (n <= id) n *= 2;
         void **n_obj = realloc(C->obj, n * sizeof *n_obj);
         uint8_t *n_kind = realloc(C->obj_kind, n * sizeof *n_kind);
+        uint64_t *n_ocb = realloc(C->obj_cb, n * sizeof *n_ocb);
+        uint64_t *n_cbq = realloc(C->cb_queue, n * sizeof *n_cbq);
+        uint8_t *n_cbf = realloc(C->cb_failed, n * sizeof *n_cbf);
+        char **n_cbe = realloc(C->cb_err, n * sizeof *n_cbe);
         struct sbuf **n_sbufs = realloc(C->sbufs, n * sizeof *n_sbufs);
         struct sarg *n_sargs = realloc(C->sargs, n * sizeof *n_sargs);
         struct sv_iosurf_entry **n_iref = realloc(C->iosurf_refs, n * sizeof *n_iref);
         uint8_t *n_iws = realloc(C->iosurf_ws, n * sizeof *n_iws);
-        if (!n_obj || !n_kind || !n_sbufs || !n_sargs || !n_iref || !n_iws) {
+        if (!n_obj || !n_kind || !n_ocb || !n_cbq || !n_cbf || !n_cbe || !n_sbufs || !n_sargs || !n_iref || !n_iws) {
             if (n_obj) C->obj = n_obj;
             if (n_kind) C->obj_kind = n_kind;
+            if (n_ocb) C->obj_cb = n_ocb;
+            if (n_cbq) C->cb_queue = n_cbq;
+            if (n_cbf) C->cb_failed = n_cbf;
+            if (n_cbe) C->cb_err = n_cbe;
             if (n_sbufs) C->sbufs = n_sbufs;
             if (n_sargs) C->sargs = n_sargs;
             if (n_iref) C->iosurf_refs = n_iref;
             if (n_iws) C->iosurf_ws = n_iws;
             return;
         }
-        C->obj = n_obj; C->obj_kind = n_kind; C->sbufs = n_sbufs; C->sargs = n_sargs;
+        C->obj = n_obj; C->obj_kind = n_kind; C->obj_cb = n_ocb; C->cb_queue = n_cbq; C->cb_failed = n_cbf; C->cb_err = n_cbe;
+        C->sbufs = n_sbufs; C->sargs = n_sargs;
         C->iosurf_refs = n_iref; C->iosurf_ws = n_iws;
         memset(C->obj + C->nobj, 0, (n - C->nobj) * sizeof *C->obj);
         memset(C->obj_kind + C->nobj, 0, (n - C->nobj) * sizeof *C->obj_kind);
+        memset(C->obj_cb + C->nobj, 0, (n - C->nobj) * sizeof *C->obj_cb);
+        memset(C->cb_queue + C->nobj, 0, (n - C->nobj) * sizeof *C->cb_queue);
+        memset(C->cb_failed + C->nobj, 0, (n - C->nobj) * sizeof *C->cb_failed);
+        memset(C->cb_err + C->nobj, 0, (n - C->nobj) * sizeof *C->cb_err);
         memset(C->sbufs + C->nobj, 0, (n - C->nobj) * sizeof *C->sbufs);
         memset(C->sargs + C->nobj, 0, (n - C->nobj) * sizeof *C->sargs);
         memset(C->iosurf_refs + C->nobj, 0, (n - C->nobj) * sizeof *C->iosurf_refs);
@@ -770,8 +951,30 @@ static void sv_set_kind(uint64_t id, void *p, uint8_t kind) {
     }
     C->obj[id] = p;
     C->obj_kind[id] = p ? kind : K_NONE;
+    C->obj_cb[id] = 0;
+    C->cb_queue[id] = 0;
+    C->cb_failed[id] = 0;
+    if (C->cb_err[id]) { free(C->cb_err[id]); C->cb_err[id] = 0; }
 }
 static void sv_set(uint64_t id, void *p) { sv_set_kind(id, p, K_NONE); }
+static void sv_set_obj_cb(uint64_t id, uint64_t cb_id) {
+    if (id < C->nobj) C->obj_cb[id] = cb_id;
+}
+static void sv_taint_cb(uint64_t cb_id, const char *err) {
+    if (!cb_id || cb_id >= C->nobj) return;
+    if (!C->cb_failed[cb_id]) {
+        C->cb_failed[cb_id] = 1;
+        if (err && err[0]) C->cb_err[cb_id] = strndup(err, 249);
+    }
+}
+static void sv_taint_for_obj(uint64_t id, uint32_t op, int arg) {
+    if (!id || id >= C->nobj) return;
+    uint64_t cb_id = (C->obj_kind[id] == K_Xm2vCommandBuffer) ? id : C->obj_cb[id];
+    if (!cb_id) return;
+    char msg[256];
+    snprintf(msg, sizeof msg, "%s: argument %d failed or missing", op_names[op], arg);
+    sv_taint_cb(cb_id, msg);
+}
 static void sv_iosurf_detach(struct sv_conn *conn, size_t id) {
     if (!conn || id >= conn->nobj || !conn->iosurf_refs) return;
     struct sv_iosurf_entry *e = conn->iosurf_refs[id];
@@ -830,12 +1033,23 @@ static void changed_pages(uint64_t id, struct sbuf *b, uint8_t **out, size_t *n,
 }
 // The answer to a wait or a status: status, the error's text, the changed buffers.
 // A status of one that is not done brings no buffers: the answer that says it is done will.
-static void answer_status(struct sv_conn *conn, uint64_t req, Xm2vCommandBuffer *cb, uint64_t *ids, struct sbuf **bufs, uint64_t nb, bool waited) {
-    uint64_t head[2 + 32] = { xm2v_command_buffer_status(cb), 0 };
-    if (head[0] == 5) { char *e = (char *)(head + 2); size_t l = xm2v_command_buffer_error(cb, e, 250); head[1] = l < 249 ? l : 249; }
+static void answer_status(struct sv_conn *conn, uint64_t req, Xm2vCommandBuffer *cb, uint64_t *ids, struct sbuf **bufs, uint64_t nb, bool waited, bool forced_err, const char *forced_msg, bool presented) {
+    uint64_t status = forced_err ? 5ULL : (uint64_t)xm2v_command_buffer_status(cb);
+    uint64_t head[2 + 32] = { status | (presented ? (1ULL << 32) : 0ULL), 0 };
+    if (status == 5) {
+        char *e = (char *)(head + 2);
+        if (forced_err && forced_msg && forced_msg[0]) {
+            size_t l = strnlen(forced_msg, 249);
+            memcpy(e, forced_msg, l);
+            head[1] = l;
+        } else {
+            size_t l = xm2v_command_buffer_error(cb, e, 250);
+            head[1] = l < 249 ? l : 249;
+        }
+    }
     uint8_t *out = 0; size_t n = 0, cap = 0;
     pthread_mutex_lock(&conn->buf_mu);
-    for (uint64_t i = 0; i < nb; i++) { if (!bufs[i]->released && (waited || head[0] >= 4)) changed_pages(ids[i], bufs[i], &out, &n, &cap); sbuf_unref(bufs[i]); }
+    for (uint64_t i = 0; i < nb; i++) { if (!bufs[i]->released && (waited || status >= 4)) changed_pages(ids[i], bufs[i], &out, &n, &cap); sbuf_unref(bufs[i]); }
     pthread_mutex_unlock(&conn->buf_mu);
     answer2_conn(conn, req, head, 16 + ((head[1] + 7) & ~7ull), out, n);
     free(out);
@@ -849,6 +1063,9 @@ struct wait_job {
     const Xm2vSharedEvent *ev;
     uint64_t value;
     bool is_dmabuf;
+    bool already_presented;
+    bool forced_err;
+    char *forced_msg;
     Xm2vDevice *dev;
     const Xm2vTexture *tex;
     uint32_t sid, w, h;
@@ -867,17 +1084,17 @@ static void run_wait_job(struct wait_job *j) {
         struct sv_conn *prev_c = C;
         C = conn;
         pthread_mutex_lock(&conn->dmabuf_mu);
-        bool ok = dmabuf_present_surface(j->dev, j->tex, j->sid, j->w, j->h, j->fmt);
+        bool ok = dmabuf_present_surface_sync(j->dev, 0, j->tex, j->sid, j->w, j->h, j->fmt, 0);
         pthread_mutex_unlock(&conn->dmabuf_mu);
         C = prev_c;
         sv_answer_u64_conn(conn, j->req, ok ? 1ULL : 0ULL);
     } else if (j->cb) {
         xm2v_command_buffer_wait_until_completed(j->cb, j->timeout);
-        answer_status(conn, j->req, j->cb, j->ids, j->bufs, j->nb, true);
+        answer_status(conn, j->req, j->cb, j->ids, j->bufs, j->nb, true, j->forced_err, j->forced_msg, j->already_presented);
     } else {
         sv_answer_u64_conn(conn, j->req, xm2v_shared_event_wait_until(j->ev, j->value, j->timeout));
     }
-    free(j->ids); free(j->bufs); free(j);
+    free(j->forced_msg); free(j->ids); free(j->bufs); free(j);
     pthread_mutex_lock(&conn->wait_mu);
     if (--conn->active_waits == 0) pthread_cond_broadcast(&conn->wait_cv);
     pthread_mutex_unlock(&conn->wait_mu);
@@ -1069,8 +1286,15 @@ static void conn_cleanup(struct sv_conn *conn) {
     }
     pthread_mutex_unlock(&conn->buf_mu);
 
+    for (size_t id = 0; id < conn->nobj; id++) {
+        if (conn->cb_err && conn->cb_err[id]) { free(conn->cb_err[id]); conn->cb_err[id] = 0; }
+    }
     free(conn->obj); conn->obj = 0;
     free(conn->obj_kind); conn->obj_kind = 0;
+    free(conn->obj_cb); conn->obj_cb = 0;
+    free(conn->cb_queue); conn->cb_queue = 0;
+    free(conn->cb_failed); conn->cb_failed = 0;
+    free(conn->cb_err); conn->cb_err = 0;
     free(conn->sbufs); conn->sbufs = 0;
     free(conn->sargs); conn->sargs = 0;
     free(conn->iosurf_refs); conn->iosurf_refs = 0;
@@ -1142,7 +1366,7 @@ static void serve(void) {
             uint64_t nid = sv_u64(&m), dev = sv_u64(&m), len = sv_u64(&m), opts = sv_u64(&m), has = sv_u64(&m);
             void *d = sv_obj(dev);
             if (has && sv_left(m) < len) sv_bad = true;
-            if (!d || sv_bad || nid >= SV_MAX_ID || len < 16384 || len > (1ULL << 30) || ((opts >> 4) & 15) == 2) {
+            if (!d || sv_bad || nid >= SV_MAX_ID || len < 4096 || len > (1ULL << 30) || ((opts >> 4) & 15) == 2) {
                 sv_answer_u64(h.req, 0);
                 break;
             }
@@ -1156,19 +1380,22 @@ static void serve(void) {
                 sv_answer_u64(h.req, XM2V_SHM_UNSUPPORTED);
                 break;
             }
-            uint64_t mem_len = (len + 4095ULL) & ~4095ULL;
-            int mfd = memfd_create("xm2v-buf", MFD_CLOEXEC);
+            uint64_t page_len = (len + 4095ULL) & ~4095ULL;
+            uint64_t mem_len = (len >= 65536ULL) ? ((len + 65535ULL) & ~65535ULL) : page_len;
+            int mfd = memfd_create("xm2v-buf", MFD_CLOEXEC | MFD_ALLOW_SEALING);
             if (mfd < 0) { sv_answer_u64(h.req, 0); break; }
             if (ftruncate(mfd, (off_t)mem_len) < 0) { close(mfd); sv_answer_u64(h.req, 0); break; }
+            (void)fcntl(mfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW);
             uint8_t *ptr = mmap(0, (size_t)mem_len, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
             if (ptr == MAP_FAILED) { close(mfd); sv_answer_u64(h.req, 0); break; }
             if (has) {
                 memcpy(ptr, m, (size_t)len);
             } else {
-                for (uint64_t off = 0; off < mem_len; off += 4096ULL)
+                for (uint64_t off = 0; off < page_len; off += 4096ULL)
                     ((volatile uint8_t *)ptr)[off] = 0;
             }
-            Xm2vBuffer *b = xm2v_buffer_new_no_copy_dealloc(d, ptr, len, opts, shm_buf_dealloc, 0);
+            Xm2vBuffer *b = xm2v_buffer_new_shared_memfd(
+                d, ptr, len, opts, mfd, mem_len, shm_buf_dealloc, (void *)(uintptr_t)mem_len);
             if (!b || xm2v_buffer_contents(b) != ptr) {
                 close(mfd);
                 if (b) xm2v_buffer_release(b);
@@ -1286,7 +1513,7 @@ static void serve(void) {
             __atomic_fetch_add(&st_changed, (unsigned long)on, __ATOMIC_RELAXED);
             __atomic_fetch_add(&st_whole, (unsigned long)n, __ATOMIC_RELAXED);
             answer2(h.req, &ok, 8, C->gbc_out, on);
-            if (C->gbc_cap > (8U << 20)) {
+            if (C->gbc_cap > (16U << 20)) {
                 free(C->gbc_px); free(C->gbc_out);
                 C->gbc_px = 0; C->gbc_out = 0; C->gbc_cap = 0;
 #ifdef __GLIBC__
@@ -1376,22 +1603,50 @@ static void serve(void) {
             if (p && p >= s->mem && p < s->mem + s->len) r = (uint64_t)(p - s->mem) + 1;
             sv_answer_u64(h.req, r); break; }
 
-        case OP_xm2v_command_buffer_new: { uint64_t nid = sv_u64(&m); void *q = sv_obj(sv_u64(&m)); void *o = q && !sv_bad ? xm2v_command_buffer_new(q) : 0; sv_set_kind(nid, o, K_Xm2vCommandBuffer); if (!o) sv_fail(h.op); break; }
+        case OP_xm2v_command_buffer_new: { uint64_t nid = sv_u64(&m), qid = sv_u64(&m); void *q = sv_obj(qid); void *o = q && !sv_bad ? xm2v_command_buffer_new(q) : 0; sv_set_kind(nid, o, K_Xm2vCommandBuffer); if (o && nid < C->nobj) C->cb_queue[nid] = qid; if (!o) sv_fail(h.op); break; }
         case OP_xm2v_command_buffer_release: { uint64_t id = sv_u64(&m); void *o = sv_obj(id); if (o) xm2v_command_buffer_release(o); sv_set(id, 0); break; }
         case OP_xm2v_command_buffer_commit: { void *o = sv_obj(sv_u64(&m)); if (!o) sv_null(h.op, 0); else if (!xm2v_command_buffer_commit(o)) sv_fail(h.op); break; }
         case OP_xm2v_command_buffer_status: {
-            void *o = sv_obj(sv_u64(&m)); uint64_t n = sv_count(&m, 8), nb = 0;
+            uint64_t cbid = sv_u64(&m); void *o = sv_obj(cbid); uint64_t n = sv_count(&m, 8), nb = 0;
             if (!o || sv_bad) { uint64_t r[2] = { 5, 0 }; sv_answer(h.req, r, 16); break; }
+            bool ferr = cbid < C->nobj && C->cb_failed[cbid] != 0;
+            const char *fmsg = ferr ? C->cb_err[cbid] : 0;
             uint64_t *ids = malloc((n + 1) * 8); struct sbuf **bufs = malloc((n + 1) * sizeof *bufs);
             pthread_mutex_lock(&C->buf_mu);
             for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *b = id < C->nobj ? C->sbufs[id] : 0; if (b && b->mem && !b->shared) { b->refs++; ids[nb] = id; bufs[nb++] = b; } }
             pthread_mutex_unlock(&C->buf_mu);
-            answer_status(C, h.req, o, ids, bufs, nb, false);
+            answer_status(C, h.req, o, ids, bufs, nb, false, ferr, fmsg, false);
             free(ids); free(bufs); break; }
-        case OP_xm2v_command_buffer_wait_until_completed: {
+        case OP_xm2v_command_buffer_wait_until_completed:
+        case OP_xm2v_command_buffer_wait_and_present: {
             struct wait_job *j = calloc(1, sizeof *j);
-            j->req = h.req; j->cb = sv_obj(sv_u64(&m)); j->timeout = sv_u64(&m); uint64_t n = sv_count(&m, 8);
+            uint64_t cbid = sv_u64(&m);
+            j->req = h.req; j->cb = sv_obj(cbid); j->timeout = sv_u64(&m);
+            bool do_present = false;
+            if (h.op == OP_xm2v_command_buffer_wait_and_present) {
+                void *dev = sv_obj(sv_u64(&m)), *tex = sv_obj(sv_u64(&m));
+                uint64_t sid = sv_u64(&m), w = sv_u64(&m), h_px = sv_u64(&m), fmt = sv_u64(&m);
+                if (!sv_bad && dev && tex && sid && w && h_px && mtl_fmt_to_drm(fmt)) {
+                    do_present = true;
+                    j->dev = dev; j->tex = tex;
+                    j->sid = (uint32_t)sid; j->w = (uint32_t)w; j->h = (uint32_t)h_px; j->fmt = fmt;
+                }
+            }
+            uint64_t n = sv_count(&m, 8);
             if (!j->cb || sv_bad) { uint64_t r[2] = { 5, 0 }; sv_answer(h.req, r, 16); free(j); break; }
+            if (cbid < C->nobj && C->cb_failed[cbid]) {
+                j->forced_err = true;
+                if (C->cb_err[cbid]) j->forced_msg = strdup(C->cb_err[cbid]);
+            }
+            if (do_present && !j->forced_err) {
+                /* Enqueue queue-ordered DMA-BUF blit + sync_file export immediately on the
+                 * render CB's queue so KMS waits on the GPU fence instead of waiting on the CPU. */
+                const Xm2vQueue *cb_q = (cbid < C->nobj && C->cb_queue[cbid]) ? sv_obj(C->cb_queue[cbid]) : 0;
+                pthread_mutex_lock(&C->dmabuf_mu);
+                j->already_presented = dmabuf_present_surface_sync(
+                    j->dev, cb_q, j->tex, j->sid, j->w, j->h, j->fmt, 0);
+                pthread_mutex_unlock(&C->dmabuf_mu);
+            }
             j->ids = malloc((n + 1) * 8); j->bufs = malloc((n + 1) * sizeof *j->bufs);
             pthread_mutex_lock(&C->buf_mu);
             for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *s = id < C->nobj ? C->sbufs[id] : 0; if (s && s->mem && !s->shared) { s->refs++; j->ids[j->nb] = id; j->bufs[j->nb++] = s; } }
@@ -1412,16 +1667,29 @@ static void serve(void) {
             break; }
 
         case OP_xm2v_render_encoder_new: {
-            uint64_t nid = sv_u64(&m); void *cb = sv_obj(sv_u64(&m));
+            uint64_t nid = sv_u64(&m), cbid = sv_u64(&m); void *cb = sv_obj(cbid);
             Xm2vRenderPassDesc *d = sv_blob(&m, sizeof *d);
             if (sv_bad) { sv_short(h.op); sv_set(nid, 0); break; }
+            bool missing = false;
             for (int i = 0; i < 10; i++) {   // the colours, depth, stencil: each its texture and its resolve texture
                 Xm2vRenderPassAttachment *a = i < 8 ? &d->color_attachments[i].at : i == 8 ? &d->depth : &d->stencil;
-                a->texture = sv_obj(sv_u64(&m)); a->resolve_texture = sv_obj(sv_u64(&m));
+                uint64_t tid = sv_u64(&m), rid = sv_u64(&m);
+                a->texture = sv_obj(tid); a->resolve_texture = sv_obj(rid);
+                if ((tid && !a->texture) || (rid && !a->resolve_texture)) {
+                    sv_null(h.op, i + 1);
+                    missing = true;
+                }
             }
-            d->visibility_result_buffer = sv_obj(sv_u64(&m));
-            void *o = cb && !sv_bad && d->color_attachment_count <= 8 ? xm2v_render_encoder_new(cb, d) : 0;
-            sv_set_kind(nid, o, K_Xm2vRenderEncoder); if (!o) sv_fail(h.op);
+            uint64_t vid = sv_u64(&m);
+            d->visibility_result_buffer = sv_obj(vid);
+            if (vid && !d->visibility_result_buffer) { sv_null(h.op, 11); missing = true; }
+            void *o = (!missing && cb && !sv_bad && d->color_attachment_count <= 8) ? xm2v_render_encoder_new(cb, d) : 0;
+            sv_set_kind(nid, o, K_Xm2vRenderEncoder);
+            if (o) sv_set_obj_cb(nid, cbid);
+            else {
+                if (!missing) sv_fail(h.op);
+                sv_taint_cb(cbid, missing ? "render_encoder_new: missing/failed attachment object" : xm2v_last_error());
+            }
             break; }
         case OP_xm2v_render_encoder_set_viewports: case OP_xm2v_render_encoder_set_scissor_rects: {
             void *e = sv_obj(sv_u64(&m));
@@ -1439,6 +1707,35 @@ static void serve(void) {
             if (!ok) sv_fail(h.op);
             break; }
 
+        case OP_xm2v_present_mark: {
+            uint64_t cbid = sv_u64(&m);
+            void *dev = sv_obj(sv_u64(&m)), *tex = sv_obj(sv_u64(&m));
+            uint64_t sid = sv_u64(&m), write_seq = sv_u64(&m);
+            uint64_t w = sv_u64(&m), h_px = sv_u64(&m), fmt = sv_u64(&m);
+            if (sv_bad || !dev || !tex || !sid || !w || !h_px || !mtl_fmt_to_drm(fmt)) {
+                sv_fail(h.op);
+                break;
+            }
+            if (cbid && cbid < C->nobj && C->cb_failed[cbid]) {
+                fprintf(stderr, "[c%llu] present_mark skipped: cb=%llu failed (surf=0x%llx W=%llu)\n",
+                        (unsigned long long)C->id, (unsigned long long)cbid,
+                        (unsigned long long)sid, (unsigned long long)write_seq);
+                break;
+            }
+            if (sv_has_later_present_mark((uint32_t)sid, write_seq)) {
+                break;
+            }
+            const Xm2vQueue *cb_q = (cbid && cbid < C->nobj && C->cb_queue[cbid]) ? sv_obj(C->cb_queue[cbid]) : 0;
+            pthread_mutex_lock(&C->dmabuf_mu);
+            bool ok = dmabuf_present_surface_sync(dev, cb_q, tex, (uint32_t)sid,
+                                                  (uint32_t)w, (uint32_t)h_px, fmt, write_seq);
+            pthread_mutex_unlock(&C->dmabuf_mu);
+            if (!ok) {
+                fprintf(stderr, "[c%llu] present_mark failed (surf=0x%llx W=%llu %llux%llu)\n",
+                        (unsigned long long)C->id, (unsigned long long)sid,
+                        (unsigned long long)write_seq, (unsigned long long)w, (unsigned long long)h_px);
+            }
+            break; }
         case OP_xm2v_dmabuf_present: {
             void *dev = sv_obj(sv_u64(&m)), *tex = sv_obj(sv_u64(&m));
             uint64_t sid = sv_u64(&m), w = sv_u64(&m), h_px = sv_u64(&m), fmt = sv_u64(&m);
@@ -1660,14 +1957,11 @@ static void serve(void) {
             fprintf(stderr, "[c%llu] message %u is not a call\n", (unsigned long long)C->id, h.op);
             if (h.req) sv_answer_u64(h.req, 0);
         }
-        if (cap > (4U << 20)) {
+        if (cap > (8U << 20)) {
             free(msg);
-            cap = 1U << 20;
+            cap = 4U << 20;
             msg = aligned_alloc(64, cap);
             if (!msg) break;
-#ifdef __GLIBC__
-            malloc_trim(0);
-#endif
         }
     }
     free(msg);
@@ -1702,6 +1996,10 @@ int main(int argc, char **argv) {
     const char *cache_label = (cache && cache[0]) ? cache : "(in-memory)";
     stats = getenv("XM2V_STATS") != 0;
     signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa_usr1;
+    memset(&sa_usr1, 0, sizeof sa_usr1);
+    sa_usr1.sa_handler = on_sigusr1;
+    sigaction(SIGUSR1, &sa_usr1, 0);
     if (stats) {
         pthread_t st;
         if (pthread_create(&st, 0, stats_thread, 0) == 0) pthread_detach(st);
@@ -1730,6 +2028,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "xm2v-server: %s port %s, %s (cache %s, shared-device)\n", addr, port, icd, cache_label);
     }
     for (;;) {
+        if (g_dump_work_counts) {
+            g_dump_work_counts = 0;
+            const char *wc_path = getenv("XM2V_WORK_COUNTS_PATH");
+            if (!wc_path || !wc_path[0]) wc_path = "/tmp/xm2v-work-counts.txt";
+            pthread_mutex_lock(&g_dev_mu);
+            Xm2vDevice *d = g_dev;
+            pthread_mutex_unlock(&g_dev_mu);
+            if (d) (void)xm2v_host_dump_work_counts(d, wc_path);
+        }
+        struct pollfd lpfd = { .fd = ls, .events = POLLIN };
+        int pr = poll(&lpfd, 1, 1000);
+        if (pr <= 0) continue;
         int cfd = accept(ls, 0, 0);
         if (cfd < 0) continue;
         if (!is_unix) setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);

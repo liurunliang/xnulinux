@@ -93,15 +93,24 @@ static void xr_die(const char *what) {
     pthread_cond_broadcast(&rp_active);
     pthread_mutex_unlock(&rp_mu);
 }
-static void xr_write(const void *p, size_t n) {
+#ifdef __APPLE__
+static bool xr_rx_prearmed;
+static uint64_t xr_armed_seq;
+static uint64_t xr_ready_seq;
+static bool xr_short_armed;
+static uint64_t xr_short_seq;
+#endif
+static void xr_write_ex(const void *p, size_t n, uint64_t arm_last) {
 #ifdef __APPLE__
     while (xr_conn && n && !xr_dead) {
         size_t k = n < XR_KCHUNK ? n : XR_KCHUNK;
-        if (xr_kcall(xr_kout, 1, 0, p, k) < 0) { errno = EPIPE; xr_die("send through the bridge"); return; }
+        uint64_t a1 = (k == n) ? arm_last : 0;
+        if (xr_kcall(xr_kout, 1, a1, p, k) < 0) { errno = EPIPE; xr_die("send through the bridge"); return; }
         p = (const char *)p + k; n -= k; xm2v_remote_bytes_out += k;
     }
     if (xr_conn) return;
 #endif
+    (void)arm_last;
     while (n && !xr_dead) {
 #ifdef MSG_NOSIGNAL
         ssize_t r = send(xr_fd, p, n, MSG_NOSIGNAL);
@@ -113,6 +122,7 @@ static void xr_write(const void *p, size_t n) {
         p = (const char *)p + r; n -= r; xm2v_remote_bytes_out += r;
     }
 }
+static void xr_write(const void *p, size_t n) { xr_write_ex(p, n, 0); }
 static void xr_mark_sent(void) {
     pthread_mutex_lock(&rp_mu);
     bool woke = false;
@@ -126,7 +136,34 @@ static void xr_mark_sent(void) {
     if (woke) pthread_cond_signal(&rp_active);
     pthread_mutex_unlock(&rp_mu);
 }
-static void xr_flush(void) { if (xr_outn) { xr_write(xr_out, xr_outn); xr_outn = 0; xr_mark_sent(); } }
+static void xr_flush(void) {
+    if (!xr_outn) return;
+    uint64_t arm = 0;
+#ifdef __APPLE__
+    if (xr_conn) {
+        uint64_t armed_seq = 0;
+        pthread_mutex_lock(&rp_mu);
+        bool has_queued = false;
+        for (struct waiter *w = rp_waiters; w; w = w->next) {
+            if (w->state == W_QUEUED) { has_queued = true; break; }
+        }
+        if (has_queued && xr_nwait == 0 && xr_nstatus == 0 && xr_nnotifies == 0 &&
+            !__atomic_load_n(&xr_short_armed, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&xr_kpos, __ATOMIC_RELAXED) == __atomic_load_n(&xr_klen, __ATOMIC_RELAXED)) {
+            arm = 1;
+            armed_seq = __atomic_load_n(&xr_ready_seq, __ATOMIC_ACQUIRE);
+        }
+        pthread_mutex_unlock(&rp_mu);
+        if (arm) {
+            __atomic_store_n(&xr_armed_seq, armed_seq, __ATOMIC_RELEASE);
+            __atomic_store_n(&xr_rx_prearmed, true, __ATOMIC_RELEASE);
+        }
+    }
+#endif
+    xr_write_ex(xr_out, xr_outn, arm);
+    xr_outn = 0;
+    xr_mark_sent();
+}
 static void xr_lock(void) { pthread_mutex_lock(&xr_mu); }
 static void xr_unlock(void) { pthread_mutex_unlock(&xr_mu); }
 #define XID(p) ((p) ? ((const struct xh *)(p))->id : 0)
@@ -233,13 +270,12 @@ static uint64_t xr_wait_u64(uint64_t req) {
 static void xr_took_status_id(uint64_t id, uint64_t serial, uint8_t *d, uint64_t len);
 static void *xr_notify_thread(void *p) { struct notify *n = p; n->fn(n->ctx, n->value); free(n); return 0; }
 #ifdef __APPLE__
-static uint64_t xr_ready_seq;
 static bool xr_wait_ready(uint64_t seen) {
     for (;;) {
         uint64_t out = seen;
         uint32_t nout = 1;
         kern_return_t kr = IOConnectCallScalarMethod(xr_conn, 4, &seen, 1, &out, &nout);
-        if (kr == KERN_SUCCESS) { xr_ready_seq = out; return true; }
+        if (kr == KERN_SUCCESS) { __atomic_store_n(&xr_ready_seq, out, __ATOMIC_RELEASE); return true; }
         if (kr == kIOReturnAborted) { if (xr_dead) return false; continue; }
         return false;
     }
@@ -256,10 +292,24 @@ static bool xr_read(void *p, size_t n, bool mid_msg) {
         dead = xr_dead;
         pthread_mutex_unlock(&rp_mu);
         if (dead) return false;
-        uint64_t seq = xr_ready_seq;
-        long r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
+        bool short_armed = __atomic_exchange_n(&xr_short_armed, false, __ATOMIC_ACQ_REL);
+        bool prearmed = !mid_msg && __atomic_exchange_n(&xr_rx_prearmed, false, __ATOMIC_ACQ_REL);
+        if (short_armed) {
+            uint64_t sseq = __atomic_load_n(&xr_short_seq, __ATOMIC_ACQUIRE);
+            if (!xr_wait_ready(sseq)) return false;
+        } else if (prearmed) {
+            uint64_t armed_seq = __atomic_load_n(&xr_armed_seq, __ATOMIC_ACQUIRE);
+            if (!xr_wait_ready(armed_seq)) return false;
+        }
+        uint64_t seq = __atomic_load_n(&xr_ready_seq, __ATOMIC_ACQUIRE);
+        const size_t rmax = XNUDRM_MAX_MSG - 4096;
+        long r = xr_kcall(xr_kin, 2, rmax, 0, 0);
         if (r < 0) return false;
         xr_kpos = 0; xr_klen = (size_t)r;
+        if (r > 0 && (size_t)r < rmax) {
+            __atomic_store_n(&xr_short_seq, seq, __ATOMIC_RELEASE);
+            __atomic_store_n(&xr_short_armed, true, __ATOMIC_RELEASE);
+        }
         if (!r && !xr_wait_ready(seq)) return false;
     }
     if (xr_conn) return true;
@@ -363,7 +413,8 @@ static void xr_take_ranges(const uint8_t *d, const uint8_t *end, struct xh *only
 static Xm2vBuffer *xr_buffer_new(Xm2vDevice *dev, uint64_t length, uint64_t opts, const void *bytes, uint64_t aligned) {
     if (!length) return 0;
 #ifdef __APPLE__
-    if (xr_conn && !aligned && length >= 16384 && length <= (1ULL << 30) &&
+    (void)aligned;
+    if (xr_conn && length >= 65536 && length <= (1ULL << 30) &&
         ((opts >> 4) & 15) != 2 && __atomic_load_n(&xr_shm_supported, __ATOMIC_RELAXED)) {
         xr_lock();
         if (!xr_dead) {
@@ -864,6 +915,40 @@ bool xm2v_command_buffer_wait_until_completed(Xm2vCommandBuffer *c, uint64_t tim
     xr_lock(); xr_lost(cb); bool ok = cb->status == 4; xr_unlock();
     return ok;
 }
+bool xm2v_command_buffer_wait_and_present(Xm2vCommandBuffer *c, uint64_t timeout_ms,
+                                          Xm2vDevice *dev, Xm2vTexture *tex,
+                                          uint32_t surface_id, uint32_t width,
+                                          uint32_t height, uint64_t pixel_format,
+                                          bool *out_presented) {
+    if (out_presented) *out_presented = false;
+    struct xh *cb = (struct xh *)c;
+    if (!cb) return false;
+    if (!dev || !tex || !surface_id || !width || !height)
+        return xm2v_command_buffer_wait_until_completed(c, timeout_ms);
+    xr_lock();
+    xr_lost(cb);
+    if (cb->final || !cb->committed) { bool ok = cb->status == 4; xr_unlock(); return ok; }
+    xr_flush();
+    uint8_t *m = xr_begin(OP_xm2v_command_buffer_wait_and_present, xr_req()); uint64_t req = xr_cur_req, id = cb->id, serial = cb->serial;
+    m = xr_u64(m, cb->id); m = xr_u64(m, timeout_ms);
+    m = xr_u64(m, XID(dev)); m = xr_u64(m, XID(tex));
+    m = xr_u64(m, surface_id); m = xr_u64(m, width); m = xr_u64(m, height); m = xr_u64(m, pixel_format);
+    xr_end(xr_written(m, cb));
+    uint64_t len; uint8_t *d = xr_wait(req, &len);
+    bool presented = false;
+    if (d && len >= 8) {
+        uint64_t h0;
+        memcpy(&h0, d, 8);
+        presented = ((h0 >> 32) & 1ULL) != 0;
+        h0 &= 0xffffffffULL;
+        memcpy(d, &h0, 8);
+    }
+    if (out_presented) *out_presented = presented;
+    xr_took_status_id(id, serial, d, len);
+    free(d);
+    xr_lock(); xr_lost(cb); bool ok = cb->status == 4; xr_unlock();
+    return ok;
+}
 // What is known of it now, without waiting: a committed one that is not done is asked about, and the answer is what a
 // later call gives (a caller that goes on to wait gets it from the wait; one that polls sees it a call later).
 uint32_t xm2v_command_buffer_status(const Xm2vCommandBuffer *c) {
@@ -994,6 +1079,27 @@ void xm2v_dmabuf_release_surface(Xm2vDevice *dev, uint32_t surface_id) {
     uint8_t *m = xr_begin(OP_xm2v_dmabuf_release_surface, 0);
     m = xr_u64(m, XID(dev)); m = xr_u64(m, surface_id);
     xr_end(m);
+    xr_unlock();
+}
+
+void xm2v_present_mark(Xm2vCommandBuffer *cb, Xm2vDevice *dev, Xm2vTexture *tex,
+                       uint32_t surface_id, uint64_t write_seq,
+                       uint32_t width, uint32_t height, uint64_t pixel_format) {
+    if (!dev || !tex || !surface_id || !width || !height) return;
+    xr_lock();
+    if (xr_dead) { xr_unlock(); return; }
+    uint8_t *m = xr_begin(OP_xm2v_present_mark, 0);
+    m = xr_u64(m, XID(cb));
+    m = xr_u64(m, XID(dev));
+    m = xr_u64(m, XID(tex));
+    m = xr_u64(m, surface_id);
+    m = xr_u64(m, write_seq);
+    m = xr_u64(m, width);
+    m = xr_u64(m, height);
+    m = xr_u64(m, pixel_format);
+    xr_end(m);
+    /* Flush commit + present_mark immediately so xm2v-server sees them before the guest swaps the framebuffer. */
+    xr_flush();
     xr_unlock();
 }
 

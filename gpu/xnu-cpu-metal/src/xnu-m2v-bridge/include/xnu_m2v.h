@@ -451,6 +451,14 @@ void xm2v_fence_release(Xm2vFence *f);
 bool xm2v_dmabuf_present(Xm2vDevice *dev, Xm2vTexture *tex, uint32_t surface_id,
                          uint32_t width, uint32_t height, uint64_t pixel_format);
 void xm2v_dmabuf_release_surface(Xm2vDevice *dev, uint32_t surface_id);
+void xm2v_present_mark(Xm2vCommandBuffer *cb, Xm2vDevice *dev, Xm2vTexture *tex,
+                       uint32_t surface_id, uint64_t write_seq,
+                       uint32_t width, uint32_t height, uint64_t pixel_format);
+bool xm2v_command_buffer_wait_and_present(Xm2vCommandBuffer *cb, uint64_t timeout_ms,
+                                          Xm2vDevice *dev, Xm2vTexture *tex,
+                                          uint32_t surface_id, uint32_t width,
+                                          uint32_t height, uint64_t pixel_format,
+                                          bool *out_presented);
 
 #ifdef __cplusplus
 }

@@ -178,7 +178,7 @@ static void *tx_pump(void *unused) {
     return NULL;
 }
 
-static int client_send(uint32_t cid, const uint8_t *p, size_t left) {
+static int client_send(uint32_t cid, const uint8_t *p, size_t left, bool arm_rx) {
     int st = 0;
     bool need_wake = false;
     pthread_mutex_lock(&tx_mu);
@@ -246,6 +246,10 @@ static int client_send(uint32_t cid, const uint8_t *p, size_t left) {
                 }
             }
         }
+    }
+    if (!st && arm_rx && c && c->active && !c->closing && !c->dead && !c->rx_armed) {
+        c->rx_armed = true;
+        need_wake = true;
     }
     pthread_mutex_unlock(&tx_mu);
     if (need_wake) wake_tx();
@@ -366,7 +370,7 @@ int main(int argc, char **argv) {
             break; }
         case XNUDRM_IOCTL:
             if (h->arg0 == 1) {
-                st = client_send(h->client, payload, h->payload_len);
+                st = client_send(h->client, payload, h->payload_len, h->arg1 != 0);
                 if (!st) sent += h->payload_len;
             } else if (h->arg0 == 2) {
                 int fd = -1;

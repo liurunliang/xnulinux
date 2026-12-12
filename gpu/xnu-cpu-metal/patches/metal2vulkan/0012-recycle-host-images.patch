@@ -1,0 +1,107 @@
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index f298a4e..342ce5e 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -2240,6 +2240,11 @@ impl Placement {
+         self.fresh
+     }
+ 
++    /// Mark a recycled placement as no longer holding fresh zero-initialized bytes.
++    pub(super) fn mark_reused(&mut self) {
++        self.fresh = false;
++    }
++
+     /// Whether the placement lies past its class's own memory types, in one it overflowed into
+     /// where none of them had room ([`overflow_candidates`]): system memory, where its class
+     /// requires device-local memory (`Degradation::DeviceMemoryOverflow`).
+diff --git a/crates/metal2vulkan-runtime/src/recycle.rs b/crates/metal2vulkan-runtime/src/recycle.rs
+index 8c57ca1..a3becfd 100644
+--- a/crates/metal2vulkan-runtime/src/recycle.rs
++++ b/crates/metal2vulkan-runtime/src/recycle.rs
+@@ -97,11 +97,11 @@ const fn most(count: usize) -> usize {
+     }
+ }
+ 
+-/// The images' bounds: 32 images, 128 MiB, a second.
++/// The images' bounds: 64 images, 128 MiB, two seconds.
+ pub(crate) const IMAGES: Bounds = Bounds {
+-    most: most(32),
++    most: most(64),
+     most_bytes: 128 << 20,
+-    parked_for: Duration::from_secs(1),
++    parked_for: Duration::from_secs(2),
+ };
+ 
+ /// The buffers' bounds: 64 buffers, 64 MiB, a second.
+@@ -231,7 +231,8 @@ impl<R: Copy + Eq + Hash, M: Clone + Eq + Hash> Recycler<R, M> {
+     /// A parked object of `making`, the latest parked such, now live; and the objects that stayed
+     /// parked past the bounds' time at `now`, to destroy.
+     pub(crate) fn take(&mut self, making: &M, now: Instant) -> (Option<(R, Placement)>, Gone<R>) {
+-        let taken = self.latest(making).map(|parked| {
++        let taken = self.latest(making).map(|mut parked| {
++            parked.placement.mark_reused();
+             self.live.insert(
+                 parked.raw,
+                 Live {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 899b85a..ef291c4 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4591,8 +4591,21 @@ impl Device {
+         let mut hosted = plan.clone();
+         hosted.usage |= ImageUsageFlags::HOST_TRANSFER;
+         let sharing = shared.sharing();
++        let making = ImageMaking {
++            plan: hosted.clone(),
++            texture_type,
++            class,
++            families: sharing.families().to_vec(),
++        };
++        let (taken, gone) = lock(&shared.textures.recycled).take(&making, Instant::now());
++        self.let_go_parked(gone);
++        if let Some((raw, placement)) = taken {
++            shared.counts.churn.taken(Recycled::Image);
++            return Some((hosted, raw, placement));
++        }
+         let (raw, placement) =
+             (self.placed_image_starting(&hosted, texture_type, class, sharing, zeroed)).ok()?;
++        lock(&shared.textures.recycled).made(raw, making);
+         Some((hosted, raw, placement))
+     }
+ 
+@@ -4760,7 +4773,14 @@ impl Device {
+         if let (true, Some((length, copies)), Some(functions)) =
+             (host_copies, &zero, self.shared().host_copies.as_ref())
+         {
+-            let zeros = vec![0; *length as usize];
++            let len = *length as usize;
++            let owned;
++            let zeros: &[u8] = if len <= HOST_ZEROS.len() {
++                &HOST_ZEROS[..len]
++            } else {
++                owned = vec![0; len];
++                &owned
++            };
+             let copies: Vec<vk::BufferImageCopy> = copies.iter().map(buffer_image_copy).collect();
+             // SAFETY: the image is live, made with host-transfer usage (in `UNDEFINED`, or in
+             // `VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT` over bytes that may not read zero, which the
+@@ -4772,7 +4792,7 @@ impl Device {
+                     self.shared().vk().handle(),
+                     raw,
+                     aspects,
+-                    &zeros,
++                    zeros,
+                     &copies,
+                 )
+             }?;
+@@ -5295,6 +5315,10 @@ fn two_planes_refused(pf: PixelFormat) -> Result<(), Error> {
+ /// (`texture/first_move.rs`): the most one copy reads.
+ const ZERO_BYTES: u64 = 4 << 20;
+ 
++/// Read-only `.bss` zero slice for `host_copy::start`, avoiding a per-texture heap allocation
++/// and page-fault storm when zeroing `HOST_TRANSFER` images.
++static HOST_ZEROS: [u8; ZERO_BYTES as usize] = [0; ZERO_BYTES as usize];
++
+ /// How the runtime holds a sparse texture (`Device::plan_sparse_texture`).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum SparseBacking {

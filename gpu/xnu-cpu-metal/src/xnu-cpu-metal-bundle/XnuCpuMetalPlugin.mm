@@ -564,7 +564,9 @@ static Xm2vDevice *xcmDeviceHandle();
     XcmTexture *_parentTex;
     BOOL _dmabufPresented;
     BOOL _displayFenced;
+    BOOL _displayFenceFallback;
     uint64_t _displayFenceChecked;
+    uint64_t _displayPendingStuckSinceNs;
     XcmBuffer *_buffer;
     NSUInteger _bufferOffset;
     NSUInteger _bufferBytesPerRow;
@@ -574,6 +576,7 @@ static Xm2vDevice *xcmDeviceHandle();
 - (Xm2vTexture *)ensureHandle;
 - (void)syncFromIOSurfaceIfNeeded;
 - (void)syncToIOSurface;
+- (void)markDmaBufPresented;
 - (BOOL)displayFenced;
 - (void)displayWritePending;
 - (void)displayWriteDone;
@@ -690,29 +693,6 @@ static id xcmIOSurfaceWriterThrough(IOSurfaceRef surf, id texture) {
 }
 
 static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf);
-static BOOL xcmCommandBufferIsCommitted(id cmdBuf);
-
-// True when a newer committed command buffer has already written to the same
-// GPU texture for this IOSurface, making an intermediate direct-display DMA-BUF
-// blit from cmdBuf redundant (the newer writer will present the updated texture).
-static bool xcmIOSurfaceDirectBlitSuperseded(IOSurfaceRef surf, id cmdBuf, id texture) {
-    uint32_t sid = surf ? IOSurfaceGetID(surf) : 0;
-    if (!sid || !cmdBuf || !texture) return false;
-    id lastWriter = nil;
-    id lastTex = nil;
-    {
-        std::lock_guard<std::mutex> lk(gIOSurfaceWriterLock);
-        auto w = gIOSurfaceLastWriter.find(sid);
-        auto t = gIOSurfaceLastWrittenTexture.find(sid);
-        if (w == gIOSurfaceLastWriter.end() || t == gIOSurfaceLastWrittenTexture.end())
-            return false;
-        lastWriter = w->second;
-        lastTex = t->second;
-    }
-    if (!lastWriter || lastWriter == cmdBuf || lastTex != texture)
-        return false;
-    return xcmCommandBufferIsCommitted(lastWriter) != NO;
-}
 
 static void xcmFlushIOSurfaceWriter(IOSurfaceRef surf) {
     if (!surf) return;
@@ -764,6 +744,7 @@ static NSUInteger xcmPixelFormatBpp(MTLPixelFormat fmt) {
         case MTLPixelFormatR16Sint: case MTLPixelFormatR16Float: case MTLPixelFormatRG8Unorm:
         case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint:
         case MTLPixelFormatDepth16Unorm:
+        case MTLPixelFormatGBGR422: case MTLPixelFormatBGRG422:
             return 2;
         case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Uint:
         case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA16Float:
@@ -963,6 +944,15 @@ static std::unordered_map<uint32_t, uint32_t> gDmaBufSurfaceSeed;
         }
     }
 }
+static bool xcmIsCompositorProcess(void) {
+    static int sIsCompositor = -1;
+    int cached = __atomic_load_n(&sIsCompositor, __ATOMIC_ACQUIRE);
+    if (cached >= 0) return cached != 0;
+    const char *prog = getprogname();
+    bool isComp = (getuid() == 88) || (prog && strcmp(prog, "WindowServer") == 0);
+    __atomic_store_n(&sIsCompositor, isComp ? 1 : 0, __ATOMIC_RELEASE);
+    return isComp;
+}
 static std::mutex gDirectDisplayLock;
 static io_service_t gDirectDisplaySvc = IO_OBJECT_NULL;
 static bool gDirectDisplayEnabled = false;
@@ -1000,26 +990,36 @@ static void xcmRefreshDirectDisplayLocked(uint64_t nowNs) {
     CFRelease(dirProp);
     gDirectDisplayEnabled = enabled;
     gDirectDisplaySurfCount = 0;
-    if (enabled) {
-        CFTypeRef surfsProp = IORegistryEntryCreateCFProperty(gDirectDisplaySvc, CFSTR("XnuDisplaySurfaces"), kCFAllocatorDefault, 0);
-        if (surfsProp && CFGetTypeID(surfsProp) == CFDataGetTypeID()) {
-            CFIndex len = CFDataGetLength((CFDataRef)surfsProp);
-            uint32_t n = (uint32_t)(len / (CFIndex)sizeof(uint32_t));
-            if (n > 32) n = 32;
-            if (n > 0) {
-                memcpy(gDirectDisplaySurfs, CFDataGetBytePtr((CFDataRef)surfsProp), n * sizeof(uint32_t));
-                gDirectDisplaySurfCount = n;
-            }
+    CFTypeRef surfsProp = IORegistryEntryCreateCFProperty(gDirectDisplaySvc, CFSTR("XnuDisplaySurfaces"), kCFAllocatorDefault, 0);
+    if (surfsProp && CFGetTypeID(surfsProp) == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)surfsProp);
+        uint32_t n = (uint32_t)(len / (CFIndex)sizeof(uint32_t));
+        if (n > 32) n = 32;
+        if (n > 0) {
+            memcpy(gDirectDisplaySurfs, CFDataGetBytePtr((CFDataRef)surfsProp), n * sizeof(uint32_t));
+            gDirectDisplaySurfCount = n;
         }
-        if (surfsProp) CFRelease(surfsProp);
     }
+    if (surfsProp) CFRelease(surfsProp);
+}
+
+static bool xcmIsDisplaySurface(uint32_t sid) {
+    if (!sid) return false;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    std::lock_guard<std::mutex> lk(gDirectDisplayLock);
+    bool hit = xcmDirectDisplayHasSurfaceLocked(sid);
+    uint64_t interval = 250000000ull;
+    if (gDirectDisplayLastPollNs == 0 || (now - gDirectDisplayLastPollNs) >= interval) {
+        xcmRefreshDirectDisplayLocked(now);
+        hit = xcmDirectDisplayHasSurfaceLocked(sid);
+    }
+    return hit;
 }
 
 static bool xcmIsDirectDisplayActive(void) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     std::lock_guard<std::mutex> lk(gDirectDisplayLock);
-    uint64_t interval = (!gDirectDisplayEnabled || gDirectDisplaySurfCount > 0)
-        ? 2000000000ull : 250000000ull;
+    uint64_t interval = 250000000ull;
     if (gDirectDisplayLastPollNs == 0 || (now - gDirectDisplayLastPollNs) >= interval) {
         xcmRefreshDirectDisplayLocked(now);
     }
@@ -1031,10 +1031,7 @@ static bool xcmIsDirectDisplaySurface(uint32_t sid) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     std::lock_guard<std::mutex> lk(gDirectDisplayLock);
     bool hit = gDirectDisplayEnabled && xcmDirectDisplayHasSurfaceLocked(sid);
-    // Poll at 250ms only during early bring-up before display surfaces are discovered; once active,
-    // check at most every 2s so non-display window/layer IOSurface flushes do not hammer IORegistry.
-    uint64_t interval = (!gDirectDisplayEnabled || gDirectDisplaySurfCount > 0)
-        ? 2000000000ull : 250000000ull;
+    uint64_t interval = hit ? 250000000ull : 16000000ull;
     if (gDirectDisplayLastPollNs == 0 || (now - gDirectDisplayLastPollNs) >= interval) {
         xcmRefreshDirectDisplayLocked(now);
         hit = gDirectDisplayEnabled && xcmDirectDisplayHasSurfaceLocked(sid);
@@ -1042,35 +1039,69 @@ static bool xcmIsDirectDisplaySurface(uint32_t sid) {
     return hit;
 }
 
+static std::atomic<uint64_t> gDirectWriteSeq{0};
+
+static uint64_t xcmNextDirectWriteSeq(void) {
+    return gDirectWriteSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+static bool xcmIsDirectDisplayTexture(XcmTexture *tex, uint32_t *outSid) {
+    if (!tex || !tex->_iosurface || tex->_iosurfacePlane != 0 || tex->_iosurfaceIsYCbCrBacking)
+        return false;
+    if (tex->_pixelFormat != MTLPixelFormatBGRA8Unorm &&
+        tex->_pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB &&
+        tex->_pixelFormat != MTLPixelFormatRGBA8Unorm &&
+        tex->_pixelFormat != MTLPixelFormatRGBA8Unorm_sRGB)
+        return false;
+    uint32_t sid = IOSurfaceGetID(tex->_iosurface);
+    if (!sid || !xcmIsDirectDisplaySurface(sid)) return false;
+    if (outSid) *outSid = sid;
+    return true;
+}
+
+static void xcmSetSurfaceWriteSeq(IOSurfaceRef surf, uint64_t seq) {
+    if (!surf) return;
+    int64_t v = (int64_t)seq;
+    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &v);
+    if (num) {
+        IOSurfaceSetValue(surf, CFSTR("XnuWriteSeq"), num);
+        CFRelease(num);
+    }
+}
+
+- (void)markDmaBufPresented {
+    @synchronized(self) {
+        if (!_iosurface) return;
+        uint32_t sid = IOSurfaceGetID(_iosurface);
+        uint32_t curSeed = IOSurfaceGetSeed(_iosurface);
+        {
+            std::lock_guard<std::mutex> lk(gDmaBufSeedLock);
+            gDmaBufSurfaceSeed[sid] = curSeed;
+        }
+        _dmabufPresented = YES;
+        _iosurfaceSeed = curSeed;
+        _iosurfaceSyncedIn = YES;
+        if (_sharedIOSurface) {
+            if (Xm2vDevice *dev = xcmDeviceHandle()) {
+                xm2v_iosurface_mark_gpu_seed(dev, sid, (uint32_t)_iosurfacePlane, curSeed, false);
+            }
+        }
+    }
+}
 - (void)syncToIOSurface {
     @synchronized(self) {
         Xm2vTexture *h = [self ensureHandle];
         if (!_iosurface || !h) return;
         uint32_t sid = IOSurfaceGetID(_iosurface);
-        if (_iosurfacePlane == 0 && !_iosurfaceIsYCbCrBacking &&
-            (_pixelFormat == MTLPixelFormatBGRA8Unorm ||
-             _pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB ||
-             _pixelFormat == MTLPixelFormatRGBA8Unorm ||
-             _pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) &&
-            xcmIsDirectDisplaySurface(sid)) {
+        if (xcmIsDirectDisplayTexture(self, &sid)) {
             if (Xm2vDevice *dev = xcmDeviceHandle()) {
-                bool ok = xm2v_dmabuf_present(dev, h, sid,
-                                              (uint32_t)_width, (uint32_t)_height,
-                                              (uint32_t)_pixelFormat);
-                if (ok) {
-                    uint32_t curSeed = IOSurfaceGetSeed(_iosurface);
-                    {
-                        std::lock_guard<std::mutex> lk(gDmaBufSeedLock);
-                        gDmaBufSurfaceSeed[sid] = curSeed;
-                    }
-                    _dmabufPresented = YES;
-                    _iosurfaceSeed = curSeed;
-                    _iosurfaceSyncedIn = YES;
-                    if (_sharedIOSurface) {
-                        xm2v_iosurface_mark_gpu_seed(dev, sid, (uint32_t)_iosurfacePlane, curSeed, false);
-                    }
-                    return;
-                }
+                uint64_t wseq = xcmNextDirectWriteSeq();
+                xm2v_present_mark(nullptr, dev, h, sid, wseq,
+                                  (uint32_t)_width, (uint32_t)_height,
+                                  (uint64_t)_pixelFormat);
+                xcmSetSurfaceWriteSeq(_iosurface, wseq);
+                [self markDmaBufPresented];
+                return;
             }
             _dmabufPresented = NO;
         }
@@ -1119,11 +1150,15 @@ static bool xcmIsDirectDisplaySurface(uint32_t sid) {
         }
     }
 }
-// XnuDisplay shows a framebuffer it is swapped only once the frame's pixels are in the surface, and says so on the
-// surfaces it has been swapped ("XnuDisplayFence"): the frame that draws one need not be waited for. It is told through
-// "XnuDisplayPending", true from the frame's commit until its pixels are written back.
+// The count is the surface's, not this object's: two textures of one surface can each have a frame in flight, and the
+// surface is pending until the last of them is written back.
+static std::mutex gDisplayPendingLock;
+static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; absent: none
+// XnuFramebuffer / XnuDisplay shows a framebuffer it is swapped only once the frame's pixels are in the surface,
+// and says so on the surfaces it has been swapped ("XnuDisplayFence"): the frame that draws one need not be waited
+// for. Enabled for both DRM direct-scanout and viewer modes, falling back if XnuDisplayPending stays stuck.
 - (BOOL)displayFenced {
-    if (!_iosurface || xcmIsDirectDisplayActive()) return NO;
+    if (!_iosurface || _displayFenceFallback) return NO;
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     // To compare: while the file /var/tmp/xnu-cpu-metal-wait-frames exists, every frame is waited for as before.
     static std::atomic<uint64_t> sFileChecked{0};
@@ -1133,7 +1168,35 @@ static bool xcmIsDirectDisplaySurface(uint32_t sid) {
         sWaitFrames.store(access("/var/tmp/xnu-cpu-metal-wait-frames", F_OK) == 0, std::memory_order_relaxed);
     }
     if (sWaitFrames.load(std::memory_order_relaxed)) return NO;
-    if (_displayFenced) return YES;
+    if (_displayFenced) {
+        uint32_t sid = IOSurfaceGetID(_iosurface);
+        bool localPending = false;
+        if (sid) {
+            std::lock_guard<std::mutex> lk(gDisplayPendingLock);
+            auto it = gDisplayPending.find(sid);
+            localPending = (it != gDisplayPending.end() && it->second > 0);
+        }
+        if (!localPending && now - _displayFenceChecked >= 34000000ull) {
+            _displayFenceChecked = now;
+            CFTypeRef pend = IOSurfaceCopyValue(_iosurface, CFSTR("XnuDisplayPending"));
+            bool stillPending = (pend == kCFBooleanTrue);
+            if (pend) CFRelease(pend);
+            if (stillPending) {
+                if (!_displayPendingStuckSinceNs) {
+                    _displayPendingStuckSinceNs = now;
+                } else if (now - _displayPendingStuckSinceNs >= 34000000ull) {
+                    _displayFenceFallback = YES;
+                    _displayFenced = NO;
+                    return NO;
+                }
+            } else {
+                _displayPendingStuckSinceNs = 0;
+            }
+        } else if (localPending) {
+            _displayPendingStuckSinceNs = 0;
+        }
+        return YES;
+    }
     if (_displayFenceChecked && now - _displayFenceChecked < 250000000ull) return NO;
     _displayFenceChecked = now;
     CFTypeRef value = IOSurfaceCopyValue(_iosurface, CFSTR("XnuDisplayFence"));
@@ -1143,10 +1206,6 @@ static bool xcmIsDirectDisplaySurface(uint32_t sid) {
     }
     return _displayFenced;
 }
-// The count is the surface's, not this object's: two textures of one surface can each have a frame in flight, and the
-// surface is pending until the last of them is written back.
-static std::mutex gDisplayPendingLock;
-static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; absent: none
 - (void)displayWritePending {
     if (!_iosurface) return;
     std::lock_guard<std::mutex> lk(gDisplayPendingLock);
@@ -1339,6 +1398,7 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
         view->_iosurfaceSeed = _iosurfaceSeed;
         view->_iosurfaceSyncedIn = _iosurfaceSyncedIn;
         view->_sharedIOSurface = _sharedIOSurface;
+        view->_iosurfaceIsYCbCrBacking = _iosurfaceIsYCbCrBacking;
     }
     if (view && _buffer && levelRange.location == 0 && sliceRange.location == 0) {
         view->_buffer = _buffer;
@@ -2117,14 +2177,16 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     pthread_t _handlersThread;
     pthread_t _scheduledThread;
     BOOL _committed;
-    std::atomic<bool> _committedAtomic;
     BOOL _waitClaimed;
     BOOL _scheduledFired;
     BOOL _handlersFired;
     BOOL _iosurfaceFlushed;
     BOOL _retainedReleased;
-    BOOL _displayOnly;   // every surface it draws is a framebuffer the display waits for by itself (-[XcmTexture displayFenced])
+    BOOL _directMarked;  // every dirty IOSurface was marked via OP_present_mark at commit
+    BOOL _displayOnly;   // non-direct SHM path: every surface it draws uses XnuDisplayFence
     BOOL _pureOffscreen;
+    BOOL _swapchainOnly; // every dirty IOSurface is shared with WindowServer (ws_refs > 0) for depth-2 pipelining
+    NSMutableSet<XcmTexture *> *_directMarkedTextures;
     NSUInteger _protectionOptions;
 }
 - (instancetype)initWithHandle:(Xm2vCommandBuffer *)h device:(id)dev queue:(id)q;
@@ -2867,21 +2929,16 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 
 /* ======================== CommandBuffer & Queue ======================== */
 
-// The last two frames committed that draw only display framebuffers (-waitUntilScheduled),
-// and the last two pure-offscreen command buffers (no dirty IOSurface outputs).
+// The last two committed command buffers for non-direct SHM display surfaces, pure-offscreen, and swapchain depth-2 pipelining.
 static std::mutex gDisplayFrameLock;
-static XcmCommandBuffer *gDisplayFrameLast, *gDisplayFramePrevious;
+static XcmCommandBuffer *gDisplayLast, *gDisplayPrevious;
 static XcmCommandBuffer *gOffscreenLast, *gOffscreenPrevious;
+static XcmCommandBuffer *gSwapchainLast, *gSwapchainPrevious;
 
 static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (![cmdBuf isKindOfClass:[XcmCommandBuffer class]]) return YES;
     XcmCommandBuffer *cb = (XcmCommandBuffer *)cmdBuf;
     @synchronized(cb) { return cb->_iosurfaceFlushed; }
-}
-
-static BOOL xcmCommandBufferIsCommitted(id cmdBuf) {
-    if (![cmdBuf isKindOfClass:[XcmCommandBuffer class]]) return NO;
-    return ((XcmCommandBuffer *)cmdBuf)->_committedAtomic.load(std::memory_order_acquire) ? YES : NO;
 }
 
 @implementation XcmCommandBuffer
@@ -2890,7 +2947,6 @@ static BOOL xcmCommandBufferIsCommitted(id cmdBuf) {
         _handle = h;
         _device = dev;
         _queue = q;
-        _committedAtomic.store(false, std::memory_order_relaxed);
         _scheduledHandlers = [NSMutableArray array];
         _completedHandlers = [NSMutableArray array];
         _dirtyIOSurfaceTextures = [NSMutableArray array];
@@ -3001,14 +3057,13 @@ static BOOL xcmCommandBufferIsCommitted(id cmdBuf) {
         if (_iosurfaceFlushed) return;
         _iosurfaceFlushed = YES;
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
-            uint32_t sid = tex->_iosurface ? IOSurfaceGetID(tex->_iosurface) : 0;
-            if (sid && xcmIsDirectDisplaySurface(sid) &&
-                xcmIOSurfaceDirectBlitSuperseded(tex->_iosurface, self, tex)) {
-                if (_displayOnly) [tex displayWriteDone];
+            if (_directMarkedTextures && [_directMarkedTextures containsObject:tex]) {
                 continue;
             }
-            if (tex->_sharedIOSurface && !tex->_iosurfaceIsYCbCrBacking && sid &&
-                !xcmIsDirectDisplaySurface(sid)) {
+            uint32_t sid = tex->_iosurface ? IOSurfaceGetID(tex->_iosurface) : 0;
+            if (!xcmIsCompositorProcess() &&
+                tex->_sharedIOSurface && !tex->_iosurfaceIsYCbCrBacking && sid &&
+                !xcmIsDisplaySurface(sid)) {
                 if (Xm2vDevice *dev = xcmDeviceHandle()) {
                     uint64_t q = xm2v_iosurface_query(dev, sid, (uint32_t)tex->_iosurfacePlane);
                     if ((q & 4ULL) != 0) {
@@ -3026,6 +3081,7 @@ static BOOL xcmCommandBufferIsCommitted(id cmdBuf) {
             if (_displayOnly) [tex displayWriteDone];
         }
         [_dirtyIOSurfaceTextures removeAllObjects];
+        [_directMarkedTextures removeAllObjects];
     }
 }
 - (void)_fireScheduledHandlersOnce {
@@ -3131,7 +3187,6 @@ static BOOL xcmCommandBufferIsCommitted(id cmdBuf) {
     @synchronized(self) {
         if (_committed) return;
         _committed = YES;
-        _committedAtomic.store(true, std::memory_order_release);
         nSched = _scheduledHandlers.count;
         nComp = _completedHandlers.count;
         nDirty = _dirtyIOSurfaceTextures.count;
@@ -3139,7 +3194,10 @@ static BOOL xcmCommandBufferIsCommitted(id cmdBuf) {
         if (nDirty) dirtySnap = [_dirtyIOSurfaceTextures copy];
         _displayOnly = nDirty > 0;
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
-            if (![tex displayFenced]) { _displayOnly = NO; break; }
+            if (xcmIsDirectDisplayTexture(tex, nullptr) || ![tex displayFenced]) {
+                _displayOnly = NO;
+                break;
+            }
         }
         if (_displayOnly) {
             for (XcmTexture *tex in _dirtyIOSurfaceTextures) [tex displayWritePending];
@@ -3163,41 +3221,91 @@ static BOOL xcmCommandBufferIsCommitted(id cmdBuf) {
         bool ok = xm2v_command_buffer_commit(_handle);
         if (!ok) fprintf(stderr, "XCM commit FAILED cb=%p err=%s\n", (__bridge void *)self, xm2v_last_error());
     }
-    if (dirtySnap.count) {
+    NSMutableSet<XcmTexture *> *markedDirect = nil;
+    if (dirtySnap.count && _handle) {
+        Xm2vDevice *dev = xcmDeviceHandle();
+        if (dev) {
+            for (XcmTexture *tex in dirtySnap) {
+                uint32_t sid = 0;
+                if (!xcmIsDirectDisplayTexture(tex, &sid)) continue;
+                Xm2vTexture *th = [tex ensureHandle];
+                if (!th) continue;
+                uint64_t wseq = xcmNextDirectWriteSeq();
+                xm2v_present_mark(_handle, dev, th, sid, wseq,
+                                  (uint32_t)tex->_width, (uint32_t)tex->_height,
+                                  (uint64_t)tex->_pixelFormat);
+                xcmSetSurfaceWriteSeq(tex->_iosurface, wseq);
+                [tex markDmaBufPresented];
+                if (!markedDirect) markedDirect = [NSMutableSet setWithCapacity:dirtySnap.count];
+                [markedDirect addObject:tex];
+            }
+        }
+    }
+    BOOL allDirectMarked = (markedDirect && markedDirect.count == dirtySnap.count && dirtySnap.count > 0);
+    if (markedDirect) {
+        @synchronized(self) {
+            _directMarkedTextures = markedDirect;
+            _directMarked = allDirectMarked;
+            if (allDirectMarked && !nComp && !nRet) {
+                _iosurfaceFlushed = YES;
+                [_dirtyIOSurfaceTextures removeAllObjects];
+                [_directMarkedTextures removeAllObjects];
+                needsWait = NO;
+            }
+        }
+    }
+    BOOL swapchainPipeline = NO;
+    if (dirtySnap.count && !allDirectMarked) {
         std::vector<XcmTexture *> sharedToMark;
         sharedToMark.reserve(dirtySnap.count);
+        BOOL allSharedOrFenced = (!_displayOnly && !_pureOffscreen);
         for (XcmTexture *tex in dirtySnap) {
+            if (markedDirect && [markedDirect containsObject:tex]) continue;
             uint32_t sid = tex->_iosurface ? IOSurfaceGetID(tex->_iosurface) : 0;
             if (tex->_sharedIOSurface && !tex->_iosurfaceIsYCbCrBacking && sid &&
                 !xcmIsDirectDisplaySurface(sid)) {
                 sharedToMark.push_back(tex);
+            } else if (![tex displayFenced]) {
+                allSharedOrFenced = NO;
             }
         }
+        if (sharedToMark.empty())
+            allSharedOrFenced = NO;
         if (!sharedToMark.empty()) {
             if (Xm2vDevice *dev = xcmDeviceHandle()) {
                 for (size_t i = 0; i < sharedToMark.size(); i++) {
                     XcmTexture *tex = sharedToMark[i];
                     uint32_t sid = IOSurfaceGetID(tex->_iosurface);
                     uint32_t curSeed = IOSurfaceGetSeed(tex->_iosurface);
-                    bool barrier = (i + 1 == sharedToMark.size());
-                    xm2v_iosurface_mark_gpu_seed(dev, sid, (uint32_t)tex->_iosurfacePlane, curSeed, barrier);
+                    bool barrier = allSharedOrFenced || (i + 1 == sharedToMark.size());
+                    if (!xm2v_iosurface_mark_gpu_seed(dev, sid, (uint32_t)tex->_iosurfacePlane, curSeed, barrier)) {
+                        allSharedOrFenced = NO;
+                    }
                     @synchronized(tex) {
                         tex->_iosurfaceSeed = curSeed;
                         tex->_iosurfaceSyncedIn = YES;
                     }
                 }
+                swapchainPipeline = allSharedOrFenced;
             }
         }
+    }
+    if (swapchainPipeline) {
+        @synchronized(self) { _swapchainOnly = YES; }
     }
     [self _fireScheduledHandlersOnce];
     if (_displayOnly) {
         std::lock_guard<std::mutex> lk(gDisplayFrameLock);
-        gDisplayFramePrevious = gDisplayFrameLast;
-        gDisplayFrameLast = self;
+        gDisplayPrevious = gDisplayLast;
+        gDisplayLast = self;
     } else if (_pureOffscreen) {
         std::lock_guard<std::mutex> lk(gDisplayFrameLock);
         gOffscreenPrevious = gOffscreenLast;
         gOffscreenLast = self;
+    } else if (swapchainPipeline) {
+        std::lock_guard<std::mutex> lk(gDisplayFrameLock);
+        gSwapchainPrevious = gSwapchainLast;
+        gSwapchainLast = self;
     }
     if (needsWait) {
         static dispatch_queue_t waitQ;
@@ -3214,21 +3322,28 @@ static BOOL xcmCommandBufferIsCommitted(id cmdBuf) {
 - (void)commitAndWaitUntilSubmitted {
     [self commit];
 }
-// WindowServer asks this of each frame before it swaps the framebuffer. A frame that draws nothing but framebuffers the
-// display waits for is scheduled once committed; it waits for the frame before it instead, so that the frames in flight
-// stay at two. Pure offscreen command buffers (no dirty IOSurface outputs) also allow pipelined encoding at depth 2.
+// WindowServer asks this of each frame before it swaps the framebuffer.
+// Direct-scanout frames use explicit write_seq + GPU sync_file fences + 3-BO backpressure on the host,
+// so waitUntilScheduled returns immediately. Non-direct SHM display, pure-offscreen, and swapchain CBs
+// keep depth-2 pipelining by waiting on the previous frame.
 - (void)waitUntilScheduled {
-    BOOL displayOnly = NO, pureOffscreen = NO;
+    BOOL directMarked = NO, displayOnly = NO, pureOffscreen = NO, swapchainOnly = NO;
     @synchronized(self) {
+        directMarked = _committed && _directMarked;
         displayOnly = _committed && _displayOnly;
         pureOffscreen = _committed && _pureOffscreen;
+        swapchainOnly = _committed && _swapchainOnly;
+    }
+    if (directMarked) {
+        [self _fireScheduledHandlersOnce];
+        return;
     }
     if (displayOnly) {
         [self _fireScheduledHandlersOnce];
         XcmCommandBuffer *previous = nil;
         {
             std::lock_guard<std::mutex> lk(gDisplayFrameLock);
-            if (gDisplayFrameLast == self) previous = gDisplayFramePrevious;
+            if (gDisplayLast == self) previous = gDisplayPrevious;
         }
         if (previous) [previous waitUntilCompleted];
         return;
@@ -3239,6 +3354,16 @@ static BOOL xcmCommandBufferIsCommitted(id cmdBuf) {
         {
             std::lock_guard<std::mutex> lk(gDisplayFrameLock);
             if (gOffscreenLast == self) previous = gOffscreenPrevious;
+        }
+        if (previous) [previous waitUntilCompleted];
+        return;
+    }
+    if (swapchainOnly) {
+        [self _fireScheduledHandlersOnce];
+        XcmCommandBuffer *previous = nil;
+        {
+            std::lock_guard<std::mutex> lk(gDisplayFrameLock);
+            if (gSwapchainLast == self) previous = gSwapchainPrevious;
         }
         if (previous) [previous waitUntilCompleted];
         return;
@@ -3965,8 +4090,7 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
     XcmTexture *tex = nil;
     uint32_t sid = surface ? IOSurfaceGetID(surface) : 0;
     if (sid != 0) {
-        const char *prog = getprogname();
-        bool isCompositor = (getuid() == 88) || (prog && strcmp(prog, "WindowServer") == 0);
+        bool isCompositor = xcmIsCompositorProcess();
         uint32_t flags = isCompositor ? XM2V_IOSURF_FLAG_COMPOSITOR : 0;
         uint32_t curSeed = IOSurfaceGetSeed(surface);
         uint32_t state = curSeed;
@@ -4703,6 +4827,22 @@ static id xcmDev_newBufferWithDescriptor(id self, SEL, id desc) {
     return xcmDev_newBufferLen(self, nullptr, len, opts);
 }
 
+static void fillBaseLimits(id device);
+
+#if defined(__x86_64__)
+// On x86_64 macOS 15, MTLAddDevice invokes -[_MTLDevice initLimits], which populates
+// _limits from [self featureProfile] and asserts _limits.maxColorAttachments > 0.
+// Return MTLFeatureProfileMac_GPUFamily2_v1 (10002) to match MTLGPUFamilyMac2, then
+// reapply fillBaseLimits so our bridge-specific limit overrides remain in place.
+static NSUInteger xcmDev_featureProfile(id, SEL) { return 10002; }
+static void xcmDev_initLimits(id self, SEL _cmd) {
+    Class base = objc_getClass("_MTLDevice");
+    Method orig = base ? class_getInstanceMethod(base, _cmd) : nullptr;
+    if (orig) ((void (*)(id, SEL))method_getImplementation(orig))(self, _cmd);
+    fillBaseLimits(self);
+}
+#endif
+
 static Class createBackendDeviceClass(void) {
     static Class cls = nil;
     static dispatch_once_t once;
@@ -4714,6 +4854,10 @@ static Class createBackendDeviceClass(void) {
 
         struct Entry { const char *sel; IMP imp; const char *types; };
         static const Entry entries[] = {
+#if defined(__x86_64__)
+            {"featureProfile", (IMP)xcmDev_featureProfile, "Q16@0:8"},
+            {"initLimits", (IMP)xcmDev_initLimits, "v16@0:8"},
+#endif
             {"name", (IMP)xcmDev_name, "@16@0:8"},
             {"model", (IMP)xcmDev_name, "@16@0:8"},
             {"productName", (IMP)xcmDev_name, "@16@0:8"},

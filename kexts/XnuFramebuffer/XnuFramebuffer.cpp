@@ -42,6 +42,10 @@ uint64_t ioSurfaceBytesPerRow(const IOSurface *) __asm("__ZNK9IOSurface14getByte
 uint64_t ioSurfaceBaseOffset(const IOSurface *) __asm("__ZNK9IOSurface13getBaseOffsetEv");
 uint32_t ioSurfacePixelFormat(const IOSurface *) __asm("__ZNK9IOSurface14getPixelFormatEv");
 IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
+OSObject *ioSurfaceCopyValue(const IOSurface *, const char *, uint32_t *)
+    __asm("__ZNK9IOSurface9copyValueEPKcPj");
+int ioSurfaceSetValue(IOSurface *, const char *, const OSMetaClassBase *, uint32_t *)
+    __asm("__ZN9IOSurface8setValueEPKcPK15OSMetaClassBasePj");
 
 extern "C" {
 typedef void (*linux64_event_handler_t)(unsigned int events, void *arg);
@@ -53,6 +57,7 @@ void linux64_shm_unregister(uint32_t slot);
 int linux64_bus_backlight_get(struct linux64_bus_backlight *out);
 int linux64_bus_backlight_set(uint32_t val, uint32_t max_scale);
 int linux64_bus_display_get(uint32_t unit, struct linux64_bus_display *out);
+long linux64_bus_op(struct linux64_bus_req *q);
 int linux64_bus_display_present(uint32_t unit, uint32_t width, uint32_t height,
                                 uint32_t surf_id, uint32_t stride);
 }
@@ -565,6 +570,7 @@ class XnuIntelFramebuffer : public IOFramebuffer {
   uint64_t fSurfaceMapClock = 0;
   uint64_t fSurfaceMapHits = 0;
   uint64_t fSurfaceMapMisses = 0;
+  IOSurface *fLastPresentedSurf = nullptr;
   uint8_t *fCursorConvBuf = nullptr;
 
   IOTimerEventSource *fVblTimer = nullptr;
@@ -912,6 +918,74 @@ void XnuIntelFramebuffer::releaseSurfaceMaps()
     reinterpret_cast<OSObject *>(entry.surface)->release();
     entry = {};
   }
+  if (fLastPresentedSurf) {
+    reinterpret_cast<OSObject *>(fLastPresentedSurf)->release();
+    fLastPresentedSurf = nullptr;
+  }
+}
+
+static void markSurfaceFenced(IOSurface *surf)
+{
+  if (!surf)
+    return;
+  uint32_t unused = 0;
+  OSObject *val = ioSurfaceCopyValue(surf, "XnuDisplayFence", &unused);
+  const bool already = (val == kOSBooleanTrue);
+  OSSafeReleaseNULL(val);
+  if (!already)
+    ioSurfaceSetValue(surf, "XnuDisplayFence", kOSBooleanTrue, &unused);
+}
+
+static void clearSurfacePending(IOSurface *surf)
+{
+  if (!surf)
+    return;
+  uint32_t unused = 0;
+  OSObject *val = ioSurfaceCopyValue(surf, "XnuDisplayPending", &unused);
+  const bool pending = (val == kOSBooleanTrue);
+  OSSafeReleaseNULL(val);
+  if (pending)
+    ioSurfaceSetValue(surf, "XnuDisplayPending", kOSBooleanFalse, &unused);
+}
+
+static void waitSurfaceFencePending(IOSurface *surf)
+{
+  if (!surf)
+    return;
+  uint32_t unused = 0;
+  for (int i = 0; i < 100; i++) {
+    OSObject *val = ioSurfaceCopyValue(surf, "XnuDisplayPending", &unused);
+    const bool pending = (val == kOSBooleanTrue);
+    OSSafeReleaseNULL(val);
+    if (!pending)
+      break;
+    IOSleep(1);
+  }
+}
+
+static uint64_t readSurfaceWriteSeq(IOSurface *surf)
+{
+  if (!surf)
+    return 0;
+  uint32_t unused = 0;
+  OSObject *val = ioSurfaceCopyValue(surf, "XnuWriteSeq", &unused);
+  uint64_t seq = 0;
+  if (OSNumber *num = OSDynamicCast(OSNumber, val))
+    seq = num->unsigned64BitValue();
+  OSSafeReleaseNULL(val);
+  return seq;
+}
+
+static int presentDirectWithSeq(uint32_t unit, uint32_t width, uint32_t height,
+                                uint32_t surfID, uint32_t stride, uint64_t writeSeq)
+{
+  struct linux64_bus_req q = {};
+  q.op = LINUX64_BUS_OP_DISPLAY_PRESENT;
+  q.unit = unit;
+  q.arg0 = (static_cast<uint64_t>(width) << 32) | static_cast<uint64_t>(height);
+  q.arg1 = (static_cast<uint64_t>(surfID) << 32) | static_cast<uint64_t>(stride);
+  q.len = writeSeq;
+  return static_cast<int>(linux64_bus_op(&q));
 }
 
 bool XnuIntelFramebuffer::presentIOSurface(IOSurface *surf, uint32_t surfID,
@@ -925,11 +999,13 @@ bool XnuIntelFramebuffer::presentIOSurface(IOSurface *surf, uint32_t surfID,
     uint32_t sw = static_cast<uint32_t>(ioSurfaceWidth(surf));
     uint32_t sh = static_cast<uint32_t>(ioSurfaceHeight(surf));
     uint32_t sbpr = static_cast<uint32_t>(ioSurfaceBytesPerRow(surf));
-    if (sw && sh && linux64_bus_display_present(fUnit, sw, sh, surfID, sbpr) > 0) {
+    uint64_t writeSeq = readSurfaceWriteSeq(surf);
+    if (sw && sh && presentDirectWithSeq(fUnit, sw, sh, surfID, sbpr, writeSeq) > 0) {
       if (fDirectFrames == 0 || forceLog) {
-        IOLog("XnuFramebuffer[%u]: DisplayPipe DMA-BUF zero-copy active (surf=0x%x %ux%u)\n",
+        IOLog("XnuFramebuffer[%u]: DisplayPipe DMA-BUF zero-copy active (surf=0x%x %ux%u seq=%llu)\n",
               static_cast<unsigned>(fUnit), static_cast<unsigned>(surfID),
-              static_cast<unsigned>(sw), static_cast<unsigned>(sh));
+              static_cast<unsigned>(sw), static_cast<unsigned>(sh),
+              static_cast<unsigned long long>(writeSeq));
       }
       fDirectFrames++;
       fPipeFrames++;
@@ -941,6 +1017,15 @@ bool XnuIntelFramebuffer::presentIOSurface(IOSurface *surf, uint32_t surfID,
         *outDirect = true;
       return true;
     }
+  }
+  markSurfaceFenced(surf);
+  if (fLastPresentedSurf != surf) {
+    if (fLastPresentedSurf) {
+      clearSurfacePending(fLastPresentedSurf);
+      reinterpret_cast<OSObject *>(fLastPresentedSurf)->release();
+    }
+    reinterpret_cast<OSObject *>(surf)->retain();
+    fLastPresentedSurf = surf;
   }
   return blitIOSurface(surf, forceLog);
 }
@@ -2783,6 +2868,16 @@ IOReturn IOAccelDisplayPipeUserClient2::externalMethod(
         recordDisplaySurface(surfID);
         if (IOSurfaceRoot *root = getSurfaceRoot()) {
           if (IOSurface *surf = ioSurfaceRootLookup(root, surfID, fTask)) {
+            bool directPipe = false;
+            if (gFbLock) {
+              IOLockLock(gFbLock);
+              directPipe = (gDisplayDirectMask & (1U << fPipeIndex)) != 0;
+              IOLockUnlock(gFbLock);
+            }
+            if (!directPipe) {
+              markSurfaceFenced(surf);
+              waitSurfaceFencePending(surf);
+            }
             if (gFbLock) {
               IOLockLock(gFbLock);
               if (fPipeIndex < kMaxDisplays && gXnuFramebuffers[fPipeIndex])

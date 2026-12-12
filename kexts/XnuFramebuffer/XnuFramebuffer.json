@@ -7,7 +7,7 @@
   "stop": "_native_kext_stop",
   "libraries": {
     "com.apple.AppleGraphicsDeviceControl": "3.0.0",
-    "com.apple.iokit.IOGraphicsFamily": "600",
+    "com.apple.iokit.IOGraphicsFamily": "599",
     "com.apple.iokit.IOSurface": "1.0.0",
     "com.apple.kpi.bsd": "18.0.0",
     "com.apple.kpi.iokit": "18.0.0",

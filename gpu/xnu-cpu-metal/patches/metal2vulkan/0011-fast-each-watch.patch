@@ -1,0 +1,49 @@
+Upstream: steelbrain/metal2vulkan (d9236a8a11d3b90a1aa27b54e2d74d3891c4d2e5)
+Upstream-License: GPL-2.0-or-later OR LGPL-3.0-or-later
+Patch-License: GPL-2.0-or-later OR LGPL-3.0-or-later (provided under the same license as upstream)
+Subject: Fast atomic gate in EachWatch to avoid per-draw TLS calls in cdylib builds
+
+diff --git a/crates/metal2vulkan-runtime/src/degradation.rs b/crates/metal2vulkan-runtime/src/degradation.rs
+--- a/crates/metal2vulkan-runtime/src/degradation.rs
++++ b/crates/metal2vulkan-runtime/src/degradation.rs
+@@ -90,7 +90,7 @@ use metal2vulkan::vk::{ImageAspectFlags, ShaderStage};
+ use std::cell::Cell;
+ use std::collections::BTreeSet;
+ use std::mem::Discriminant;
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::Mutex;
+ 
+ /// The pixel format of the texture a draw or dispatch binds at a texture slot, where it binds
+@@ -3374,8 +3374,13 @@ pub(crate) fn announced_here() -> u64 {
+     DELIVERED.with(Cell::get)
+ }
+ 
++/// Fast gate: true once any thread has called [`met_each`], avoiding TLS lookups in the common
++/// case where no device announces or refuses degradations at every occurrence.
++static ANY_EACH_MET: AtomicBool = AtomicBool::new(false);
++
+ /// Count a notice met on this thread that its device announces, or refuses, at every occurrence.
+ fn met_each() {
++    ANY_EACH_MET.store(true, Ordering::Relaxed);
+     MET_EACH.with(|met| met.set(met.get().wrapping_add(1)));
+ }
+ 
+@@ -3392,11 +3397,17 @@ pub(crate) struct EachWatch(u64);
+ impl EachWatch {
+     /// A watch from now.
+     pub(crate) fn start() -> EachWatch {
++        if !ANY_EACH_MET.load(Ordering::Relaxed) {
++            return EachWatch(0);
++        }
+         EachWatch(MET_EACH.with(Cell::get))
+     }
+ 
+     /// Whether this thread met such a notice since the watch started.
+     pub(crate) fn met(&self) -> bool {
++        if !ANY_EACH_MET.load(Ordering::Relaxed) {
++            return false;
++        }
+         MET_EACH.with(Cell::get) != self.0
+     }
+ }

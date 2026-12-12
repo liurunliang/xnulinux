@@ -27,14 +27,16 @@ use metal2vulkan_runtime::{
     ResourceOptions, ResourceRef, SamplerState, ScissorRect, ShaderCacheOptions, SharedEvent,
     SharedEventHandle, SharedEventListener, Size, StoreAction, StoreActionOptions,
     SurfaceYCbCrMatrix, Texture, TextureDescriptor, TextureLevelQuery, Viewport,
-    VisibilityResultMode, VkBufferMemory,
+    VisibilityResultMode, VkBufferMemory, DmaBufChunk, DmaBufRequest, DmaBufSource,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 thread_local! {
@@ -374,6 +376,9 @@ pub extern "C" fn xm2v_device_open_direct(
             }
         }
         let mut opts = DeviceOptions::default();
+        // Guest GPUStartTime/GPUEndTime always return 0.0; answer from host clock to avoid
+        // per-command-buffer GPU timestamp query resets and TOP/BOTTOM_OF_PIPE timestamp flushes.
+        opts.gpu_times_from_host = true;
         if let Some(loader) = cstr_opt(loader_path) {
             opts.loader = Some(PathBuf::from(loader));
         }
@@ -736,6 +741,123 @@ pub extern "C" fn xm2v_buffer_new_no_copy_dealloc(
         });
         let buf = unsafe { dev.new_buffer_with_bytes_no_copy(hm, length, opts, dealloc) }
             .map_err(|e| format!("new_buffer_no_copy: {e:?}"))?;
+        Ok(boxed(buf))
+    })
+}
+
+#[repr(C)]
+struct UdmabufCreate {
+    memfd: u32,
+    flags: u32,
+    offset: u64,
+    size: u64,
+}
+
+const UDMABUF_FLAGS_CLOEXEC: u32 = 0x01;
+const UDMABUF_CREATE: u64 =
+    (1 << 30) | ((std::mem::size_of::<UdmabufCreate>() as u64) << 16) | ((b'u' as u64) << 8) | 0x42;
+
+fn udmabuf_device() -> Option<&'static OwnedFd> {
+    static DEV: OnceLock<Option<OwnedFd>> = OnceLock::new();
+    DEV.get_or_init(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/udmabuf")
+            .ok()
+            .map(OwnedFd::from)
+    })
+    .as_ref()
+}
+
+/// Internal host ABI entry point declared in `gpu/xnu-m2v-remote/server.c` (kept out of
+/// `include/xnu_m2v.h` so `gen_ops.h` opcodes remain unchanged). Imports `memfd` via `/dev/udmabuf`
+/// for zero-copy GPU access (notably on RADV) and refuses fallback copies so callers know when SHM
+/// cannot stay zero-copy.
+#[no_mangle]
+pub extern "C" fn xm2v_buffer_new_shared_memfd(
+    dev: *mut Device,
+    ptr: *mut c_void,
+    length: u64,
+    resource_options: u64,
+    memfd: i32,
+    memfd_len: u64,
+    dealloc_fn: Option<Xm2vDeallocatorFn>,
+    dealloc_ctx: *mut c_void,
+) -> *mut Buffer {
+    guard(std::ptr::null_mut(), || {
+        let dev = get(dev)?;
+        let opts = raw_opts(resource_options)?;
+        let nn = NonNull::new(ptr.cast::<u8>()).ok_or_else(|| "null ptr".to_string())?;
+        let base_addr = nn.as_ptr() as usize;
+
+        let hm = if memfd >= 0 && udmabuf_device().is_some() {
+            let dup = unsafe { libc::fcntl(memfd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup < 0 {
+                return Err(format!("fcntl(F_DUPFD_CLOEXEC): {}", std::io::Error::last_os_error()));
+            }
+            let dup_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(dup) });
+            let source: DmaBufSource = Arc::new(move |req: DmaBufRequest| {
+                let udev = udmabuf_device().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::Unsupported, "no /dev/udmabuf")
+                })?;
+                let start = req.start.as_ptr() as usize;
+                let off_usz = start.checked_sub(base_addr).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "range before buffer base")
+                })?;
+                let off = u64::try_from(off_usz).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+                })?;
+                let end = off.checked_add(req.length).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "length overflow")
+                })?;
+                if end > memfd_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "dmabuf request exceeds memfd length",
+                    ));
+                }
+                let create = UdmabufCreate {
+                    memfd: dup_fd.as_raw_fd() as u32,
+                    flags: UDMABUF_FLAGS_CLOEXEC,
+                    offset: off,
+                    size: req.length,
+                };
+                let dma_fd = unsafe { libc::ioctl(udev.as_raw_fd(), UDMABUF_CREATE as _, &create) };
+                if dma_fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let owned = unsafe { OwnedFd::from_raw_fd(dma_fd) };
+                Ok(vec![DmaBufChunk {
+                    file: Arc::new(owned),
+                    offset: 0,
+                    length: req.length,
+                }])
+            });
+            unsafe { HostMemory::with_dma_buf(nn, source).assume_writable() }
+        } else {
+            unsafe { HostMemory::new(nn).assume_writable() }
+        };
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let armed_dealloc = Arc::clone(&armed);
+        let dealloc: Option<Deallocator> = dealloc_fn.map(|f| {
+            let ctx_addr = dealloc_ctx as usize;
+            Box::new(move |p: NonNull<u8>, len: u64| {
+                if armed_dealloc.load(Ordering::Acquire) {
+                    f(p.as_ptr().cast::<c_void>(), len, ctx_addr as *mut c_void);
+                }
+            }) as Deallocator
+        });
+        let before = dev.work_counts().copied_host_buffers_made;
+        let buf = unsafe { dev.new_buffer_with_bytes_no_copy(hm, length, opts, dealloc) }
+            .map_err(|e| format!("new_buffer_shared_memfd: {e:?}"))?;
+        let after = dev.work_counts().copied_host_buffers_made;
+        if after > before {
+            drop(buf);
+            return Err("shared memfd buffer degraded to copied host pages".to_string());
+        }
+        armed.store(true, Ordering::Release);
         Ok(boxed(buf))
     })
 }
@@ -3537,6 +3659,45 @@ pub extern "C" fn xm2v_host_dmabuf_blit_texture(
     width: u32,
     height: u32,
 ) -> bool {
+    let mut fence_fd: std::os::raw::c_int = -1;
+    let mut host_waited = false;
+    let ok = xm2v_host_dmabuf_blit_sync(
+        std::ptr::null(),
+        db,
+        tex,
+        width,
+        height,
+        &mut fence_fd,
+        &mut host_waited,
+    );
+    if fence_fd >= 0 {
+        unsafe { libc::close(fence_fd) };
+    }
+    ok
+}
+
+/// Queue-ordered GPU-side texture-to-DMA-BUF copy exporting a completion `sync_file` fd into
+/// `*out_fence_fd` (`-1` when already signaled on GPU or when sync_file export is unavailable).
+/// When `sync_file` export is unavailable or fails, waits on the host for completion and sets
+/// `*out_host_waited = true` so callers never scan out an unsynchronized BO.
+#[cfg(unix)]
+#[no_mangle]
+pub extern "C" fn xm2v_host_dmabuf_blit_sync(
+    queue: *const CommandQueue,
+    db: *mut HostDmaBuf,
+    tex: *const Texture,
+    width: u32,
+    height: u32,
+    out_fence_fd: *mut std::os::raw::c_int,
+    out_host_waited: *mut bool,
+) -> bool {
+    use std::os::fd::IntoRawFd;
+    if !out_fence_fd.is_null() {
+        unsafe { *out_fence_fd = -1 };
+    }
+    if !out_host_waited.is_null() {
+        unsafe { *out_host_waited = false };
+    }
     guard(false, || {
         let db = get(db)?;
         let tex = get(tex)?;
@@ -3549,10 +3710,15 @@ pub extern "C" fn xm2v_host_dmabuf_blit_texture(
         if copy_w == 0 || copy_h == 0 {
             return Err("zero copy dimensions".to_string());
         }
-        let cb = db
-            .queue
+        let q: &CommandQueue = if !queue.is_null() {
+            get(queue)?
+        } else {
+            &db.queue
+        };
+        let cb = q
             .command_buffer()
             .map_err(|e| format!("dmabuf cb: {e:?}"))?;
+        let want_sync = !out_fence_fd.is_null() && cb.add_completion_sync_file().is_ok();
         {
             let mut enc = cb
                 .blit_command_encoder()
@@ -3574,9 +3740,46 @@ pub extern "C" fn xm2v_host_dmabuf_blit_texture(
                 .map_err(|e| format!("dmabuf end_encoding: {e:?}"))?;
         }
         cb.commit().map_err(|e| format!("dmabuf commit: {e:?}"))?;
-        let _ = cb.wait_until_completed();
-        if cb.status() != CommandBufferStatus::Completed {
+        if want_sync {
+            match cb.export_completion_sync_file() {
+                Ok(Some(fd)) => {
+                    if cb.status() == CommandBufferStatus::Error {
+                        drop(fd);
+                        return Err(format!("dmabuf blit status={:?}", cb.status()));
+                    }
+                    unsafe { *out_fence_fd = fd.into_raw_fd() };
+                    return Ok(true);
+                }
+                Ok(None) => {
+                    if cb.status() == CommandBufferStatus::Error {
+                        return Err(format!("dmabuf blit status={:?}", cb.status()));
+                    }
+                    if !out_host_waited.is_null() {
+                        unsafe { *out_host_waited = true };
+                    }
+                    return Ok(true);
+                }
+                Err(e) => {
+                    eprintln!("xm2v_host_dmabuf_blit_sync: export_completion_sync_file failed: {e:?}; falling back to host wait");
+                    cb.wait_until_completed()
+                        .map_err(|we| format!("dmabuf wait_until_completed: {we:?}"))?;
+                    if cb.status() == CommandBufferStatus::Error {
+                        return Err(format!("dmabuf blit status={:?}", cb.status()));
+                    }
+                    if !out_host_waited.is_null() {
+                        unsafe { *out_host_waited = true };
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        cb.wait_until_completed()
+            .map_err(|e| format!("dmabuf wait_until_completed: {e:?}"))?;
+        if cb.status() == CommandBufferStatus::Error {
             return Err(format!("dmabuf blit status={:?}", cb.status()));
+        }
+        if !out_host_waited.is_null() {
+            unsafe { *out_host_waited = true };
         }
         Ok(true)
     })
@@ -3586,6 +3789,19 @@ pub extern "C" fn xm2v_host_dmabuf_blit_texture(
 #[no_mangle]
 pub extern "C" fn xm2v_host_dmabuf_release(db: *mut HostDmaBuf) {
     release(db);
+}
+
+#[cfg(unix)]
+#[no_mangle]
+pub extern "C" fn xm2v_host_dump_work_counts(dev: *const Device, path: *const c_char) -> bool {
+    guard(false, || {
+        let dev = get(dev)?;
+        let path = cstr_opt(path).ok_or_else(|| "null path".to_string())?;
+        let wc = dev.work_counts();
+        let text = format!("{wc:#?}\n");
+        std::fs::write(path, text).map_err(|e| format!("write work_counts: {e}"))?;
+        Ok(true)
+    })
 }
 
 /* Guest-callable DMA-BUF direct scanout stubs for local (in-process) libxnu_m2v.dylib;
@@ -3605,3 +3821,33 @@ pub extern "C" fn xm2v_dmabuf_present(
 
 #[no_mangle]
 pub extern "C" fn xm2v_dmabuf_release_surface(_dev: *mut Device, _surface_id: u32) {}
+
+#[no_mangle]
+pub extern "C" fn xm2v_present_mark(
+    _cb: *mut CommandBuffer,
+    _dev: *mut Device,
+    _tex: *mut Texture,
+    _surface_id: u32,
+    _write_seq: u64,
+    _width: u32,
+    _height: u32,
+    _pixel_format: u64,
+) {}
+
+#[no_mangle]
+pub extern "C" fn xm2v_command_buffer_wait_and_present(
+    cb: *mut CommandBuffer,
+    timeout_ms: u64,
+    _dev: *mut Device,
+    _tex: *mut Texture,
+    _surface_id: u32,
+    _width: u32,
+    _height: u32,
+    _pixel_format: u64,
+    out_presented: *mut bool,
+) -> bool {
+    if !out_presented.is_null() {
+        unsafe { *out_presented = false };
+    }
+    xm2v_command_buffer_wait_until_completed(cb, timeout_ms)
+}

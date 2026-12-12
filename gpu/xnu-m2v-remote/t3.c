@@ -151,6 +151,30 @@ int main(int argc, char **argv) {
         xm2v_texture_release(ct);
     }
 
+    // 4b. an invalid texture creation (unknown pixel format) fails either immediately (local) or when used by a command buffer (remote async)
+    {
+        Xm2vTextureDesc bad = { 2, 999999, 16, 16, 1, 1, 1, 1, 16, 5, XM2V_SWIZZLE_DEFAULT };
+        Xm2vTexture *bt = xm2v_texture_new(dev, &bad);
+        if (bt) {
+            Xm2vCommandBuffer *cb = xm2v_command_buffer_new(q); CK(cb);
+            Xm2vRenderPassDesc rp; memset(&rp, 0, sizeof rp);
+            rp.color_attachment_count = 1; rp.color_attachments[0].at.texture = bt;
+            rp.color_attachments[0].at.load_action = 2; rp.color_attachments[0].at.store_action = 1;
+            Xm2vRenderEncoder *e = xm2v_render_encoder_new(cb, &rp);
+            if (e) xm2v_render_encoder_end(e);
+            xm2v_command_buffer_commit(cb);
+            bool wok = xm2v_command_buffer_wait_until_completed(cb, 0);
+            uint32_t st = xm2v_command_buffer_status(cb);
+            char ebuf[256] = {0};
+            size_t elen = xm2v_command_buffer_error(cb, ebuf, sizeof ebuf);
+            EXPECT(!wok && st == 5 && elen > 0, "async failed texture in render pass: wok=%d st=%u err='%s'", wok, st, ebuf);
+            xm2v_command_buffer_release(cb);
+            xm2v_texture_release(bt);
+        } else {
+            EXPECT(bt == 0, "local sync failed texture returned NULL");
+        }
+    }
+
     // 5. the renderer dies
     if (argc > 4) {
         Xm2vCommandBuffer *cb = xm2v_command_buffer_new(q); CK(cb);

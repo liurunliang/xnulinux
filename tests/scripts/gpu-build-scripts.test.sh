@@ -93,6 +93,10 @@ check 'fetch-sources.sh, the unpacking failing half way: it stops, and src/mesa 
 rm "$T/tar-fails"
 /bin/bash "$M/scripts/fetch-sources.sh" > "$T/out" 2>&1; s=$?
 check '... the next run unpacks it whole' [ $s = 0 -a -e "$M/src/mesa/meson.build" -a ! -e "$M/src/mesa/half-unpacked" ]
+rm -rf "$M/src/metal2vulkan" "$M/src/mesa"
+echo cut > "$T/curl"
+/bin/bash "$M/scripts/fetch-sources.sh" --m2v-only > "$T/out" 2>&1; s=$?
+check 'fetch-sources.sh --m2v-only fetches metal2vulkan without downloading mesa' [ $s = 0 -a -d "$M/src/metal2vulkan/.git" -a ! -e "$M/src/mesa" ]
 
 # ---- gpu/venus/build-darwin.sh: uv where its installer puts it (~/.local/bin), which the script's own PATH leaves out
 if [ -x /opt/homebrew/bin/python3 ]; then

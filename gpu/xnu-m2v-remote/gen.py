@@ -25,9 +25,9 @@ xm2v_render_encoder_set_viewports xm2v_render_encoder_set_scissor_rects
 xm2v_shared_event_notify xm2v_shared_event_wait_until xm2v_pixel_format_is_ycbcr xm2v_command_buffer_status xm2v_command_buffer_new xm2v_command_buffer_release xm2v_texture_gpu_resource_id xm2v_sampler_gpu_resource_id xm2v_buffer_gpu_address
 xm2v_argument_encoder_set_argument_buffer xm2v_argument_encoder_set_argument_buffer_array_element xm2v_argument_encoder_set_buffer
 xm2v_argument_encoder_set_texture xm2v_argument_encoder_set_sampler xm2v_argument_encoder_set_compute_pipeline
-xm2v_argument_encoder_set_render_pipeline xm2v_dmabuf_present xm2v_dmabuf_release_surface'''.split())
+xm2v_argument_encoder_set_render_pipeline xm2v_dmabuf_present xm2v_dmabuf_release_surface xm2v_present_mark xm2v_command_buffer_wait_and_present'''.split())
 # creations answered (ok or not): rare, and their callers act on a failure
-SYNC_NEW = set('''xm2v_texture_new xm2v_library_new_function xm2v_library_new_extern_function xm2v_compute_pipeline_new xm2v_function_new_argument_encoder
+SYNC_NEW = set('''xm2v_library_new_function xm2v_library_new_extern_function xm2v_compute_pipeline_new xm2v_function_new_argument_encoder
 xm2v_argument_encoder_new_nested xm2v_shared_event_new_with_handle xm2v_shared_event_new_handle'''.split())
 SYNC_BOOL = set('''xm2v_device_supports_family xm2v_device_supports_texture_sample_count xm2v_device_has_unified_memory'''.split())
 # buffers the GPU may write: (function, parameter)
@@ -117,7 +117,9 @@ for ret, name, params in protos:
     for i, (k, base, n) in enumerate(kinds):
         # a null handle after the first is the caller's (it unbinds, or the bridge says what is wrong with it); an id
         # that names nothing is not
-        if k == 'h': s.append(f'    uint64_t i{i} = sv_u64(&m); {base} *a{i} = sv_obj(i{i}); if (!a{i}{" && i%d" % i if i else ""}) {{ sv_null(h.op, {i}); {"sv_set(nid, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}'); args.append(f'a{i}')
+        if k == 'h':
+            taint = f'sv_taint_for_obj(i0, h.op, {i}); ' if (i > 0 and kinds[0][0] == 'h') else ''
+            s.append(f'    uint64_t i{i} = sv_u64(&m); {base} *a{i} = sv_obj(i{i}); if (!a{i}{" && i%d" % i if i else ""}) {{ sv_null(h.op, {i}); {taint}{"sv_set(nid, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}'); args.append(f'a{i}')
         elif k == 'b': s.append(f'    {base} *a{i} = sv_blob(&m, sizeof({base}));'); args.append(f'a{i}')
         elif k == 'z': s.append(f'    const char *a{i} = sv_str(&m);'); args.append(f'a{i}')
         elif base in ('float', 'double'): s.append(f'    double a{i} = sv_f64(&m);'); args.append(f'({base})a{i}')
@@ -125,7 +127,10 @@ for ret, name, params in protos:
     call = f'{name}({", ".join(args)})'
     s.append(f'    if (sv_bad) {{ sv_short(h.op); {"sv_set(nid, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}')
     if isnew:
-        s.append(f'    void *o = {call}; sv_set_kind(nid, o, K_{rbase}); if (!o) sv_fail(h.op);')
+        if rbase in ('Xm2vComputeEncoder', 'Xm2vBlitEncoder'):
+            s.append(f'    void *o = {call}; sv_set_kind(nid, o, K_{rbase}); if (o) sv_set_obj_cb(nid, i0); else {{ sv_fail(h.op); sv_taint_cb(i0, xm2v_last_error()); }}')
+        else:
+            s.append(f'    void *o = {call}; sv_set_kind(nid, o, K_{rbase}); if (!o) sv_fail(h.op);')
         if sync: s.append('    sv_answer_u64(h.req, o != 0);')
     elif sync: s.append(f'    sv_answer_u64(h.req, (uint64_t){call});')
     elif ret == 'bool': s.append(f'    if (!{call}) sv_fail(h.op);')

@@ -1,9 +1,11 @@
 # xnu-m2v-remote: the Metal device's renderer on another machine
 
 The hosted macOS draws on a GPU that is not in its machine: an arm64 host without one, and an x86_64 machine with one
-beside it. The cut is the C interface between the Metal plugin and metal2vulkan (`xnu_m2v.h`, 164 functions, in
-`gpu/xnu-cpu-metal/src/xnu-m2v-bridge`): the bridge itself builds and runs unchanged on Linux x86_64 with the machine's
-Vulkan driver, and in the hosted system `libxnu_m2v.dylib` sends each call there. The plugin is not changed.
+beside it. The cut is the C interface between the Metal plugin and metal2vulkan (`xnu_m2v.h`, 175 functions, in
+`gpu/xnu-cpu-metal/src/xnu-m2v-bridge`, wire protocol `XR_VERSION` 12): the bridge itself builds and runs unchanged on Linux x86_64 with the machine's
+Vulkan driver, and in the hosted system `libxnu_m2v.dylib` sends each call there.
+
+On x86_64 direct scanout (`$XNUD_DMABUF_SOCK`, `dmabuf_proto.h` `XM2V_DMABUF_VERSION` 3), display frames avoid CPU readback and GPU completion round-trips: `client.c` flushes one-way `OP_xm2v_present_mark` right after `commit` carrying a monotonic per-surface `write_seq`, `server.c` records a queue-ordered blit into a 3-BO DMA-BUF ring and exports a `sync_file` fence via `SCM_RIGHTS` in one-way `XM2V_DMABUF_OP_PRESENT`, and `xnud` matches `(surface_id, write_seq)` exactly, commits with plane `IN_FENCE_FD` (falling back to epoll fence wait if unsupported), and sends async `XM2V_DMABUF_OP_RELEASED` when a BO retires.
 
 It is an option, chosen on the host: `GPU=remote` and `GPU_REMOTE=host:port` for `scripts/xnulinux-boot.sh` (or in
 `/etc/xnulinux.conf`). The library in the bundle is then one that is either (`switch.c`): without the boot-arg the boot
