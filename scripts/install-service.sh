@@ -15,7 +15,17 @@ case "$ARCH" in
     FKI_SERVICE=xnulinux-fki.service
     ;;
   x86_64)
-    BOOT=scripts/x86-boot.sh
+    if [ -f "$P/scripts/x86-boot.sh" ]; then
+      BOOT=scripts/x86-boot.sh
+    elif [ -f "$(dirname "$0")/x86-boot.sh" ]; then
+      P=$(cd "$(dirname "$0")" && pwd)
+      BOOT=x86-boot.sh
+    elif [ -f /usr/libexec/xnulinux/x86-boot.sh ]; then
+      P=/usr/libexec/xnulinux
+      BOOT=x86-boot.sh
+    else
+      BOOT=scripts/x86-boot.sh
+    fi
     CONF=/etc/xnulinux-x86.conf
     REMOVE_FKI='scripts/x86-boot.sh remove-grub'
     FKI_SERVICE=

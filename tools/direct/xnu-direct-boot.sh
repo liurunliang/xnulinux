@@ -74,6 +74,7 @@ MAC_SYSTEM_ID=${MAC_SYSTEM_ID:-auto}
 DRM_CARD=${DRM_CARD:-}
 DRM_CONNECTOR=${DRM_CONNECTOR:-}
 DRM_MODE=${DRM_MODE:-}
+DRM_PROBE_SLEEP=${DRM_PROBE_SLEEP:-0.5}
 DRM_REL_MOUSE=${DRM_REL_MOUSE:-0}
 DRM_NATURAL_SCROLL=${DRM_NATURAL_SCROLL:-1}
 FB_WIDTH=${FB_WIDTH:-auto}
@@ -151,6 +152,26 @@ tty_print() {
 
 host_has_5lvl() {
   [ -r "$PROC_ROOT/cpuinfo" ] && grep -m1 "address sizes" "$PROC_ROOT/cpuinfo" 2>/dev/null | grep -q "57 bits virtual"
+}
+
+host_waiting_for_pci_gpu() {
+  local pdev cls v rdev have_pci_gpu=0
+  for pdev in "$SYSFS_ROOT"/bus/pci/devices/*; do
+    [ -r "$pdev/class" ] && [ -r "$pdev/vendor" ] || continue
+    cls=$(tr -d '[:space:]' < "$pdev/class" 2>/dev/null || true)
+    v=$(tr -d '[:space:]' < "$pdev/vendor" 2>/dev/null || true)
+    case "${cls,,}:${v,,}" in
+      0x03*:0x1002|0x03*:0x10de|0x03*:0x8086)
+        have_pci_gpu=1
+        break
+        ;;
+    esac
+  done
+  [ "$have_pci_gpu" = 1 ] || return 1
+  for rdev in "$SYSFS_ROOT"/class/drm/renderD*; do
+    [ -r "$rdev/device/vendor" ] && return 1
+  done
+  return 0
 }
 
 find_module_ko() {
@@ -444,6 +465,7 @@ if base and size >= 0x4006:
 resolve_display() {
   if [ "$FB_WIDTH" = "auto" ] || [ "$FB_HEIGHT" = "auto" ] || [ "$FB_HZ" = "auto" ]; then
     local args=() probe_out="" tries="${DRM_PROBE_RETRIES:-1}" i=0
+    local DRM_CARD_P="" DRM_CONNECTOR_P="" DRM_WIDTH=0 DRM_HEIGHT=0 DRM_HZ=60 DRM_MM_WIDTH=0 DRM_MM_HEIGHT=0 DRM_HIDPI=0
     [ -n "$DRM_CARD" ] && args+=(--card "$DRM_CARD")
     [ -n "$DRM_CONNECTOR" ] && args+=(--connector "$DRM_CONNECTOR")
     [ -n "$DRM_MODE" ] && args+=(--mode "$DRM_MODE")
@@ -453,28 +475,37 @@ resolve_display() {
     fi
     while true; do
       i=$((i + 1))
+      DRM_CARD_P="" DRM_CONNECTOR_P="" DRM_WIDTH=0 DRM_HEIGHT=0 DRM_HZ=60 DRM_MM_WIDTH=0 DRM_MM_HEIGHT=0 DRM_HIDPI=0
       if probe_out=$("$XNUD_BIN" --probe "${args[@]}"); then
+        while IFS='=' read -r k v; do
+          case "$k" in
+            DRM_CARD)      DRM_CARD_P="$v" ;;
+            DRM_CONNECTOR) DRM_CONNECTOR_P="$v" ;;
+            DRM_WIDTH)     DRM_WIDTH="$v" ;;
+            DRM_HEIGHT)    DRM_HEIGHT="$v" ;;
+            DRM_HZ)        DRM_HZ="$v" ;;
+            DRM_MM_WIDTH)  DRM_MM_WIDTH="$v" ;;
+            DRM_MM_HEIGHT) DRM_MM_HEIGHT="$v" ;;
+            DRM_HIDPI)     DRM_HIDPI="$v" ;;
+          esac
+        done <<< "$probe_out"
+        local card_base="" is_platform=0
+        card_base=$(basename "${DRM_CARD_P:-}")
+        if [ -z "$DRM_CARD" ] && { [[ "$DRM_CONNECTOR_P" == Unknown-* ]] || [ -z "$card_base" ] || [ ! -r "$SYSFS_ROOT/class/drm/$card_base/device/vendor" ]; }; then
+          is_platform=1
+        fi
+        if [ "$is_platform" = 1 ] && [ "$i" -lt "$tries" ] && host_waiting_for_pci_gpu; then
+          sleep "$DRM_PROBE_SLEEP"
+          continue
+        fi
         break
       fi
       if [ "$i" -ge "$tries" ]; then
         log "failed to probe connected DRM KMS display after $tries attempt(s)"
         return 1
       fi
-      sleep 0.5
+      sleep "$DRM_PROBE_SLEEP"
     done
-    local DRM_CARD_P="" DRM_CONNECTOR_P="" DRM_WIDTH=0 DRM_HEIGHT=0 DRM_HZ=60 DRM_MM_WIDTH=0 DRM_MM_HEIGHT=0 DRM_HIDPI=0
-    while IFS='=' read -r k v; do
-      case "$k" in
-        DRM_CARD)      DRM_CARD_P="$v" ;;
-        DRM_CONNECTOR) DRM_CONNECTOR_P="$v" ;;
-        DRM_WIDTH)     DRM_WIDTH="$v" ;;
-        DRM_HEIGHT)    DRM_HEIGHT="$v" ;;
-        DRM_HZ)        DRM_HZ="$v" ;;
-        DRM_MM_WIDTH)  DRM_MM_WIDTH="$v" ;;
-        DRM_MM_HEIGHT) DRM_MM_HEIGHT="$v" ;;
-        DRM_HIDPI)     DRM_HIDPI="$v" ;;
-      esac
-    done <<< "$probe_out"
     PROBED_DRM_CARD="$DRM_CARD_P"
     PROBED_DRM_CONN="$DRM_CONNECTOR_P"
     [ "$FB_WIDTH" = "auto" ] && FB_WIDTH="$DRM_WIDTH"
@@ -1036,8 +1067,9 @@ start_xnud() {
     --hotkey-pid "$$"
     --rootfs "$ROOTFS"
   )
+  local eff_card="${DRM_CARD:-$PROBED_DRM_CARD}"
   [ -e "$DEV_ROOT/fki-bus" ] && args+=(--bus-dev "$DEV_ROOT/fki-bus")
-  [ -n "$DRM_CARD" ] && args+=(--card "$DRM_CARD")
+  [ -n "$eff_card" ] && args+=(--card "$eff_card")
   [ -n "$DRM_CONNECTOR" ] && args+=(--connector "$DRM_CONNECTOR")
   [ -n "$DRM_MODE" ] && args+=(--mode "$DRM_MODE")
   [ "$DRM_REL_MOUSE" = "1" ] && args+=(--relative-mouse)
@@ -1148,15 +1180,27 @@ import fcntl, os, sys
 try:
     fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY)
     try:
-        fcntl.ioctl(fd, 0x4B3A, 0)  # KDSETMODE -> KD_TEXT
+        # Cycle KD_GRAPHICS -> KD_TEXT so fbcon re-commits its CRTC even if VT
+        # was already in KD_TEXT when a DRM master exited without restoring it.
+        if sys.argv[2] == "1":
+            try:
+                fcntl.ioctl(fd, 0x4B3A, 1)  # KD_GRAPHICS
+            except OSError:
+                pass
+        fcntl.ioctl(fd, 0x4B3A, 0)  # KD_TEXT
     finally:
         os.close(fd)
 except OSError:
     pass
-' "$DIRECT_TTY" 2>/dev/null || true
+' "$DIRECT_TTY" "$([ "$PROC_ROOT" = "/proc" ] && echo 1 || echo 0)" 2>/dev/null || true
     fi
+    local fb_blank
+    for fb_blank in "$SYSFS_ROOT"/class/graphics/fb*/blank; do
+      [ -w "$fb_blank" ] && printf '0\n' > "$fb_blank" 2>/dev/null || true
+    done
     command -v chvt >/dev/null 2>&1 && chvt 1 2>/dev/null || true
     stty sane < "$DIRECT_TTY" 2>/dev/null || true
+    tty_print "\033[?25h"
   fi
 }
 
@@ -1279,8 +1323,8 @@ do_reboot_default() {
 stage_firmware_blobs() {
   local kc_fw="xnu/kc-x86_64.bin" tc_fw=""
   if [ "$KC" = "$FIRMWARE_DIR/$kc_fw" ] && \
-     { [ -z "$TRUSTCACHE" ] || [ "$TRUSTCACHE" = "$FIRMWARE_DIR/xnu/macos26-os.tc" ]; }; then
-    [ -n "$TRUSTCACHE" ] && tc_fw="xnu/macos26-os.tc"
+     { [ -z "$TRUSTCACHE" ] || [ "$(dirname "$TRUSTCACHE")" = "$FIRMWARE_DIR/xnu" ]; }; then
+    [ -n "$TRUSTCACHE" ] && tc_fw="xnu/$(basename "$TRUSTCACHE")"
     STAGE_KC_FW="$kc_fw"
     STAGE_TC_FW="$tc_fw"
     return 0
@@ -1419,12 +1463,13 @@ run_one_session() {
   [ -r "$ROOTFS" ] || { LAST_REASON="missing rootfs: $ROOTFS"; return 10; }
   [ -z "$TRUSTCACHE" ] || [ -r "$TRUSTCACHE" ] || { LAST_REASON="missing trustcache: $TRUSTCACHE"; return 10; }
 
-  # Release Plymouth boot splash (if any) before probing or claiming DRM master.
-  if [ "$PROC_ROOT" = "/proc" ] && command -v plymouth >/dev/null 2>&1; then
-    plymouth quit 2>/dev/null || true
+  # Release Plymouth boot splash and let udev finish coldplug before probing DRM/PCI GPUs.
+  if [ "$PROC_ROOT" = "/proc" ]; then
+    command -v plymouth >/dev/null 2>&1 && plymouth quit 2>/dev/null || true
+    command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=10 2>/dev/null || true
   fi
 
-  if ! DRM_PROBE_RETRIES="${DRM_PROBE_RETRIES:-10}" resolve_all; then
+  if ! DRM_PROBE_RETRIES="${DRM_PROBE_RETRIES:-16}" resolve_all; then
     LAST_REASON="hardware/display/GPU resolution failed"
     log "ERROR: $LAST_REASON"
     return 10
@@ -1483,21 +1528,21 @@ run_one_session() {
 
   local disk_args=()
   if [ -n "$ROOT_UUID" ]; then
-    disk_args=(disk="$ROOTFS" root_uuid="$ROOT_UUID")
+    disk_args=(disk="\"$ROOTFS\"" root_uuid="$ROOT_UUID")
     [ -n "$BOOT_UUID" ] && disk_args+=(boot_uuid="$BOOT_UUID")
     [ -n "$PREBOOT_UUID" ] && disk_args+=(preboot_uuid="$PREBOOT_UUID")
   else
-    disk_args=(hostdisk="$ROOTFS" hostdisk_rw=1)
-    [ -n "$DATA_DISK" ] && disk_args+=(disk="$DATA_DISK")
+    disk_args=(hostdisk="\"$ROOTFS\"" hostdisk_rw=1)
+    [ -n "$DATA_DISK" ] && disk_args+=(disk="\"$DATA_DISK\"")
   fi
 
   local fb_scale=1
   [ "$FB_HIDPI" = "1" ] && fb_scale=2
   local fb_args=(fb_width="$FB_WIDTH" fb_height="$FB_HEIGHT" fb_hz="$FB_HZ" fb_scale="$fb_scale" fb_dump_ms=0)
 
-  local id_args=(model="$MAC_MODEL" serial="$MAC_SERIAL")
-  [ -n "$MAC_SYSTEM_ID" ] && id_args+=(system_id="$MAC_SYSTEM_ID")
-  [ -n "$GPU_MODEL" ] && id_args+=(gpu_model="$GPU_MODEL")
+  local id_args=(model="\"$MAC_MODEL\"" serial="\"$MAC_SERIAL\"")
+  [ -n "$MAC_SYSTEM_ID" ] && id_args+=(system_id="\"$MAC_SYSTEM_ID\"")
+  [ -n "$GPU_MODEL" ] && id_args+=(gpu_model="\"$GPU_MODEL\"")
   [ -n "$GPU_VENDOR" ] && [ "$GPU_VENDOR" != "0" ] && id_args+=(gpu_vendor="$GPU_VENDOR")
   [ -n "$GPU_VRAM_MB" ] && [ "$GPU_VRAM_MB" != "0" ] && id_args+=(gpu_vram_mb="$GPU_VRAM_MB")
 
@@ -1526,9 +1571,9 @@ run_one_session() {
   insmod "$xnu_ko" mode=4 image="$kc_fw" \
     ram_mb="$EFF_RAM_MB" cpus="$EFF_CPUS" idle_max=0 \
     "${disk_args[@]}" \
-    console_in="$CONSOLE_IN" input_in="$INPUT_IN" keystore="$KEYSTORE" nvram="$NVRAM" \
+    console_in="\"$CONSOLE_IN\"" input_in="\"$INPUT_IN\"" keystore="\"$KEYSTORE\"" nvram="\"$NVRAM\"" \
     "${id_args[@]}" "${fb_args[@]}" \
-    boot_args="$BOOT_ARGS" \
+    boot_args="\"$BOOT_ARGS\"" \
     "${xnu_extra[@]}" \
     > "$RUN_DIR/xnu-insmod.log" 2>&1 &
   XNU_PID=$!

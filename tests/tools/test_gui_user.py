@@ -2,6 +2,7 @@
 
 import importlib.util
 import plistlib
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -22,7 +23,17 @@ class DesktopOverlayTest(unittest.TestCase):
             records = {
                 "SystemVersion.plist": {"ProductVersion": "26.7.3", "ProductBuildVersion": "25G342"},
                 "admin.plist": {"users": ["root"], "groupmembers": ["ROOT-GUID"]},
-                "disabled.plist": {"com.example.disabled": True, "com.apple.Spotlight": True},
+                "disabled.plist": {
+                    "com.example.disabled": True,
+                    "com.apple.Spotlight": True,
+                    "com.apple.WindowServer": True,
+                    "com.apple.loginwindow": True,
+                    "com.apple.CoreDisplay": True,
+                    "com.apple.screensharingd": True,
+                    "com.apple.bluetoothd": True,
+                    "com.apple.airportd": True,
+                    "com.apple.AirPlayXPCHelper": True,
+                },
                 "com.apple.loginwindow.plist": {"RetriesUntilHint": 4},
                 "user-com.apple.loginwindow.plist": {"KeepThisSetting": True},
                 "user-.GlobalPreferences.plist": {"AppleLanguages": ["en"]},
@@ -31,6 +42,8 @@ class DesktopOverlayTest(unittest.TestCase):
                 (share / name).write_bytes(plistlib.dumps(value))
             overlay = work / "desktop.tar"
             bundle = work / "XnuCpuMetal.bundle"
+            (bundle / "Contents/MacOS").mkdir(parents=True)
+            (bundle / "Contents/MacOS/XnuCpuMetal").write_bytes(b"metal")
             desktop.build_desktop_overlay(overlay, share, bundle, "guest", "local-password", 502, True)
 
             with tarfile.open(overlay) as archive:
@@ -69,7 +82,44 @@ class DesktopOverlayTest(unittest.TestCase):
                     "Library/Application Support/xnulinux/libxnu_prelogin_win.dylib",
                 ):
                     self.assertNotIn(obsolete, names)
+                self.assertIn("System/Library/Extensions/XnuCpuMetal.bundle/Contents/MacOS/XnuCpuMetal", names)
+                self.assertNotIn("Library/GPUBundles/XnuCpuMetal.bundle/Contents/MacOS/XnuCpuMetal", names)
                 disabled = read("private/var/db/com.apple.xpc.launchd/disabled.plist")
                 self.assertTrue(disabled["com.example.disabled"])
                 self.assertFalse(disabled["com.apple.Spotlight"])
                 self.assertFalse(disabled["com.apple.metadata.mds"])
+                for label in (
+                    "com.apple.WindowServer",
+                    "com.apple.loginwindow",
+                    "com.apple.CoreDisplay",
+                    "com.apple.screensharingd",
+                    "com.apple.bluetoothd",
+                    "com.apple.airportd",
+                    "com.apple.AirPlayXPCHelper",
+                ):
+                    self.assertNotIn(label, disabled)
+
+    def test_build_prep_script_seeds_user_template_without_cp_acl(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mnt = root / "mnt"
+            shd = root / "share"
+            shd.mkdir()
+            (mnt / "private/var/db/dslocal/nodes/Default").mkdir(parents=True)
+            (mnt / "System/Library/CoreServices").mkdir(parents=True)
+            (mnt / "System/Library/CoreServices/SystemVersion.plist").write_bytes(b"sv")
+            (mnt / "System/Library/User Template/Non_localized/Library/Preferences").mkdir(parents=True)
+            (mnt / "System/Library/User Template/Non_localized/Library").chmod(0o700)
+            (mnt / "System/Library/User Template/Non_localized/Library/Preferences/a.plist").write_bytes(b"a")
+            (mnt / "System/Library/User Template/English.lproj/Desktop").mkdir(parents=True)
+            (mnt / "System/Library/User Template/English.lproj/Desktop/.localized").write_bytes(b"")
+
+            script = desktop.build_prep_script(mnt, shd, "xnu", 501, do_chown=False)
+            self.assertNotIn("cp -a", script)
+            subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True)
+
+            self.assertEqual((shd / "SystemVersion.plist").read_bytes(), b"sv")
+            self.assertEqual((mnt / "Users/xnu/Library/Preferences/a.plist").read_bytes(), b"a")
+            self.assertTrue((mnt / "Users/xnu/Desktop/.localized").is_file())
+            self.assertEqual((mnt / "Users/xnu/Library").stat().st_mode & 0o777, 0o700)
+            self.assertEqual((mnt / "Users/xnu").stat().st_mode & 0o777, 0o755)

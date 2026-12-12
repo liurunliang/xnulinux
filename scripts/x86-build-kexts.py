@@ -103,16 +103,32 @@ def build_object(source: Path, dest: Path, record: dict, extra_includes: list[st
 
 
 def main():
+    global OBJ_TREE, OUT_ROOT
     ap = argparse.ArgumentParser(description="Compile native x86_64 kext objects for xnulinux.")
+    ap.add_argument(
+        "--macos",
+        choices=("26", "15"),
+        default=os.environ.get("MACOS_VERSION", "26"),
+        help="Target macOS major version (default: 26)",
+    )
     ap.add_argument("names", nargs="*", default=list(DEFAULT_KEXTS.keys()),
                     help="Kext names to build (default: all native x86_64 kexts)")
     ap.add_argument("-I", dest="includes", action="append", default=[])
     ap.add_argument("-D", dest="defines", action="append", default=[])
     args = ap.parse_args()
 
+    if args.macos == "15":
+        OBJ_TREE = ROOT / "build/xnu-x86_64-15/obj/DEVELOPMENT_X86_64"
+        OUT_ROOT = ROOT / "build/macos15-intel/native-kexts"
+        xnu_tree = ROOT / "build/xnu-x86_64-15/xnu"
+        if "XNU_MACOS15" not in args.defines:
+            args.defines.append("XNU_MACOS15")
+    else:
+        xnu_tree = ROOT / "build/xnu-x86_64/xnu"
+
     # Keep EXTERNAL_HEADERS/linux64 in sync with xnu-patches/include/linux64*.h on incremental builds.
     l64_src = ROOT / "xnu-patches/include"
-    l64_dst = ROOT / "build/xnu-x86_64/xnu/EXTERNAL_HEADERS/linux64"
+    l64_dst = xnu_tree / "EXTERNAL_HEADERS/linux64"
     if l64_dst.is_dir():
         for hdr in l64_src.glob("linux64*.h"):
             dst = l64_dst / hdr.name

@@ -5,8 +5,10 @@
 Requires scripts/x86-xnu-fetch.py and scripts/x86-xnu-build-toolchain.py to have succeeded.
 Runs completely offline / sandboxed.
 """
+import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,15 +20,81 @@ PREFIX = TC / "toolchain"
 SDK = DVM / "toolchains/sdks/MacOSX26.1.sdk"
 X12377 = DVM / "out/x12377"
 KDK = X12377 / "kdk"
-WORK = ROOT / "build/xnu-x86_64"
+
+PROFILES = {
+    "26": {
+        "xnu_dir": DVM / "out/x12377",
+        "work": ROOT / "build/xnu-x86_64",
+        "patch_dir": ROOT / "xnu-patches-x86_64",
+        "macos_min": "26.0",
+        "sdk_ver": "26.1",
+        "darwin_ver": "25.5.0",
+        "xnu_ver": "12377.121.6",
+        "strip_26_iig": False,
+        "extra_ext_hdrs": None,
+        "copy_avail_to_sdk": True,
+    },
+    "15": {
+        "xnu_dir": DVM / "out/x11417",
+        "work": ROOT / "build/xnu-x86_64-15",
+        "patch_dir": ROOT / "xnu-patches-x86_64/macos15",
+        "macos_min": "15.0",
+        "sdk_ver": "15.5",
+        "darwin_ver": "24.6.0",
+        "xnu_ver": "11417.140.69",
+        "strip_26_iig": True,
+        "extra_ext_hdrs": X12377 / "xnu-m/EXTERNAL_HEADERS",
+        "copy_avail_to_sdk": False,
+    },
+}
+
+PROFILE = PROFILES["26"]
+XNU_SRC_ROOT = PROFILE["xnu_dir"]
+WORK = PROFILE["work"]
 TREE = WORK / "xnu"
 FAKEROOT = WORK / "fakeroot"
 OBJROOT = WORK / "obj"
 SYMROOT = WORK / "sym"
 DSTROOT = WORK / "dst"
 LOGS = WORK / "logs"
-LLVM_BIN = Path(os.environ.get("LLVM_BIN", "/usr/lib/llvm-19/bin"))
+LLVM_BIN_DEFAULT_VERSIONS = (19, 20, 21, 18)
 JOBS = int(os.environ.get("JOBS", str(os.cpu_count() or 8)))
+
+
+def _select_profile(macos: str):
+    global PROFILE, XNU_SRC_ROOT, WORK, TREE, FAKEROOT, OBJROOT, SYMROOT, DSTROOT, LOGS
+    PROFILE = PROFILES[macos]
+    XNU_SRC_ROOT = PROFILE["xnu_dir"]
+    WORK = PROFILE["work"]
+    TREE = WORK / "xnu"
+    FAKEROOT = WORK / "fakeroot"
+    OBJROOT = WORK / "obj"
+    SYMROOT = WORK / "sym"
+    DSTROOT = WORK / "dst"
+    LOGS = WORK / "logs"
+
+
+def _detect_llvm_bin() -> Path:
+    req = ("clang", "dsymutil")
+    env_bin = os.environ.get("LLVM_BIN")
+    if env_bin:
+        cand = Path(env_bin)
+        if all((cand / t).is_file() for t in req):
+            return cand
+        raise SystemExit(f"x86-xnu-build: LLVM_BIN={env_bin} is missing {', '.join(req)}")
+    for ver in LLVM_BIN_DEFAULT_VERSIONS:
+        cand = Path(f"/usr/lib/llvm-{ver}/bin")
+        if all((cand / t).is_file() for t in req):
+            return cand
+    clang_path = shutil.which("clang")
+    if clang_path:
+        cand = Path(clang_path).resolve().parent
+        if all((cand / t).is_file() for t in req):
+            return cand
+    raise SystemExit("x86-xnu-build: missing LLVM toolchain (install llvm-19 clang-19 lld-19 or set LLVM_BIN)")
+
+
+LLVM_BIN = _detect_llvm_bin()
 
 
 def run(argv, cwd=None, env=None, log=None):
@@ -43,13 +111,13 @@ def run(argv, cwd=None, env=None, log=None):
 def prepare_tree():
     WORK.mkdir(parents=True, exist_ok=True)
     LOGS.mkdir(parents=True, exist_ok=True)
-    src = X12377 / "xnu-m"
+    src = XNU_SRC_ROOT / "xnu-m"
     fresh = not TREE.exists()
     if fresh:
         run(["git", "-C", src, "worktree", "add", "--detach", TREE, "HEAD"])
-    # Apply the 5 generic Linux host-build patches + xnulinux xnu-patches-x86_64/*.patch.
+    # Apply the 5 generic Linux host-build patches + xnulinux patches for the selected macOS profile.
     if fresh or os.environ.get("XNU_APPLY_PATCHES") == "1":
-        for patch_dir in (DVM / "compat/xnu-linux/linux/patches", ROOT / "xnu-patches-x86_64"):
+        for patch_dir in (DVM / "compat/xnu-linux/linux/patches", PROFILE["patch_dir"]):
             if not patch_dir.exists():
                 continue
             for p in sorted(patch_dir.glob("*.patch")):
@@ -87,7 +155,7 @@ def write_linux_mk() -> Path:
         "XCRUN": TC / "bin/xcrun",
         "SDKROOT_RESOLVED": SDK,
         "HOST_SDKROOT_RESOLVED": "/",
-        "SDKVERSION": "26.1",
+        "SDKVERSION": PROFILE["sdk_ver"],
         "PLATFORM": "MacOSX",
         "HOST_PLATFORM": "Linux",
         "HOST_OS_VERSION": "",
@@ -144,6 +212,14 @@ def seed_iig(obj_base: Path):
             t = dst_iig / rel
             t.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(f, t)
+            if PROFILE["strip_26_iig"] and t.name in ("IOService.iig.cpp", "IOUserServer.iig.cpp"):
+                txt = t.read_text()
+                if t.name == "IOService.iig.cpp":
+                    txt = re.sub(r"#if KERNEL\s+case IOService_CreatePMAssertion_ID:.*?#endif /\* !KERNEL \*/\n", "", txt, flags=re.S)
+                    txt = re.sub(r"#if KERNEL\s+case IOService_ReleasePMAssertion_ID:.*?#endif /\* !KERNEL \*/\n", "", txt, flags=re.S)
+                else:
+                    txt = re.sub(r"#if KERNEL\s+case IOUserServer_Panic_ID:.*?#endif /\* !KERNEL \*/\n", "", txt, flags=re.S)
+                t.write_text(txt)
             os.utime(t, None)
 
 
@@ -155,7 +231,7 @@ def base_env(mk: Path) -> dict:
         "GUNYAH_LINUX_CC": str(TC / "bin/target-clang"),
         "GUNYAH_LINUX_CXX": str(TC / "bin/target-clang++"),
         "GUNYAH_LINUX_C_SUPPORT": "0",
-        "GUNYAH_APPLE_TARGET": "x86_64-apple-macos26.0",
+        "GUNYAH_APPLE_TARGET": f"x86_64-apple-macos{PROFILE['macos_min']}",
         "KERNEL_SDKROOT": str(FAKEROOT),
         "PATH": os.pathsep.join([
             str(DVM / "compat/droidvm-linux/shims"),
@@ -183,14 +259,15 @@ def build_fakeroot(mk: Path):
     # 1. AvailabilityVersions
     avail_obj = WORK / "availability"
     run([
-        "make", "-C", X12377 / "refer-AvailabilityVersions", "install", f"-j{JOBS}",
+        "make", "-C", XNU_SRC_ROOT / "refer-AvailabilityVersions", "install", f"-j{JOBS}",
         f"OBJROOT={avail_obj}", f"SYMROOT={avail_obj}", f"DSTROOT={FAKEROOT}",
         f"CMAKE={shutil.which('cmake')}", f"NINJA={shutil.which('ninja')}",
     ], env=env, log=LOGS / "01-availability.log")
-    for name in ("usr/local/libexec/availability.pl", "usr/include/AvailabilityVersions.h"):
-        dst = SDK / name
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(FAKEROOT / name, dst)
+    if PROFILE["copy_avail_to_sdk"]:
+        for name in ("usr/local/libexec/availability.pl", "usr/include/AvailabilityVersions.h"):
+            dst = SDK / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(FAKEROOT / name, dst)
 
     # 2. libplatform & libdispatch headers
     for src_sub, dst_sub in (
@@ -198,11 +275,11 @@ def build_fakeroot(mk: Path):
         ("private", "usr/local/include"),
         ("private/platform", "System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform"),
     ):
-        shutil.copytree(X12377 / "refer-libplatform" / src_sub, FAKEROOT / dst_sub, dirs_exist_ok=True, symlinks=True)
+        shutil.copytree(XNU_SRC_ROOT / "refer-libplatform" / src_sub, FAKEROOT / dst_sub, dirs_exist_ok=True, symlinks=True)
 
     os_hdrs = FAKEROOT / "usr/local/include/os"
     os_hdrs.mkdir(parents=True, exist_ok=True)
-    for h in (X12377 / "refer-libdispatch/os").glob("*.h"):
+    for h in (XNU_SRC_ROOT / "refer-libdispatch/os").glob("*.h"):
         r = subprocess.run([
             "unifdef", "-DKERNEL=1", "-DOS_FIREHOSE_SPI=1",
             "-DOS_VOUCHER_ACTIVITY_SPI_TYPES=1", "-UOS_VOUCHER_ACTIVITY_SPI", str(h),
@@ -224,9 +301,9 @@ def build_fakeroot(mk: Path):
         "MACHINE_CONFIGS=NONE",
         "KERNEL_CONFIGS=DEVELOPMENT",
         f"KDKROOT={KDK}",
-        "DEPLOYMENT_TARGET_FLAGS=-mmacosx-version-min=26.0 -DXNU_TARGET_OS_OSX",
-        "RC_DARWIN_KERNEL_VERSION=25.5.0",
-        "RC_ProjectSourceVersion=12377.121.6",
+        f"DEPLOYMENT_TARGET_FLAGS=-mmacosx-version-min={PROFILE['macos_min']} -DXNU_TARGET_OS_OSX",
+        f"RC_DARWIN_KERNEL_VERSION={PROFILE['darwin_ver']}",
+        f"RC_ProjectSourceVersion={PROFILE['xnu_ver']}",
         "BUILD_LTO=0", "BOUND_CHECKS=0", "BUILD_WERROR=0",
         f"MAKEJOBS=-j{JOBS}",
         f"OBJROOT={hdr_obj}", f"SYMROOT={hdr_sym}", f"DSTROOT={hdr_dst}",
@@ -241,7 +318,7 @@ def build_fakeroot(mk: Path):
     res_dir = subprocess.check_output([str(LLVM_BIN / "clang"), "-print-resource-dir"], text=True).strip()
     run([
         str(TC / "bin/target-clang"),
-        "-target", "x86_64-apple-macos26.0",
+        "-target", f"x86_64-apple-macos{PROFILE['macos_min']}",
         "-isysroot", str(SDK),
         "-ffreestanding", "-nostdinc", "-fno-stack-protector", "-mno-implicit-float",
         "-fblocks", "-O2", "-std=gnu11",
@@ -249,15 +326,15 @@ def build_fakeroot(mk: Path):
         "-DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1",
         "-DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0",
         "-Wno-packed", "-Wno-deprecated-declarations",
-        "-I", str(X12377 / "refer-libdispatch"),
+        "-I", str(XNU_SRC_ROOT / "refer-libdispatch"),
         "-I", str(kfw / "PrivateHeaders"),
         "-I", str(kfw / "Headers"),
         "-I", str(FAKEROOT / "usr/local/include/os"),
         "-I", str(FAKEROOT / "usr/local/include/firehose"),
-        "-I", str(X12377 / "xnu-m/EXTERNAL_HEADERS"),
+        "-I", str(XNU_SRC_ROOT / "xnu-m/EXTERNAL_HEADERS"),
         "-I", str(SDK / "usr/include"),
         "-I", f"{res_dir}/include",
-        "-c", str(X12377 / "refer-libdispatch/src/firehose/firehose_buffer.c"),
+        "-c", str(XNU_SRC_ROOT / "refer-libdispatch/src/firehose/firehose_buffer.c"),
         "-o", str(fh_build / "firehose_buffer.o"),
     ], env=env, log=LOGS / "03-firehose.log")
     fh_lib.unlink(missing_ok=True)
@@ -284,7 +361,7 @@ def build_x86_rt(mk: Path):
     env = base_env(mk)
     run([
         str(TC / "bin/target-clang"),
-        "-target", "x86_64-apple-macos26.0",
+        "-target", f"x86_64-apple-macos{PROFILE['macos_min']}",
         "-ffreestanding", "-nostdinc", "-fno-stack-protector", "-mno-implicit-float",
         "-O2", "-c", str(rt_src), "-o", str(rt_dir / "xnu_x86_rt.o"),
     ], env=env)
@@ -297,10 +374,12 @@ def build_kernel(mk: Path):
     build_x86_rt(mk)
     seed_iig(OBJROOT)
     fh_dir = FAKEROOT / "usr/local/lib/kernel-x86_64"
+    extra_ext = f"-idirafter {PROFILE['extra_ext_hdrs']} " if PROFILE["extra_ext_hdrs"] else ""
     cflags_extra = (
         f"-idirafter {FAKEROOT}/usr/local/include "
         f"-idirafter {KDK}/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders "
         f"-idirafter {KDK}/System/Library/KernelSupport "
+        f"{extra_ext}"
         "-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-unsafe-buffer-usage "
         "-Wno-missing-designated-field-initializers -Wno-suggest-override "
         "-Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override "
@@ -315,10 +394,10 @@ def build_kernel(mk: Path):
         f"KDKROOT={KDK}",
         f"CFLAGS_EXTRA={cflags_extra}",
         f"LD_KERNEL_ARCHIVES=-L{fh_dir} -lfirehose_kernel -lxnu_x86_rt",
-        "DEPLOYMENT_TARGET_FLAGS=-mmacosx-version-min=26.0 -DXNU_TARGET_OS_OSX",
-        "DEPLOYMENT_LINKER_FLAGS=-Wl,-macosx_version_min,26.0",
-        "RC_DARWIN_KERNEL_VERSION=25.5.0",
-        "RC_ProjectSourceVersion=12377.121.6",
+        f"DEPLOYMENT_TARGET_FLAGS=-mmacosx-version-min={PROFILE['macos_min']} -DXNU_TARGET_OS_OSX",
+        f"DEPLOYMENT_LINKER_FLAGS=-Wl,-macosx_version_min,{PROFILE['macos_min']}",
+        f"RC_DARWIN_KERNEL_VERSION={PROFILE['darwin_ver']}",
+        f"RC_ProjectSourceVersion={PROFILE['xnu_ver']}",
         "BUILD_LTO=0", "BOUND_CHECKS=0", "BUILD_WERROR=0",
         f"MAKEJOBS=-j{JOBS}",
         f"OBJROOT={OBJROOT}", f"SYMROOT={SYMROOT}", f"DSTROOT={DSTROOT}",
@@ -326,11 +405,20 @@ def build_kernel(mk: Path):
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Build x86_64 XNU kernel natively on Linux.")
+    ap.add_argument(
+        "--macos",
+        choices=("26", "15"),
+        default=os.environ.get("MACOS_VERSION", "26"),
+        help="Target macOS major version (26 = xnu-12377.121.6, 15 = xnu-11417.140.69; default: 26)",
+    )
+    args = ap.parse_args()
+    _select_profile(args.macos)
     prepare_tree()
     mk = write_linux_mk()
     build_fakeroot(mk)
     build_kernel(mk)
-    print("XNU 12377 X86_64 build succeeded!", flush=True)
+    print(f"XNU {PROFILE['xnu_ver']} X86_64 build succeeded!", flush=True)
 
 
 if __name__ == "__main__":

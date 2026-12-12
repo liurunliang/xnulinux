@@ -19,8 +19,30 @@ ROOT = Path(__file__).resolve().parents[1]
 DVM = ROOT / "build/dvm"
 LOCK = json.loads((DVM / "configs/env.lock.json").read_text())
 TC_LOCK = json.loads((DVM / "compat/xnu-linux/linux/sources.json").read_text())
-LLVM_BIN = Path(os.environ.get("LLVM_BIN", "/usr/lib/llvm-19/bin"))
 JOBS = int(os.environ.get("JOBS", str(os.cpu_count() or 8)))
+
+
+def _detect_llvm_bin() -> Path:
+    req = ("clang", "clang++", "llvm-config")
+    env_bin = os.environ.get("LLVM_BIN")
+    if env_bin:
+        cand = Path(env_bin)
+        if all((cand / t).is_file() for t in req):
+            return cand
+        raise SystemExit(f"x86-xnu-build-toolchain: LLVM_BIN={env_bin} is missing {', '.join(req)}")
+    for ver in (19, 20, 21, 18):
+        cand = Path(f"/usr/lib/llvm-{ver}/bin")
+        if all((cand / t).is_file() for t in req):
+            return cand
+    clang_path = shutil.which("clang")
+    if clang_path:
+        cand = Path(clang_path).resolve().parent
+        if all((cand / t).is_file() for t in req):
+            return cand
+    raise SystemExit("x86-xnu-build-toolchain: missing LLVM toolchain (install llvm-19 clang-19 lld-19 or set LLVM_BIN)")
+
+
+LLVM_BIN = _detect_llvm_bin()
 
 
 def sha256(path: Path) -> str:

@@ -163,11 +163,19 @@ mkdir -p "$TPREFIX/Library/GPUBundles" \
          "$TPREFIX/private/var/db/com.apple.xpc.launchd"
 
 if [ -d "$ARTIFACTS/XnuCpuMetal.bundle" ]; then
-  rm -rf "$TPREFIX/Library/GPUBundles/XnuCpuMetal.bundle"
-  cp -R "$ARTIFACTS/XnuCpuMetal.bundle" "$TPREFIX/Library/GPUBundles/XnuCpuMetal.bundle"
-  chown -R 0:0 "$TPREFIX/Library/GPUBundles/XnuCpuMetal.bundle" 2>/dev/null || true
-  chmod -R go-w "$TPREFIX/Library/GPUBundles/XnuCpuMetal.bundle"
-  echo "  [OK] XnuCpuMetal.bundle"
+  if [ -d "$TPREFIX/System/Library/Extensions" ] && [ -w "$TPREFIX/System/Library/Extensions" ]; then
+    rm -rf "$TPREFIX/System/Library/Extensions/XnuCpuMetal.bundle" "$TPREFIX/Library/GPUBundles/XnuCpuMetal.bundle"
+    cp -R "$ARTIFACTS/XnuCpuMetal.bundle" "$TPREFIX/System/Library/Extensions/XnuCpuMetal.bundle"
+    chown -R 0:0 "$TPREFIX/System/Library/Extensions/XnuCpuMetal.bundle" 2>/dev/null || true
+    chmod -R go-w "$TPREFIX/System/Library/Extensions/XnuCpuMetal.bundle"
+    echo "  [OK] XnuCpuMetal.bundle -> /System/Library/Extensions/"
+  else
+    rm -rf "$TPREFIX/Library/GPUBundles/XnuCpuMetal.bundle"
+    cp -R "$ARTIFACTS/XnuCpuMetal.bundle" "$TPREFIX/Library/GPUBundles/XnuCpuMetal.bundle"
+    chown -R 0:0 "$TPREFIX/Library/GPUBundles/XnuCpuMetal.bundle" 2>/dev/null || true
+    chmod -R go-w "$TPREFIX/Library/GPUBundles/XnuCpuMetal.bundle"
+    echo "  [OK] XnuCpuMetal.bundle -> /Library/GPUBundles/"
+  fi
 else
   echo "  [WARN] missing $ARTIFACTS/XnuCpuMetal.bundle (build with scripts/x86-build-metal-bundle.sh)"
 fi
@@ -411,6 +419,7 @@ disabled.pop("com.apple.airportd", None)
 if has_audio:
     disabled.pop("com.apple.audio.coreaudiod", None)
     disabled.pop("com.apple.audiomxd", None)
+    disabled.pop("com.apple.AirPlayXPCHelper", None)
 else:
     disabled["com.apple.audio.coreaudiod"] = True
     disabled["com.apple.audiomxd"] = True

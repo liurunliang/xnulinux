@@ -14,9 +14,11 @@ All Apple payloads stay strictly local under build/ and are never committed.
 import argparse
 import bisect
 import concurrent.futures
+import contextlib
 import io
 import lzma
 import os
+from pathlib import Path
 import plistlib
 import shutil
 import struct
@@ -28,13 +30,29 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from x86_host_util import can_loop_mount_hfsplus, find_hfs_tool, stage_kernel_modules  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # InstallAssistant.pkg (xar -> SharedSupport.dmg UDIF -> HFS+ -> update .zip)
 # ---------------------------------------------------------------------------
 
+@contextlib.contextmanager
+def _open_pkg_stream(pkg_src):
+    if hasattr(pkg_src, "read") and hasattr(pkg_src, "seek"):
+        yield pkg_src
+    else:
+        with open(pkg_src, "rb") as fh:
+            yield fh
+
+
 def find_shared_support_in_xar(pkg_path):
-    with open(pkg_path, "rb") as f:
+    with _open_pkg_stream(pkg_path) as f:
+        f.seek(0)
         hdr = f.read(28)
         magic, hdr_sz, ver, toc_comp_len, toc_uncomp_len, cksum = struct.unpack(">4sHHQQI", hdr)
         if magic != b"xar!":
@@ -58,7 +76,7 @@ def find_shared_support_in_xar(pkg_path):
 
 
 def load_udif_hfs_runs(pkg_path, dmg_base, dmg_len):
-    with open(pkg_path, "rb") as f:
+    with _open_pkg_stream(pkg_path) as f:
         f.seek(dmg_base + dmg_len - 512)
         koly = f.read(512)
         if koly[:4] != b"koly":
@@ -96,7 +114,12 @@ class UdifPartitionSlice(io.RawIOBase):
     """Random-access read-only slice over an uncompressed/zero-filled UDIF partition."""
 
     def __init__(self, pkg_path, dmg_base, runs, base=0, size=None):
-        self.fh = open(pkg_path, "rb")
+        if hasattr(pkg_path, "read") and hasattr(pkg_path, "seek"):
+            self.fh = pkg_path
+            self._owns_fh = False
+        else:
+            self.fh = open(pkg_path, "rb")
+            self._owns_fh = True
         self.dmg_base = dmg_base
         self.runs = runs
         self.run_ends = [r[0] + r[1] for r in runs]
@@ -106,7 +129,7 @@ class UdifPartitionSlice(io.RawIOBase):
         self.pos = 0
 
     def close(self):
-        if self.fh and not self.fh.closed:
+        if getattr(self, "_owns_fh", True) and self.fh and not self.fh.closed:
             self.fh.close()
         super().close()
 
@@ -378,6 +401,37 @@ def norm_path(p):
     return p
 
 
+def has_symlink_ancestor(path_lower, syms_lower):
+    """Return True if any strict ancestor directory prefix of path_lower is in syms_lower."""
+    if not syms_lower:
+        return False
+    idx = path_lower.find("/")
+    while idx != -1:
+        if path_lower[:idx] in syms_lower:
+            return True
+        idx = path_lower.find("/", idx + 1)
+    return False
+
+
+def merge_tar_directories(dir_maps, syms_lower, overlay_dirs=None):
+    """Merge directory maps while excluding symlinks and paths beneath symlinks."""
+    merged_dirs = {}
+    merged_dirs_lower = set()
+    for dmap in dir_maps:
+        for k, v in dmap.items():
+            p = k
+            while p:
+                pl = p.lower()
+                if pl not in syms_lower and not has_symlink_ancestor(pl, syms_lower):
+                    if pl not in merged_dirs_lower:
+                        merged_dirs[p] = v if p == k else (0o755, 0, 0, 0)
+                        merged_dirs_lower.add(pl)
+                    elif p == k and overlay_dirs is not None and dmap is overlay_dirs and p in merged_dirs:
+                        merged_dirs[p] = v
+                p = os.path.dirname(p)
+    return merged_dirs
+
+
 def tar_write_entry(fh, name, entry_type, mode, uid, gid, data=None, linkname="", mtime=0):
     ti = tarfile.TarInfo(name)
     ti.type = entry_type
@@ -509,7 +563,10 @@ TEMPLATE_PREFIX = "System/Library/Templates/Data/"
 
 
 def process_payload_chunk(args):
-    chunk_idx, pkg_path, dmg_base, runs, data_off, comp_sz, uncomp_sz, comp_type, out_frag, tpl_frag = args
+    (
+        chunk_idx, pkg_path, dmg_base, runs, data_off, comp_sz, uncomp_sz, comp_type,
+        out_frag, tpl_frag, sys_kc_out, skip_tar,
+    ) = args
     dirs = {}       # path -> (mode, uid, gid, mtime)
     tpl_dirs = {}   # rel_path -> (mode, uid, gid, mtime)
     seen_files = set()
@@ -520,8 +577,8 @@ def process_payload_chunk(args):
     n_bytes = 0
 
     with UdifPartitionSlice(pkg_path, dmg_base, runs, data_off, comp_sz) as slice_fh, \
-         open(out_frag, "wb") as tfh, \
-         open(tpl_frag, "wb") as tpl_fh:
+         (contextlib.nullcontext(None) if skip_tar else open(out_frag, "wb")) as tfh, \
+         (contextlib.nullcontext(None) if skip_tar else open(tpl_frag, "wb")) as tpl_fh:
         src_fh = slice_fh if comp_type == 0 else RawDeflateStream(slice_fh)
         rdr = ChunkReader(pbzx_decompress_stream(src_fh, uncomp_sz))
         while True:
@@ -608,32 +665,40 @@ def process_payload_chunk(args):
                 continue
 
             if typ == ord("D"):
-                dirs[path] = (mod, uid, gid, mtime)
-                if path.startswith(TEMPLATE_PREFIX):
-                    rel = norm_path(path[len(TEMPLATE_PREFIX):])
-                    if rel:
-                        tpl_dirs[rel] = (mod, uid, gid, mtime)
+                if not skip_tar:
+                    dirs[path] = (mod, uid, gid, mtime)
+                    if path.startswith(TEMPLATE_PREFIX):
+                        rel = norm_path(path[len(TEMPLATE_PREFIX):])
+                        if rel:
+                            tpl_dirs[rel] = (mod, uid, gid, mtime)
             elif typ == ord("F"):
-                tar_write_entry(tfh, path, tarfile.REGTYPE, mod, uid, gid, data=file_data, mtime=mtime)
-                seen_files.add(path)
-                n_files += 1
-                n_bytes += len(file_data)
-                if path.startswith(TEMPLATE_PREFIX):
-                    rel = norm_path(path[len(TEMPLATE_PREFIX):])
-                    if rel:
-                        tar_write_entry(tpl_fh, rel, tarfile.REGTYPE, mod, uid, gid, data=file_data, mtime=mtime)
-                        tpl_files.add(rel)
+                if sys_kc_out and path == "System/Library/KernelCollections/SystemKernelExtensions.kc":
+                    tmp_kc = sys_kc_out + ".tmp"
+                    with open(tmp_kc, "wb") as kfh:
+                        kfh.write(file_data)
+                    os.replace(tmp_kc, sys_kc_out)
+                if not skip_tar:
+                    tar_write_entry(tfh, path, tarfile.REGTYPE, mod, uid, gid, data=file_data, mtime=mtime)
+                    seen_files.add(path)
+                    n_files += 1
+                    n_bytes += len(file_data)
+                    if path.startswith(TEMPLATE_PREFIX):
+                        rel = norm_path(path[len(TEMPLATE_PREFIX):])
+                        if rel:
+                            tar_write_entry(tpl_fh, rel, tarfile.REGTYPE, mod, uid, gid, data=file_data, mtime=mtime)
+                            tpl_files.add(rel)
             elif typ == ord("L"):
-                tar_write_entry(tfh, path, tarfile.SYMTYPE, mod or 0o777, uid, gid, linkname=lnk, mtime=mtime)
-                seen_files.add(path)
-                seen_syms.add(path.lower())
-                n_links += 1
-                if path.startswith(TEMPLATE_PREFIX):
-                    rel = norm_path(path[len(TEMPLATE_PREFIX):])
-                    if rel:
-                        tar_write_entry(tpl_fh, rel, tarfile.SYMTYPE, mod or 0o777, uid, gid, linkname=lnk, mtime=mtime)
-                        tpl_files.add(rel)
-                        seen_syms.add(rel.lower())
+                if not skip_tar:
+                    tar_write_entry(tfh, path, tarfile.SYMTYPE, mod or 0o777, uid, gid, linkname=lnk, mtime=mtime)
+                    seen_files.add(path)
+                    seen_syms.add(path.lower())
+                    n_links += 1
+                    if path.startswith(TEMPLATE_PREFIX):
+                        rel = norm_path(path[len(TEMPLATE_PREFIX):])
+                        if rel:
+                            tar_write_entry(tpl_fh, rel, tarfile.SYMTYPE, mod or 0o777, uid, gid, linkname=lnk, mtime=mtime)
+                            tpl_files.add(rel)
+                            seen_syms.add(rel.lower())
 
     return chunk_idx, dirs, tpl_dirs, seen_files, seen_syms, tpl_files, n_files, n_links, n_bytes
 
@@ -769,9 +834,14 @@ def extract_ridiff_cryptex(
     out_frag,
     mirror_root_frag=None,
     existing_lower=None,
+    existing_syms_lower=None,
 ):
     """Extract a RIDIFF10 sealed APFS cryptex into tar fragment(s)."""
     t0 = time.time()
+    if existing_lower is None:
+        existing_lower = set()
+    if existing_syms_lower is None:
+        existing_syms_lower = set()
     zi = zf.getinfo(zip_member_name)
     s3_path = os.path.join(work_dir, f"{label}_s3.bin")
 
@@ -954,11 +1024,16 @@ def extract_ridiff_cryptex(
                 nonlocal n_files, n_syms, n_bytes
                 for nm, cino, dt in sorted(children.get(parent_ino, []), key=lambda x: x[0]):
                     rel = f"{rel_prefix}/{nm}" if rel_prefix else nm
+                    rel_l = rel.lower()
                     full = f"{out_prefix}/{rel}" if out_prefix else rel
+                    mirror_blocked = (
+                        rel_l in existing_syms_lower
+                        or has_symlink_ancestor(rel_l, existing_syms_lower)
+                    )
                     priv_id, mode, uid, gid, mtime, fsz = inodes.get(cino, (cino, 0o755, 0, 0, 0, 0))
                     if dt == 4:  # directory
                         dirs[full] = (mode or 0o755, uid, gid, mtime)
-                        if mfh is not None:
+                        if mfh is not None and not mirror_blocked:
                             mirror_dirs[rel] = (mode or 0o755, uid, gid, mtime)
                         emit_tree(cino, rel)
                     elif dt == 10:  # symlink
@@ -967,9 +1042,11 @@ def extract_ridiff_cryptex(
                             raise RuntimeError(f"{label}: symlink {rel} missing com.apple.fs.symlink")
                         target = sxa[1].rstrip(b"\x00").decode("utf-8", "surrogateescape")
                         tar_write_entry(tfh, full, tarfile.SYMTYPE, mode or 0o777, uid, gid, linkname=target, mtime=mtime)
-                        if mfh is not None and rel.lower() not in existing_lower:
+                        existing_syms_lower.add(full.lower())
+                        if mfh is not None and not mirror_blocked and rel_l not in existing_lower:
                             tar_write_entry(mfh, rel, tarfile.SYMTYPE, mode or 0o777, uid, gid, linkname=target, mtime=mtime)
-                            existing_lower.add(rel.lower())
+                            existing_lower.add(rel_l)
+                            existing_syms_lower.add(rel_l)
                         n_syms += 1
                     elif dt == 8:  # regular file
                         dcmp = xattrs.get((cino, "com.apple.decmpfs"))
@@ -1023,10 +1100,10 @@ def extract_ridiff_cryptex(
                                     buf.extend(b"\x00" * (fsz - len(buf)))
                                 tar_write_entry(tfh, full, tarfile.REGTYPE, mode or 0o644, uid, gid, data=buf, mtime=mtime)
                                 n_bytes += len(buf)
-                        if mfh is not None and rel.lower() not in existing_lower:
+                        if mfh is not None and not mirror_blocked and rel_l not in existing_lower:
                             # Hardlink from Cryptexes/OS/<rel> into /<rel> (zero duplicate disk space!)
                             tar_write_entry(mfh, rel, tarfile.LNKTYPE, mode or 0o644, uid, gid, linkname=full, mtime=mtime)
-                            existing_lower.add(rel.lower())
+                            existing_lower.add(rel_l)
                         n_files += 1
 
             emit_tree(2, "")  # APFS root directory inode is always 2
@@ -1127,16 +1204,61 @@ def write_hosted_overlay(overlay_frag):
 # Zero-sudo HFS+ formatting + 1-shot QEMU KVM extraction + fsck verification
 # ---------------------------------------------------------------------------
 
-def populate_hfs_via_qemu(root_dir, work_dir, stage_tar, hfs_img, disk_gb, reformat=True, extra_keep_tar=None):
-    mkfs = os.path.join(root_dir, "build/tools/root/usr/sbin/mkfs.hfsplus")
-    fsck = os.path.join(root_dir, "build/tools/root/usr/sbin/fsck.hfsplus")
-    if not os.path.isfile(mkfs):
-        mkfs = shutil.which("mkfs.hfsplus") or ""
-        fsck = shutil.which("fsck.hfsplus") or ""
-    if not os.path.isfile(mkfs):
+def extract_boot_kc_from_zip(zf, out_path):
+    member = "AssetData/boot/System/Library/KernelCollections/BootKernelExtensions.kc"
+    if member not in zf.namelist():
+        return False
+    tmp = out_path + ".tmp"
+    with zf.open(member) as src, open(tmp, "wb") as dst:
+        shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
+    os.replace(tmp, out_path)
+    print(f"  extracted BootKernelExtensions.kc -> {out_path} ({os.path.getsize(out_path) // (1024 * 1024)} MiB)")
+    return True
+
+
+def _mirror_cryptex_os_dir(mnt_dir):
+    src_root = os.path.join(mnt_dir, "System/Volumes/Preboot/Cryptexes/OS")
+    if not os.path.isdir(src_root):
+        raise RuntimeError(f"missing {src_root} for Cryptexes/OS hardlink mirror")
+    for cur, dirs, files in os.walk(src_root, followlinks=False):
+        rel_dir = os.path.relpath(cur, src_root)
+        dst_dir = mnt_dir if rel_dir == "." else os.path.join(mnt_dir, rel_dir)
+        next_dirs = []
+        for d in dirs:
+            sp = os.path.join(cur, d)
+            dp = os.path.join(dst_dir, d)
+            if os.path.islink(dp):
+                continue
+            next_dirs.append(d)
+            if os.path.lexists(dp):
+                continue
+            if os.path.islink(sp):
+                os.symlink(os.readlink(sp), dp)
+            else:
+                os.makedirs(dp, exist_ok=True)
+        dirs[:] = next_dirs
+        for f in files:
+            sp = os.path.join(cur, f)
+            dp = os.path.join(dst_dir, f)
+            if os.path.lexists(dp):
+                continue
+            if os.path.islink(sp):
+                os.symlink(os.readlink(sp), dp)
+            else:
+                os.link(sp, dp)
+
+
+def populate_hfs(root_dir, work_dir, stage_tar, hfs_img, disk_gb, reformat=True, extra_keep_tar=None, backend="auto"):
+    mkfs = find_hfs_tool("mkfs.hfsplus", Path(root_dir))
+    fsck = find_hfs_tool("fsck.hfsplus", Path(root_dir))
+    if not mkfs:
         raise RuntimeError(
-            "mkfs.hfsplus not found (unpack hfsprogs into build/tools/root or install hfsprogs)"
+            "mkfs.hfsplus not found (install hfsprogs or unpack it into /usr/libexec/xnulinux or build/tools/root)"
         )
+
+    eff_backend = backend
+    if eff_backend == "auto":
+        eff_backend = "mount" if can_loop_mount_hfsplus() else "qemu"
 
     if reformat:
         print(f"=== Creating {disk_gb} GiB HFS+ image: {hfs_img} ===")
@@ -1149,11 +1271,43 @@ def populate_hfs_via_qemu(root_dir, work_dir, stage_tar, hfs_img, disk_gb, refor
     elif not os.path.isfile(hfs_img):
         raise RuntimeError(f"existing HFS+ image not found: {hfs_img}")
 
+    if eff_backend == "mount":
+        print("=== Populating HFS+ root disk via direct host loop mount ===")
+        t0 = time.time()
+        mnt_dir = os.path.join(work_dir, "hfs-mnt")
+        os.makedirs(mnt_dir, exist_ok=True)
+        subprocess.run(["mount", "-t", "hfsplus", "-o", "loop,rw,force", hfs_img, mnt_dir], check=True)
+        try:
+            subprocess.run(
+                ["tar", "-x", "--numeric-owner", "--overwrite", "-f", stage_tar, "-C", mnt_dir],
+                check=True,
+            )
+            if extra_keep_tar:
+                _mirror_cryptex_os_dir(mnt_dir)
+            for p, mode in (("private/tmp", 0o1777), ("private/var/tmp", 0o1777), ("private/var/root", 0o750)):
+                tp = os.path.join(mnt_dir, p)
+                if os.path.isdir(tp):
+                    os.chmod(tp, mode)
+            subprocess.run(["sync"], check=True)
+        finally:
+            subprocess.run(["umount", mnt_dir], check=True)
+        print(f"=== HFS+ populated in {time.time()-t0:.1f}s ===")
+        if fsck:
+            print(f"=== Verifying HFS+ image with {os.path.basename(fsck)} -n ===")
+            r = subprocess.run([fsck, "-n", hfs_img], capture_output=True, text=True)
+            print(r.stdout.strip())
+            if r.returncode != 0:
+                print(r.stderr.strip())
+                raise RuntimeError(f"fsck.hfsplus failed with rc={r.returncode}")
+        return
+
     kver = os.uname().release
     kimg = f"/boot/vmlinuz-{kver}"
+    if not os.path.isfile(kimg):
+        raise RuntimeError(f"host kernel {kimg} not readable (run as root for --backend mount, or provide readable kernel)")
     busybox = shutil.which("busybox")
     if not busybox:
-        raise RuntimeError("busybox not found")
+        raise RuntimeError("busybox not found (install busybox or busybox-static)")
 
     initdir = os.path.join(work_dir, "hfs-initramfs")
     if os.path.exists(initdir):
@@ -1164,16 +1318,8 @@ def populate_hfs_via_qemu(root_dir, work_dir, stage_tar, hfs_img, disk_gb, refor
     for cmd in ("sh", "mount", "umount", "insmod", "tar", "find", "mkdir", "cp", "ln", "ls", "df", "sync", "poweroff", "cat", "dmesg", "echo", "chmod"):
         os.symlink("busybox", os.path.join(initdir, "bin", cmd))
 
-    mods = [
-        f"/lib/modules/{kver}/kernel/drivers/block/virtio_blk.ko.xz",
-        f"/lib/modules/{kver}/kernel/fs/nls/nls_utf8.ko.xz",
-        f"/lib/modules/{kver}/kernel/drivers/cdrom/cdrom.ko.xz",
-        f"/lib/modules/{kver}/kernel/fs/hfsplus/hfsplus.ko.xz",
-    ]
-    for m in mods:
-        out_ko = os.path.join(initdir, "lib/modules", os.path.basename(m)[:-3])
-        with open(out_ko, "wb") as f:
-            f.write(lzma.decompress(open(m, "rb").read()))
+    staged_mods = stage_kernel_modules(["virtio_blk", "nls_utf8", "cdrom", "hfsplus"], Path(initdir) / "lib/modules", kver=kver)
+    insmod_lines = "\n".join(f"insmod /lib/modules/{m}" for m in staged_mods)
 
     extra_cmd = ""
     if extra_keep_tar:
@@ -1202,10 +1348,7 @@ export PATH=/bin:/sbin
 mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
-insmod /lib/modules/virtio_blk.ko
-insmod /lib/modules/nls_utf8.ko
-insmod /lib/modules/cdrom.ko
-insmod /lib/modules/hfsplus.ko
+{insmod_lines}
 echo "=== Mounting /dev/vdb (HFS+) on /mnt ==="
 mount -t hfsplus -o rw,force /dev/vdb /mnt || {{ dmesg | tail -n 30; poweroff -f; }}
 echo "=== Extracting /dev/vda into /mnt ==="
@@ -1225,7 +1368,7 @@ poweroff -f
 """)
     os.chmod(init_sh, 0o755)
 
-    initrd = os.path.join(work_dir, "hfs-initramfs.cpio.gz")
+    initrd = os.path.abspath(os.path.join(work_dir, "hfs-initramfs.cpio.gz"))
     subprocess.run(
         f"(cd '{initdir}' && find . | cpio -o -H newc --quiet | gzip -1 > '{initrd}')",
         shell=True,
@@ -1259,7 +1402,7 @@ poweroff -f
         raise RuntimeError("QEMU HFS+ populator failed")
     print(f"=== HFS+ populated in {time.time()-t0:.1f}s ===")
 
-    if os.path.isfile(fsck):
+    if fsck:
         print(f"=== Verifying HFS+ image with {os.path.basename(fsck)} -n ===")
         r = subprocess.run([fsck, "-n", hfs_img], capture_output=True, text=True)
         print(r.stdout.strip())
@@ -1268,25 +1411,51 @@ poweroff -f
             raise RuntimeError(f"fsck.hfsplus failed with rc={r.returncode}")
 
 
+def populate_hfs_via_qemu(root_dir, work_dir, stage_tar, hfs_img, disk_gb, reformat=True, extra_keep_tar=None):
+    return populate_hfs(
+        root_dir, work_dir, stage_tar, hfs_img, disk_gb,
+        reformat=reformat, extra_keep_tar=extra_keep_tar, backend="qemu",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
     root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    ap = argparse.ArgumentParser(description="Build macOS 26.x Intel HFS+ rootfs from InstallAssistant.pkg")
-    ap.add_argument("--pkg", default=os.path.join(root_dir, "InstallAssistant.pkg"))
-    ap.add_argument("--out-dir", default=os.path.join(root_dir, "build/macos26-intel"))
+    ap = argparse.ArgumentParser(description="Build macOS Intel HFS+ rootfs from InstallAssistant.pkg")
+    ap.add_argument("--macos", choices=("26", "15"), default=os.environ.get("MACOS_VERSION", "26"),
+                    help="Target macOS major version (default: 26)")
+    ap.add_argument("--pkg", default=None)
+    ap.add_argument("--out-dir", default=None)
+    ap.add_argument("--hfs", default=None, help="Output HFS+ path (default: <out-dir>/macos<ver>-root.hfs)")
     ap.add_argument("--disk-gb", type=int, default=32)
     ap.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 16))
     ap.add_argument("--keep-work", action="store_true")
     ap.add_argument("--skip-populate", action="store_true")
+    ap.add_argument("--backend", choices=("auto", "mount", "qemu"), default="auto",
+                    help="HFS+ population backend (default: auto = loop-mount as root, else QEMU)")
+    ap.add_argument("--no-extract-kcs", action="store_true",
+                    help="Skip extracting BootKernelExtensions.kc and SystemKernelExtensions.kc")
+    ap.add_argument("--extract-kcs-only", action="store_true",
+                    help="Extract BootKernelExtensions.kc, SystemKernelExtensions.kc, and base trustcache only")
     ap.add_argument("--overlay-cryptex-os", action="store_true",
-                    help="Extract only cryptex-system-x86_64 and overlay onto an existing macos26-root.hfs")
+                    help="Extract only cryptex-system-x86_64 and overlay onto an existing rootfs HFS image")
     args = ap.parse_args()
+
+    os_prefix = f"macos{args.macos}"
+    if args.out_dir is None:
+        args.out_dir = os.path.join(root_dir, f"build/{os_prefix}-intel")
+    args.out_dir = os.path.abspath(args.out_dir)
+    if args.pkg is None:
+        cand = os.path.join(args.out_dir, "InstallAssistant.pkg")
+        args.pkg = cand if os.path.isfile(cand) else os.path.join(root_dir, "InstallAssistant.pkg")
+    args.pkg = os.path.abspath(args.pkg)
 
     t_all = time.time()
     os.makedirs(args.out_dir, exist_ok=True)
+    hfs_img = os.path.abspath(args.hfs) if args.hfs else os.path.join(args.out_dir, f"{os_prefix}-root.hfs")
     work_dir = os.path.join(args.out_dir, ".cryptex-os-work" if args.overlay_cryptex_os else ".rootfs-work")
     if os.path.exists(work_dir):
         shutil.rmtree(work_dir)
@@ -1340,20 +1509,27 @@ def main():
         mir_tar = os.path.join(work_dir, "cx_os_mirror.tar")
         finish_tar(os_tar, cx_os_dirs, cx_os_frag)
         finish_tar(mir_tar, cx_os_mirror_dirs, cx_os_mirror_frag)
-        hfs_img = os.path.join(args.out_dir, "macos26-root.hfs")
         if not args.skip_populate:
-            populate_hfs_via_qemu(root_dir, work_dir, os_tar, hfs_img, args.disk_gb, reformat=False, extra_keep_tar=mir_tar)
+            populate_hfs(root_dir, work_dir, os_tar, hfs_img, args.disk_gb, reformat=False, extra_keep_tar=mir_tar, backend=args.backend)
         if not args.keep_work and os.path.exists(work_dir):
             shutil.rmtree(work_dir)
         print(f"=== OVERLAY DONE in {time.time()-t_all:.1f}s: {hfs_img} ===")
         return
 
+    extract_kcs = not args.no_extract_kcs
+    sys_kc_out = os.path.join(args.out_dir, "SystemKernelExtensions.kc") if extract_kcs else None
+    boot_kc_out = os.path.join(args.out_dir, "BootKernelExtensions.kc")
+
     with UdifPartitionSlice(args.pkg, dmg_base, runs, zip_off, zip_sz) as zslice:
         zf = zipfile.ZipFile(zslice)
 
         print("=== [2/6] Building merged Intel v2 static trustcache ===")
-        tc_path = os.path.join(args.out_dir, "macos26-os.tc")
-        build_merged_trustcache(zf, tc_path)
+        apple_tc_path = os.path.join(args.out_dir, f"{os_prefix}-os.apple.tc")
+        tc_path = os.path.join(args.out_dir, f"{os_prefix}-os.tc")
+        build_merged_trustcache(zf, apple_tc_path)
+        shutil.copy2(apple_tc_path, tc_path)
+        if extract_kcs:
+            extract_boot_kc_from_zip(zf, boot_kc_out)
 
         print(f"=== [3/6] Parallel-unpacking payloadv2 chunks (jobs={args.jobs}) ===")
         t0 = time.time()
@@ -1365,15 +1541,17 @@ def main():
         for idx, pname in enumerate(payload_names):
             zi = zf.getinfo(pname)
             data_off, comp_sz, uncomp_sz, comp_type = get_zip_member_raw_range(args.pkg, dmg_base, runs, zip_off, zip_sz, zi)
-            out_frag = os.path.join(work_dir, f"payload_{idx:03d}.tarfrag")
-            tpl_frag = os.path.join(work_dir, f"tpl_{idx:03d}.tarfrag")
-            tasks.append((idx, args.pkg, dmg_base, runs, data_off, comp_sz, uncomp_sz, comp_type, out_frag, tpl_frag))
+            out_frag = None if args.extract_kcs_only else os.path.join(work_dir, f"payload_{idx:03d}.tarfrag")
+            tpl_frag = None if args.extract_kcs_only else os.path.join(work_dir, f"tpl_{idx:03d}.tarfrag")
+            tasks.append((
+                idx, args.pkg, dmg_base, runs, data_off, comp_sz, uncomp_sz, comp_type,
+                out_frag, tpl_frag, sys_kc_out, args.extract_kcs_only,
+            ))
 
         all_dirs = {}
         all_tpl_dirs = {}
         seen_files = set()
         seen_syms = set()
-        seen_lower = set()
         tpl_files = set()
         tot_files = tot_links = tot_bytes = 0
 
@@ -1394,6 +1572,15 @@ def main():
                 if done_cnt % 10 == 0 or done_cnt == len(tasks):
                     print(f"  payloadv2: {done_cnt}/{len(tasks)} chunks ({tot_files} files, {tot_links} symlinks, {tot_bytes/(1<<30):.2f} GiB) [{time.time()-t0:.1f}s]")
 
+        if args.extract_kcs_only:
+            if not os.path.isfile(boot_kc_out) or not os.path.isfile(sys_kc_out):
+                raise RuntimeError("failed to extract BootKernelExtensions.kc / SystemKernelExtensions.kc from pkg")
+            if not args.keep_work and os.path.exists(work_dir):
+                shutil.rmtree(work_dir)
+            print(f"=== KCs + trustcache extracted in {time.time()-t_all:.1f}s -> {args.out_dir} ===")
+            return
+
+        seen_lower = set()
         for p in seen_files:
             seen_lower.add(p.lower())
         for p in tpl_files:
@@ -1412,6 +1599,7 @@ def main():
             cx_os_frag,
             mirror_root_frag=cx_os_mirror_frag,
             existing_lower=seen_lower,
+            existing_syms_lower=seen_syms,
         )
         cx_app_dirs, _ = extract_ridiff_cryptex(
             "cryptex-app",
@@ -1419,6 +1607,7 @@ def main():
             zf, args.pkg, dmg_base, runs, zip_off, zip_sz, work_dir,
             "System/Volumes/Preboot/Cryptexes/App",
             cx_app_frag,
+            existing_syms_lower=seen_syms,
         )
 
         # Parse links.txt (hardlinks for deduplicated payloadv2 files)
@@ -1442,7 +1631,14 @@ def main():
                 cur_src = norm_path(line[1:])
             elif line.startswith("+") and cur_src:
                 dst = norm_path(line[1:])
-                if not dst or cur_src not in seen_files or dst.lower() in seen_lower:
+                dst_l = dst.lower() if dst else ""
+                if (
+                    not dst
+                    or cur_src not in seen_files
+                    or dst_l in seen_lower
+                    or dst_l in seen_syms
+                    or has_symlink_ancestor(dst_l, seen_syms)
+                ):
                     n_hardlinks_skipped += 1
                     continue
                 # Ensure parent dirs of dst exist
@@ -1451,28 +1647,18 @@ def main():
                     link_dirs[parent] = (0o755, 0, 0, 0)
                     parent = os.path.dirname(parent)
                 tar_write_entry(lfh, dst, tarfile.LNKTYPE, 0o644, 0, 0, linkname=cur_src)
-                seen_lower.add(dst.lower())
+                seen_lower.add(dst_l)
                 seen_files.add(dst)
                 n_hardlinks += 1
     print(f"  links.txt: {n_hardlinks} hardlinks emitted ({n_hardlinks_skipped} skipped)")
 
     # Merge all directories (parent-before-child sorted) so modes/uids/gids are exact before files extract.
-    # Skip any path that belongs to a symlink so dirs never shadow symlinks (e.g., etc -> private/etc).
-    merged_dirs = {}
-    merged_dirs_lower = set()
-    for dmap in (all_dirs, all_tpl_dirs, cx_os_dirs, cx_os_mirror_dirs, cx_app_dirs, link_dirs, overlay_dirs):
-        for k, v in dmap.items():
-            # Ensure every ancestor directory exists too
-            p = k
-            while p:
-                pl = p.lower()
-                if pl not in seen_syms:
-                    if pl not in merged_dirs_lower:
-                        merged_dirs[p] = v if p == k else (0o755, 0, 0, 0)
-                        merged_dirs_lower.add(pl)
-                    elif p == k and dmap is overlay_dirs and p in merged_dirs:
-                        merged_dirs[p] = v
-                p = os.path.dirname(p)
+    # Skip any path that belongs to or lies beneath a symlink so dirs never shadow symlinks.
+    merged_dirs = merge_tar_directories(
+        (all_dirs, all_tpl_dirs, cx_os_dirs, cx_os_mirror_dirs, cx_app_dirs, link_dirs, overlay_dirs),
+        seen_syms,
+        overlay_dirs=overlay_dirs,
+    )
 
     dirs_frag = os.path.join(work_dir, "dirs.tarfrag")
     with open(dirs_frag, "wb") as dfh:
@@ -1503,10 +1689,9 @@ def main():
             out_f.write(b"\x00" * pad)
     print(f"  stage.tar ready: {os.path.getsize(stage_tar) / (1<<30):.2f} GiB ({time.time()-t0:.1f}s)")
 
-    hfs_img = os.path.join(args.out_dir, "macos26-root.hfs")
     if not args.skip_populate:
-        print("=== [6/6] Populating HFS+ root disk via 1-shot QEMU KVM helper ===")
-        populate_hfs_via_qemu(root_dir, work_dir, stage_tar, hfs_img, args.disk_gb)
+        print("=== [6/6] Populating HFS+ root disk ===")
+        populate_hfs(root_dir, work_dir, stage_tar, hfs_img, args.disk_gb, backend=args.backend)
 
     if not args.keep_work and os.path.exists(work_dir):
         shutil.rmtree(work_dir)

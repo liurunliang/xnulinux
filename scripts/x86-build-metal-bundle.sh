@@ -8,6 +8,19 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK="${SDK:-$ROOT/build/dvm/toolchains/sdks/MacOSX26.1.sdk}"
 OUT="${1:-$ROOT/build/macos26-intel/XnuCpuMetal.bundle}"
 
+if [ -n "${LLVM_BIN:-}" ]; then
+  [ -x "$LLVM_BIN/clang" ] || { echo "x86-build-metal-bundle: LLVM_BIN=$LLVM_BIN missing clang" >&2; exit 1; }
+  PATH="$LLVM_BIN:$PATH"
+else
+  for _llvm_ver in 19 20 21 18; do
+    if [ -x "/usr/lib/llvm-${_llvm_ver}/bin/clang" ] && [ -x "/usr/lib/llvm-${_llvm_ver}/bin/ld64.lld" ]; then
+      PATH="/usr/lib/llvm-${_llvm_ver}/bin:$PATH"
+      break
+    fi
+  done
+fi
+command -v clang >/dev/null 2>&1 || { echo "x86-build-metal-bundle: missing clang (install clang-19 lld-19 or set LLVM_BIN)" >&2; exit 1; }
+
 [ -d "$SDK" ] || { echo "x86-build-metal-bundle: missing SDK at $SDK" >&2; exit 1; }
 
 python3 "$ROOT/gpu/xnu-m2v-remote/gen.py" >/dev/null
@@ -114,12 +127,48 @@ if [ -f "$ROOT/tools/hosted/xnu-bluetool.c" ]; then
   SIGNED_TARGETS+=("$OUT_DIR/xnu-bluetool")
 fi
 
+# 5d. Build transient APFS Volume Group & firmlink helper (xnu-apfs-helper).
+# Kept out of SIGNED_TARGETS so it is never merged into macos26-os.tc.
+if [ -f "$ROOT/tools/hosted/xnu-apfs-helper.c" ] && [ -f "$ROOT/scripts/x86-trustcache.py" ]; then
+  APFS_HELPER="$OUT_DIR/xnu-apfs-helper"
+  APFS_ENT=$(mktemp)
+  cat > "$APFS_ENT" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.private.apfs.set-firmlink</key>
+  <true/>
+</dict>
+</plist>
+ENT
+  clang -target x86_64-apple-macos15 -fuse-ld=lld -O2 -Wall -Wextra -Werror \
+    -isysroot "$SDK" \
+    -framework CoreFoundation -framework IOKit \
+    -Wl,-adhoc_codesign \
+    "$ROOT/tools/hosted/xnu-apfs-helper.c" \
+    -o "$APFS_HELPER"
+  python3 "$ROOT/scripts/x86-trustcache.py" sign \
+    --identifier com.xnulinux.apfs-helper \
+    --entitlements "$APFS_ENT" \
+    "$APFS_HELPER"
+  rm -f "$APFS_ENT"
+  echo "=== Built x86_64 transient APFS helper: $APFS_HELPER ==="
+  ls -lh "$APFS_HELPER"
+fi
+
 # 6. Finalize Apple-compatible ad-hoc signatures (adds empty 8-byte CSSLOT_SIGNATURESLOT
 # required by x86_64 AMFI CoreTrust) and merge CDHashes into the v2 Static TrustCache.
 if [ -f "$ROOT/scripts/x86-trustcache.py" ]; then
   echo "=== Finalizing Apple-compatible ad-hoc Mach-O signatures ==="
   python3 "$ROOT/scripts/x86-trustcache.py" sign "${SIGNED_TARGETS[@]}"
-  TC_OUT="${TRUSTCACHE:-$OUT_DIR/macos26-os.tc}"
+  if [ -n "${TRUSTCACHE:-}" ]; then
+    TC_OUT="$TRUSTCACHE"
+  elif [ "${MACOS_VERSION:-}" = "15" ] || [ -f "$OUT_DIR/macos15-os.apple.tc" ] || [ -f "$OUT_DIR/macos15-os.tc" ]; then
+    TC_OUT="$OUT_DIR/macos15-os.tc"
+  else
+    TC_OUT="$OUT_DIR/macos26-os.tc"
+  fi
   TC_BASE="${TRUSTCACHE_BASE:-${TC_OUT%.tc}.apple.tc}"
   if [ -f "$TC_BASE" ] || [ -f "$TC_OUT" ]; then
     echo "=== Merging local Mach-O CDHashes into Static TrustCache: $TC_OUT ==="

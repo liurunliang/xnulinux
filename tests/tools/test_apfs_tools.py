@@ -4,8 +4,10 @@
 import importlib.util
 import os
 import plistlib
+import shutil
 import struct
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import zlib
@@ -217,6 +219,140 @@ class TestApfsTools(unittest.TestCase):
             self.assertEqual(kv2["ROOT_UUID"], str(sys_uuid).upper())
             self.assertEqual(kv2["BOOT_UUID"], str(sys_uuid).upper())
             self.assertNotIn("VOLUME_GROUP_UUID", kv2)
+
+    def test_rootfs_symlink_ancestor_dirs_and_gnu_tar_extract(self):
+        """Cryptex dirs/mirrors under an existing OS symlink must never shadow the symlink in GNU tar."""
+        mk_rootfs = load_script("x86_mk_rootfs", ROOT / "scripts/x86-mk-rootfs.py")
+        syms = {
+            "etc",
+            "system/library/frameworks/webkit.framework",
+        }
+        self.assertFalse(mk_rootfs.has_symlink_ancestor("system/library/frameworks", syms))
+        self.assertFalse(mk_rootfs.has_symlink_ancestor("system/library/frameworks/webkit.framework", syms))
+        self.assertTrue(mk_rootfs.has_symlink_ancestor("system/library/frameworks/webkit.framework/versions", syms))
+        self.assertTrue(mk_rootfs.has_symlink_ancestor("system/library/frameworks/webkit.framework/versions/a", syms))
+        self.assertTrue(mk_rootfs.has_symlink_ancestor("etc/hosts", syms))
+
+        all_dirs = {
+            "System": (0o755, 0, 0, 0),
+            "System/Library": (0o755, 0, 0, 0),
+            "System/Library/Frameworks": (0o755, 0, 0, 0),
+            "private": (0o755, 0, 0, 0),
+            "private/etc": (0o755, 0, 0, 0),
+        }
+        cx_os_dirs = {
+            "System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework": (0o755, 0, 0, 0),
+            "System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions": (0o755, 0, 0, 0),
+            "System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions/A": (0o755, 0, 0, 0),
+            "System/Volumes/Preboot/Cryptexes/OS/usr/lib": (0o755, 0, 0, 0),
+        }
+        # Even if a bogus child dir exists under a symlink in a mirror or link map, merge_tar_directories must drop it.
+        bogus_mirror = {
+            "System/Library/Frameworks/WebKit.framework": (0o755, 0, 0, 0),
+            "System/Library/Frameworks/WebKit.framework/Versions": (0o755, 0, 0, 0),
+            "System/Library/Frameworks/WebKit.framework/Versions/A": (0o755, 0, 0, 0),
+            "usr/lib": (0o755, 0, 0, 0),
+            "etc/sub": (0o755, 0, 0, 0),
+        }
+        merged = mk_rootfs.merge_tar_directories((all_dirs, cx_os_dirs, bogus_mirror), syms)
+        self.assertIn("System/Library/Frameworks", merged)
+        self.assertNotIn("System/Library/Frameworks/WebKit.framework", merged)
+        self.assertNotIn("System/Library/Frameworks/WebKit.framework/Versions", merged)
+        self.assertNotIn("System/Library/Frameworks/WebKit.framework/Versions/A", merged)
+        self.assertNotIn("etc", merged)
+        self.assertNotIn("etc/sub", merged)
+        self.assertIn("System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions/A", merged)
+        self.assertIn("usr/lib", merged)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tar_path = root / "stage.tar"
+            mnt = root / "mnt"
+            mnt.mkdir()
+            payload_bytes = b"webkit-macho-stub"
+            dylib_bytes = b"dylib-stub"
+            with open(tar_path, "wb") as fh:
+                for dpath in sorted(merged.keys(), key=lambda s: (s.count("/"), s)):
+                    mod, uid, gid, mtime = merged[dpath]
+                    mk_rootfs.tar_write_entry(fh, dpath, tarfile.DIRTYPE, mod, uid, gid, mtime=mtime)
+                mk_rootfs.tar_write_entry(
+                    fh,
+                    "System/Library/Frameworks/WebKit.framework",
+                    tarfile.SYMTYPE,
+                    0o777,
+                    0,
+                    0,
+                    linkname="../../Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework",
+                )
+                mk_rootfs.tar_write_entry(
+                    fh,
+                    "System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit",
+                    tarfile.REGTYPE,
+                    0o755,
+                    0,
+                    0,
+                    data=payload_bytes,
+                )
+                mk_rootfs.tar_write_entry(
+                    fh,
+                    "System/Volumes/Preboot/Cryptexes/OS/usr/lib/libTest.dylib",
+                    tarfile.REGTYPE,
+                    0o755,
+                    0,
+                    0,
+                    data=dylib_bytes,
+                )
+                mk_rootfs.tar_write_entry(
+                    fh,
+                    "usr/lib/libTest.dylib",
+                    tarfile.LNKTYPE,
+                    0o644,
+                    0,
+                    0,
+                    linkname="System/Volumes/Preboot/Cryptexes/OS/usr/lib/libTest.dylib",
+                )
+                fh.write(b"\x00" * 1024)
+
+            subprocess.run(["tar", "-x", "--overwrite", "-f", str(tar_path), "-C", str(mnt)], check=True)
+            wk_link = mnt / "System/Library/Frameworks/WebKit.framework"
+            self.assertTrue(wk_link.is_symlink())
+            self.assertEqual((wk_link / "Versions/A/WebKit").read_bytes(), payload_bytes)
+            self.assertEqual(
+                (mnt / "usr/lib/libTest.dylib").stat().st_ino,
+                (mnt / "System/Volumes/Preboot/Cryptexes/OS/usr/lib/libTest.dylib").stat().st_ino,
+            )
+
+            # Verify _mirror_cryptex_os_dir also skips symlinked framework ancestors cleanly
+            shutil.rmtree(mnt / "usr")
+            mk_rootfs._mirror_cryptex_os_dir(str(mnt))
+            self.assertTrue(wk_link.is_symlink())
+            self.assertEqual(
+                (mnt / "usr/lib/libTest.dylib").stat().st_ino,
+                (mnt / "System/Volumes/Preboot/Cryptexes/OS/usr/lib/libTest.dylib").stat().st_ino,
+            )
+
+    def test_mk_apfs_detect_host_memmap(self):
+        mk_apfs = load_script("x86_mk_apfs", ROOT / "scripts/x86-mk-apfs.py")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "cmdline"
+            p.write_text("BOOT_IMAGE=/boot/vmlinuz root=UUID=abc ro quiet splash\n")
+            self.assertIsNone(mk_apfs._detect_host_memmap(p))
+
+            p.write_text("BOOT_IMAGE=/boot/vmlinuz 'memmap=4096M$0x140000000' ro quiet\n")
+            self.assertEqual(mk_apfs._detect_host_memmap(p), (4096, "0x140000000"))
+
+            p.write_text('root=UUID=abc memmap=2048m$0x120000000\n')
+            self.assertEqual(mk_apfs._detect_host_memmap(p), (2048, "0x120000000"))
+
+    def test_mk_apfs_classify_console_line(self):
+        mk_apfs = load_script("x86_mk_apfs", ROOT / "scripts/x86-mk-apfs.py")
+        # Echoed heredoc script lines and \r-wrapped lines must not match as actual status
+        self.assertIsNone(mk_apfs._classify_apfs_console_line('>   echo "APFS_BUILD_FAILED missing_preboot_dyld"'))
+        self.assertIsNone(mk_apfs._classify_apfs_console_line('> /Volumes/xnu-apfs-helper || { echo "APFS_BUILD_FAILED volume_group_add"; }'))
+        self.assertIsNone(mk_apfs._classify_apfs_console_line('> echo "APFS_BUILD_FAILED wrapped"\r'))
+        self.assertEqual(mk_apfs._classify_apfs_console_line('echo "=== APFS_BUILD_SUCCESS ==="'), None)
+        self.assertEqual(mk_apfs._classify_apfs_console_line('=== APFS_BUILD_SUCCESS ===\r'), "success")
+        self.assertEqual(mk_apfs._classify_apfs_console_line('APFS_BUILD_FAILED volume_group_add\r'), "failed")
 
 
 if __name__ == "__main__":

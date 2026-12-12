@@ -15,11 +15,24 @@
 set -euo pipefail
 export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -d "$SCRIPT_DIR/../fki-ko" ] || [ -d "$SCRIPT_DIR/../tools/direct" ]; then
+  ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+  IN_REPO=1
+else
+  ROOT="$SCRIPT_DIR"
+  IN_REPO=0
+fi
 KVER=${KVER:-$(uname -r)}
 KDIR=${KDIR:-/lib/modules/$KVER/build}
 
-LIBEXEC_DIR=${LIBEXEC_DIR:-/usr/local/libexec/xnulinux}
+if [ -z "${LIBEXEC_DIR:-}" ]; then
+  if [ "$IN_REPO" = "1" ]; then
+    LIBEXEC_DIR="/usr/local/libexec/xnulinux"
+  else
+    LIBEXEC_DIR="$SCRIPT_DIR"
+  fi
+fi
 DIRECT_CONF=${DIRECT_CONF:-/etc/xnulinux-direct.conf}
 SYSTEMD_DIR=${SYSTEMD_DIR:-/etc/systemd/system}
 NM_CONF_DIR=${NM_CONF_DIR:-/etc/NetworkManager/conf.d}
@@ -31,16 +44,57 @@ MOD_INSTALL_DIR=${MOD_INSTALL_DIR:-/lib/modules/$KVER/extra/xnulinux}
 VAR_DIR=${VAR_DIR:-/var/lib/xnulinux}
 PROC_ROOT=${PROC_ROOT:-/proc}
 SYSFS_ROOT=${SYSFS_ROOT:-/sys}
+KEEP_PACKAGE_FILES=${KEEP_PACKAGE_FILES:-auto}
 
-KC=${KC:-$ROOT/build/macos26-intel/kc-x86_64.bin}
-TRUSTCACHE=${TRUSTCACHE:-$ROOT/build/macos26-intel/macos26-os.tc}
-if [ -z "${ROOTFS:-}" ]; then
-  if [ -r "$ROOT/build/macos26-intel/macos26-root.apfs" ]; then
-    ROOTFS="$ROOT/build/macos26-intel/macos26-root.apfs"
-  else
-    ROOTFS="$ROOT/build/macos26-intel/macos26-root.hfs"
+if [ "$IN_REPO" = "1" ]; then
+  KC=${KC:-$ROOT/build/macos26-intel/kc-x86_64.bin}
+  TRUSTCACHE=${TRUSTCACHE:-$ROOT/build/macos26-intel/macos26-os.tc}
+  if [ -z "${ROOTFS:-}" ]; then
+    if [ -r "$ROOT/build/macos26-intel/macos26-root.apfs" ]; then
+      ROOTFS="$ROOT/build/macos26-intel/macos26-root.apfs"
+    else
+      ROOTFS="$ROOT/build/macos26-intel/macos26-root.hfs"
+    fi
+  fi
+else
+  KC=${KC:-$FIRMWARE_DIR/xnu/kc-x86_64.bin}
+  TRUSTCACHE=${TRUSTCACHE:-$FIRMWARE_DIR/xnu/macos26-os.tc}
+  if [ -z "${ROOTFS:-}" ]; then
+    if [ -r "$VAR_DIR/macos26-root.apfs" ] || [ ! -r "$VAR_DIR/macos26-root.hfs" ]; then
+      ROOTFS="$VAR_DIR/macos26-root.apfs"
+    else
+      ROOTFS="$VAR_DIR/macos26-root.hfs"
+    fi
   fi
 fi
+
+find_installed_ko() {
+  local name="$1" p
+  for p in \
+    "$MOD_INSTALL_DIR/$name.ko" \
+    "$MOD_INSTALL_DIR/$name.ko.xz" \
+    "$MOD_INSTALL_DIR/$name.ko.zst" \
+    "$MOD_INSTALL_DIR/$name.ko.gz" \
+    "/lib/modules/$KVER/updates/dkms/$name.ko" \
+    "/lib/modules/$KVER/updates/dkms/$name.ko.xz" \
+    "/lib/modules/$KVER/updates/dkms/$name.ko.zst" \
+    "/lib/modules/$KVER/updates/dkms/$name.ko.gz" \
+    "/lib/modules/$KVER/extra/xnulinux/$name.ko" \
+    "/lib/modules/$KVER/extra/xnulinux/$name.ko.xz" \
+    "/lib/modules/$KVER/extra/xnulinux/$name.ko.zst" \
+    "/lib/modules/$KVER/extra/xnulinux/$name.ko.gz"; do
+    if [ -r "$p" ]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  p=$(modinfo -k "$KVER" -n "$name" 2>/dev/null || true)
+  if [ -n "$p" ] && [ -r "$p" ]; then
+    echo "$p"
+    return 0
+  fi
+  return 1
+}
 
 CARVE_MB=${CARVE_MB:-0}
 CARVE_BASE=${CARVE_BASE:-}
@@ -290,6 +344,28 @@ sys.exit(f"No suitable {want_mb} MiB contiguous System RAM range >= 4 GiB found 
 }
 
 build_and_install_modules() {
+  if [ "$IN_REPO" = "0" ] || [ "${PREBUILT_MODULES:-0}" = "1" ]; then
+    local fki_ko xnu_ko
+    fki_ko=$(find_installed_ko fki || true)
+    xnu_ko=$(find_installed_ko xnu || true)
+    if { [ -z "$fki_ko" ] || [ -z "$xnu_ko" ]; } && command -v dkms >/dev/null 2>&1 && [ -d "$KDIR" ]; then
+      echo "=== Building xnulinux DKMS modules for $KVER ==="
+      run_root dkms autoinstall -k "$KVER" || true
+      fki_ko=$(find_installed_ko fki || true)
+      xnu_ko=$(find_installed_ko xnu || true)
+    fi
+    [ -n "$fki_ko" ] && [ -r "$fki_ko" ] || {
+      echo "x86-direct-install: missing installed fki kernel module for $KVER (run: sudo dkms autoinstall)" >&2
+      exit 1
+    }
+    [ -n "$xnu_ko" ] && [ -r "$xnu_ko" ] || {
+      echo "x86-direct-install: missing installed xnu kernel module for $KVER (run: sudo dkms autoinstall)" >&2
+      exit 1
+    }
+    echo "Using installed kernel modules -> $fki_ko, $xnu_ko"
+    return 0
+  fi
+
   if [ "$SKIP_MODULE_BUILD" != "1" ]; then
     [ -d "$KDIR" ] || { echo "x86-direct-install: missing kernel headers $KDIR" >&2; exit 1; }
     echo "=== Building fki.ko and xnu.ko for $KVER ==="
@@ -341,6 +417,27 @@ DKMS
 }
 
 build_and_install_tools() {
+  if [ "$IN_REPO" = "0" ]; then
+    [ -x "$SCRIPT_DIR/xnud" ] || { echo "x86-direct-install: missing $SCRIPT_DIR/xnud" >&2; exit 1; }
+    [ -r "$SCRIPT_DIR/xnu-direct-boot.sh" ] || { echo "x86-direct-install: missing $SCRIPT_DIR/xnu-direct-boot.sh" >&2; exit 1; }
+    if [ "$(readlink -f "$LIBEXEC_DIR" 2>/dev/null || echo "$LIBEXEC_DIR")" = "$(readlink -f "$SCRIPT_DIR" 2>/dev/null || echo "$SCRIPT_DIR")" ]; then
+      echo "Using installed runtime tools -> $LIBEXEC_DIR"
+      return 0
+    fi
+    run_root mkdir -p "$LIBEXEC_DIR"
+    for f in xnu-direct-boot.sh vm-net-up.sh apfs-probe.py x86-hfs.sh xnud xnu-extdisk xm2v-server libxnu_m2v.so; do
+      if [ -e "$SCRIPT_DIR/$f" ]; then
+        if [ -x "$SCRIPT_DIR/$f" ]; then
+          run_root install -m 0755 "$SCRIPT_DIR/$f" "$LIBEXEC_DIR/$f"
+        else
+          run_root install -m 0644 "$SCRIPT_DIR/$f" "$LIBEXEC_DIR/$f"
+        fi
+      fi
+    done
+    echo "Installed runtime tools -> $LIBEXEC_DIR"
+    return 0
+  fi
+
   mkdir -p "$ROOT/build/tools"
   if [ "$SKIP_TOOL_BUILD" != "1" ]; then
     echo "=== Building unified host device daemon (xnud) ==="
@@ -362,7 +459,9 @@ build_and_install_tools() {
   [ -x "$ROOT/gpu/xnu-m2v-remote/xm2v-server" ] && run_root install -m 0755 "$ROOT/gpu/xnu-m2v-remote/xm2v-server" "$LIBEXEC_DIR/xm2v-server"
 
   # Remove superseded Phase 1 per-subsystem daemons if upgrading in place
-  run_root rm -f "$LIBEXEC_DIR/xnu-drm-kiosk" "$LIBEXEC_DIR/xnu-audiod" "$LIBEXEC_DIR/xm2v-relay"
+  if [ "$LIBEXEC_DIR" != "/usr/libexec/xnulinux" ]; then
+    run_root rm -f "$LIBEXEC_DIR/xnu-drm-kiosk" "$LIBEXEC_DIR/xnu-audiod" "$LIBEXEC_DIR/xm2v-relay"
+  fi
 
   local m2v_so="$ROOT/gpu/xnu-cpu-metal/src/xnu-m2v-bridge/target/release/libxnu_m2v.so"
   if [ -r "$m2v_so" ]; then
@@ -386,14 +485,19 @@ install_firmware() {
 }
 
 install_systemd_units() {
+  local unit_src_dir="$ROOT/tools/direct"
+  [ -r "$unit_src_dir/xnulinux-direct.target" ] || unit_src_dir="$SCRIPT_DIR"
+  [ -r "$unit_src_dir/xnulinux-direct.target" ] || { echo "x86-direct-install: missing xnulinux-direct.target" >&2; exit 1; }
+  [ -r "$unit_src_dir/xnulinux-direct.service" ] || { echo "x86-direct-install: missing xnulinux-direct.service" >&2; exit 1; }
+
   run_root mkdir -p "$SYSTEMD_DIR" "$SYSTEMD_DIR/xnulinux-direct.target.wants"
-  run_root install -m 0644 "$ROOT/tools/direct/xnulinux-direct.target" "$SYSTEMD_DIR/xnulinux-direct.target"
-  sed "s|/usr/local/libexec/xnulinux|$LIBEXEC_DIR|g" "$ROOT/tools/direct/xnulinux-direct.service" | \
+  run_root install -m 0644 "$unit_src_dir/xnulinux-direct.target" "$SYSTEMD_DIR/xnulinux-direct.target"
+  sed "s|/usr/local/libexec/xnulinux|$LIBEXEC_DIR|g" "$unit_src_dir/xnulinux-direct.service" | \
     run_root tee "$SYSTEMD_DIR/xnulinux-direct.service" >/dev/null
   run_root chmod 0644 "$SYSTEMD_DIR/xnulinux-direct.service"
 
   # Clear previous wants so removed/disabled host services do not linger
-  run_root rm -f "$SYSTEMD_DIR"/xnulinux-direct.target.wants/*.service
+  run_root rm -f "$SYSTEMD_DIR"/xnulinux-direct.target.wants/*.service "$SYSTEMD_DIR"/xnulinux-direct.target.wants/*.socket
   run_root ln -sf "$SYSTEMD_DIR/xnulinux-direct.service" \
     "$SYSTEMD_DIR/xnulinux-direct.target.wants/xnulinux-direct.service"
 
@@ -402,7 +506,7 @@ install_systemd_units() {
   local svc unit_path real_path seen_paths=" " linked=()
   for svc in dbus.service NetworkManager.service systemd-networkd.service iwd.service \
              wpa_supplicant.service networking.service systemd-resolved.service \
-             ssh.service sshd.service; do
+             ssh.socket ssh.service sshd.service; do
     if systemctl is-enabled "$svc" >/dev/null 2>&1; then
       unit_path=$(systemctl show -p FragmentPath --value "$svc" 2>/dev/null || true)
       [ -n "$unit_path" ] && [ -e "$unit_path" ] || unit_path="/lib/systemd/system/$svc"
@@ -585,10 +689,17 @@ cmd_boot_once() {
 }
 
 cmd_status() {
-  local ok=1
+  local ok=1 m fki_ko xnu_ko
   echo "=== xnulinux x86_64 Direct Boot status ($KVER) ==="
-  for f in "$MOD_INSTALL_DIR/fki.ko" "$MOD_INSTALL_DIR/xnu.ko" \
-           "$FIRMWARE_DIR/xnu/kc-x86_64.bin" \
+  for m in fki xnu; do
+    if fki_ko=$(find_installed_ko "$m"); then
+      echo "  [OK]   $fki_ko"
+    else
+      echo "  [MISS] $MOD_INSTALL_DIR/$m.ko (or DKMS)"
+      ok=0
+    fi
+  done
+  for f in "$FIRMWARE_DIR/xnu/kc-x86_64.bin" \
            "$LIBEXEC_DIR/xnu-direct-boot.sh" "$LIBEXEC_DIR/xnud" \
            "$SYSTEMD_DIR/xnulinux-direct.target" "$SYSTEMD_DIR/xnulinux-direct.service" \
            "$GRUB_DIR/43_xnulinux_direct" "$DIRECT_CONF"; do
@@ -614,6 +725,17 @@ cmd_status() {
 }
 
 cmd_remove() {
+  local keep_pkg=0
+  if [ "$KEEP_PACKAGE_FILES" = "1" ]; then
+    keep_pkg=1
+  elif [ "$KEEP_PACKAGE_FILES" = "auto" ]; then
+    if [ "$IN_REPO" = "0" ] || [ "$LIBEXEC_DIR" = "/usr/libexec/xnulinux" ]; then
+      keep_pkg=1
+    elif command -v dpkg >/dev/null 2>&1 && dpkg -S "$LIBEXEC_DIR/xnud" >/dev/null 2>&1; then
+      keep_pkg=1
+    fi
+  fi
+
   run_root grub-reboot "" 2>/dev/null || true
   run_root rm -f "$GRUB_DIR/43_xnulinux_direct"
   if command -v update-grub >/dev/null 2>&1; then
@@ -623,14 +745,18 @@ cmd_remove() {
     "$SYSTEMD_DIR/xnulinux-direct.target" "$SYSTEMD_DIR/xnulinux-direct.service" \
     "$NM_CONF_DIR/99-xnulinux-unmanaged.conf"
   run_root systemctl daemon-reload 2>/dev/null || true
-  run_root rm -rf "$LIBEXEC_DIR"
-  run_root rm -rf "$MOD_INSTALL_DIR"
-  run_root depmod -a "$KVER" 2>/dev/null || true
-  if command -v dkms >/dev/null 2>&1; then
-    run_root dkms remove -m xnulinux -v 1.0 --all >/dev/null 2>&1 || true
-    run_root rm -rf /usr/src/xnulinux-1.0
+  if [ "$keep_pkg" != "1" ]; then
+    run_root rm -rf "$LIBEXEC_DIR"
+    run_root rm -rf "$MOD_INSTALL_DIR"
+    run_root depmod -a "$KVER" 2>/dev/null || true
+    if command -v dkms >/dev/null 2>&1; then
+      run_root dkms remove -m xnulinux -v 1.0 --all >/dev/null 2>&1 || true
+      run_root rm -rf /usr/src/xnulinux-1.0
+    fi
+    echo "Removed xnulinux Direct Boot (kept: $DIRECT_CONF, /var/log/xnulinux, macOS disk image)"
+  else
+    echo "Removed xnulinux Direct Boot configuration (kept package runtime, DKMS modules, $DIRECT_CONF, /var/log/xnulinux, macOS disk image)"
   fi
-  echo "Removed xnulinux Direct Boot (kept: $DIRECT_CONF, /var/log/xnulinux, macOS disk image)"
 }
 
 CMD="${1:-}"

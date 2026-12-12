@@ -26,19 +26,47 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
-import lzma
+import importlib.util
 import os
 import plistlib
+import re
+import selectors
 import shutil
 import struct
 import subprocess
 import sys
+import threading
+import time
 import uuid
 import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_DIR = Path(__file__).resolve().parent
+BASE_ROOT = ROOT if SCRIPT_DIR.name == "scripts" else SCRIPT_DIR
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from x86_host_util import find_hfs_tool, find_installed_fki_xnu_ko, stage_kernel_modules  # noqa: E402
+
 APFS_GPT_TYPE = bytes.fromhex("ef57347c0000aa11aa1100306543ecac")
+
+
+def _find_script(name: str) -> Path:
+    for cand in (SCRIPT_DIR / name, BASE_ROOT / "scripts" / name, Path("/usr/libexec/xnulinux") / name):
+        if cand.is_file():
+            return cand
+    raise RuntimeError(f"x86-mk-apfs: missing helper script {name}")
+
+
+def _load_trustcache_mod():
+    tc_path = _find_script("x86-trustcache.py")
+    spec = importlib.util.spec_from_file_location("x86_trustcache", tc_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def uuid_to_gpt_bytes(u: uuid.UUID) -> bytes:
@@ -145,8 +173,8 @@ def hfs_is_dirty(path: Path) -> bool:
 def ensure_clean_hfs(src: Path) -> None:
     if not hfs_is_dirty(src):
         return
-    fsck = shutil.which("fsck.hfsplus") or str(ROOT / "build/tools/root/usr/sbin/fsck.hfsplus")
-    if not os.path.isfile(fsck) or not os.access(fsck, os.X_OK):
+    fsck = find_hfs_tool("fsck.hfsplus", BASE_ROOT)
+    if not fsck:
         raise RuntimeError(f"{src} is dirty and fsck.hfsplus was not found")
     print(f"=== Repairing dirty HFS+ source ({src}) with fsck.hfsplus -fy ===")
     subprocess.run([fsck, "-fy", str(src)], check=True)
@@ -154,10 +182,40 @@ def ensure_clean_hfs(src: Path) -> None:
         raise RuntimeError(f"{src} is still marked dirty after fsck.hfsplus -fy")
 
 
+def resolve_apfs_helper(work: Path, explicit: Path | None = None) -> Path:
+    """Resolve prebuilt entitlement-signed xnu-apfs-helper, or cross-compile from source."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        if not explicit.is_file():
+            raise SystemExit(f"x86-mk-apfs: --apfs-helper not found: {explicit}")
+        candidates.append(explicit)
+    else:
+        candidates.extend([
+            Path("/usr/share/xnulinux/guest/x86_64/xnu-apfs-helper"),
+            Path("/usr/local/share/xnulinux/guest/x86_64/xnu-apfs-helper"),
+            BASE_ROOT / "build/macos26-intel/xnu-apfs-helper",
+        ])
+
+    for cand in candidates:
+        if cand.is_file():
+            tc_mod = _load_trustcache_mod()
+            sigs = tc_mod.parse_macho_code_signatures(cand.read_bytes(), path=cand, verify_pages=True)
+            if not sigs or not sigs[0].pages_verified or not sigs[0].has_entitlements:
+                raise SystemExit(
+                    f"x86-mk-apfs: invalid or un-entitled xnu-apfs-helper at {cand} "
+                    "(rebuild with scripts/x86-build-metal-bundle.sh)"
+                )
+            print(f"=== Using prebuilt xnu-apfs-helper: {cand} ===")
+            return cand
+
+    print("=== Building transient xnu-apfs-helper (Volume Group + Firmlinks) ===")
+    return build_apfs_helper(work)
+
+
 def build_apfs_helper(work: Path) -> Path:
     """Cross-compile and entitlement-sign the transient xnu-apfs-helper Mach-O binary."""
-    src = ROOT / "tools/hosted/xnu-apfs-helper.c"
-    sdk = Path(os.environ.get("SDK", str(ROOT / "build/dvm/toolchains/sdks/MacOSX26.1.sdk")))
+    src = BASE_ROOT / "tools/hosted/xnu-apfs-helper.c"
+    sdk = Path(os.environ.get("SDK", str(BASE_ROOT / "build/dvm/toolchains/sdks/MacOSX26.1.sdk")))
     if not src.is_file():
         raise RuntimeError(f"missing {src}")
     if not sdk.is_dir():
@@ -193,7 +251,7 @@ def build_apfs_helper(work: Path) -> Path:
     subprocess.run(
         [
             sys.executable,
-            str(ROOT / "scripts/x86-trustcache.py"),
+            str(_find_script("x86-trustcache.py")),
             "sign",
             "--identifier",
             "com.xnulinux.apfs-helper",
@@ -656,6 +714,57 @@ def _kernel_append_str(carve_base: str, carve_mb: int) -> str:
     return "console=ttyS0 panic=-1"
 
 
+def ensure_fki_xnu_ko(kver: str) -> tuple[bytes, bytes]:
+    """Return raw ELF bytes for (fki.ko, xnu.ko) from DKMS/installed modules or repo build."""
+    ko_pair = find_installed_fki_xnu_ko(kver=kver)
+    if ko_pair is not None:
+        return ko_pair
+    if (BASE_ROOT / "fki-ko/Makefile").is_file() and (BASE_ROOT / "xnu-ko/Makefile").is_file():
+        kdir = Path(f"/lib/modules/{kver}/build")
+        if not kdir.is_dir():
+            raise RuntimeError(f"missing installed fki/xnu modules and kernel headers {kdir}")
+        print(f"=== Building fki.ko and xnu.ko against {kdir} ===")
+        subprocess.run(["make", "-C", str(kdir), f"M={BASE_ROOT / 'fki-ko'}", "modules"], check=True)
+        subprocess.run(
+            [
+                "make",
+                "-C",
+                str(kdir),
+                f"M={BASE_ROOT / 'xnu-ko'}",
+                f"KBUILD_EXTRA_SYMBOLS={BASE_ROOT / 'fki-ko/Module.symvers'}",
+                "modules",
+            ],
+            check=True,
+        )
+        return (BASE_ROOT / "fki-ko/fki.ko").read_bytes(), (BASE_ROOT / "xnu-ko/xnu.ko").read_bytes()
+    raise RuntimeError(f"fki.ko and xnu.ko are not installed for kernel {kver}")
+
+
+def _kver_for_kernel(kernel: Path | None) -> str:
+    if kernel is not None:
+        name = kernel.name
+        if name.startswith("vmlinuz-"):
+            return name[len("vmlinuz-"):]
+    return os.uname().release
+
+
+def _default_qemu_kernel() -> Path:
+    cur = os.uname().release
+    cur_img = Path(f"/boot/vmlinuz-{cur}")
+    if cur_img.is_file() and (
+        find_installed_fki_xnu_ko(kver=cur) is not None or Path(f"/lib/modules/{cur}/build").is_dir()
+    ):
+        return cur_img
+    boot = Path("/boot")
+    if boot.is_dir():
+        cands = sorted(boot.glob("vmlinuz-*"), reverse=True)
+        for img in cands:
+            kv = img.name[len("vmlinuz-"):]
+            if find_installed_fki_xnu_ko(kver=kv) is not None or Path(f"/lib/modules/{kv}/build").is_dir():
+                return img
+    return cur_img
+
+
 def build_initramfs(
     work: Path,
     kc: Path,
@@ -665,26 +774,14 @@ def build_initramfs(
     carve_mb: int,
     ram_mb: int,
     cpus: int,
+    kver: str | None = None,
 ) -> Path:
-    kver = os.uname().release
-    kdir = Path(f"/lib/modules/{kver}/build")
+    kver = kver or os.uname().release
     busybox = shutil.which("busybox")
     if not busybox:
         raise RuntimeError("busybox not found (install busybox-static or busybox)")
 
-    print(f"=== Building fki.ko and xnu.ko against {kdir} ===")
-    subprocess.run(["make", "-C", str(kdir), f"M={ROOT / 'fki-ko'}", "modules"], check=True)
-    subprocess.run(
-        [
-            "make",
-            "-C",
-            str(kdir),
-            f"M={ROOT / 'xnu-ko'}",
-            f"KBUILD_EXTRA_SYMBOLS={ROOT / 'fki-ko/Module.symvers'}",
-            "modules",
-        ],
-        check=True,
-    )
+    fki_bytes, xnu_bytes = ensure_fki_xnu_ko(kver)
 
     initdir = work / "initramfs"
     if initdir.exists():
@@ -699,20 +796,13 @@ def build_initramfs(
     ):
         os.symlink("busybox", initdir / "bin" / cmd)
 
-    shutil.copy2(ROOT / "fki-ko/fki.ko", initdir / "lib/modules/fki.ko")
-    shutil.copy2(ROOT / "xnu-ko/xnu.ko", initdir / "lib/modules/xnu.ko")
+    (initdir / "lib/modules/fki.ko").write_bytes(fki_bytes)
+    (initdir / "lib/modules/xnu.ko").write_bytes(xnu_bytes)
     shutil.copy2(kc, initdir / "lib/firmware/xnu/kernel.macho")
     shutil.copy2(tc, initdir / "lib/firmware/xnu/trustcache.tc")
 
-    vblk = Path(f"/lib/modules/{kver}/kernel/drivers/block/virtio_blk.ko.xz")
-    if vblk.is_file():
-        (initdir / "lib/modules/virtio_blk.ko").write_bytes(lzma.decompress(vblk.read_bytes()))
-    else:
-        vblk_raw = Path(f"/lib/modules/{kver}/kernel/drivers/block/virtio_blk.ko")
-        if vblk_raw.is_file():
-            shutil.copy2(vblk_raw, initdir / "lib/modules/virtio_blk.ko")
-        else:
-            raise RuntimeError(f"virtio_blk.ko not found under /lib/modules/{kver}")
+    staged_vblk = stage_kernel_modules(["virtio_blk"], initdir / "lib/modules", kver=kver)
+    insmod_vblk = "\n".join(f"insmod /lib/modules/{m}" for m in staged_vblk)
 
     wrapped = "/bin/sh <<'XNU_APFS_EOF'\n" + guest_script + "\nXNU_APFS_EOF\n"
     (initdir / "tmp/xnu_cmd.txt").write_text(wrapped)
@@ -731,7 +821,7 @@ mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
 
 echo "=== xnulinux APFS builder VM ==="
-insmod /lib/modules/virtio_blk.ko
+{insmod_vblk}
 ls -la /dev/vd*
 insmod /lib/modules/fki.ko {fki_params} || {{ dmesg | tail -n 30; poweroff -f; }}
 
@@ -874,7 +964,7 @@ poweroff -f
     initrd = vwork / "initramfs.cpio.gz"
     subprocess.run(["bash", "-c", f"cd '{initdir}' && find . | cpio -o -H newc --quiet | gzip -1 > '{initrd}'"], check=True)
 
-    qemu_mem = max(9216, ram_mb + 6144)
+    qemu_mem = max(3584, ram_mb + 1536)
     qemu_cmd = [
         "qemu-system-x86_64",
         "-accel", "kvm",
@@ -936,12 +1026,362 @@ poweroff -f
     print(f"=== APFS multi-user boot verification PASSED (layout={layout}, strict AMFI, lp-sip0={sip_val}) ===")
 
 
+def _mem_available_mb() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text(errors="replace").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def _host_can_run_xnu() -> tuple[bool, str]:
+    if os.uname().machine != "x86_64":
+        return False, "requires x86_64 host"
+    if os.geteuid() != 0:
+        return False, "host backend requires root privileges"
+    if Path("/sys/module/xnu").is_dir():
+        return False, "xnu.ko is already loaded (stop hosted macOS first)"
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(errors="replace")
+        if "57 bits virtual" in cpuinfo:
+            return False, "5-level paging (LA57) is active; boot with no5lvl"
+    except OSError:
+        pass
+    return True, ""
+
+
+def _qemu_usable(kernel: Path) -> bool:
+    return bool(
+        shutil.which("qemu-system-x86_64")
+        and shutil.which("busybox")
+        and kernel.is_file()
+        and os.access(kernel, os.R_OK)
+        and Path("/dev/kvm").exists()
+        and os.access("/dev/kvm", os.R_OK | os.W_OK)
+    )
+
+
+def _maybe_sign_ko_bytes(ko_path: Path, kver: str) -> None:
+    sb = Path("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+    try:
+        raw_sb = sb.read_bytes()
+        if len(raw_sb) < 5 or raw_sb[4] != 1:
+            return
+    except OSError:
+        return
+    data = ko_path.read_bytes()
+    if data.endswith(b"~Module signature appended~\n"):
+        return
+    sf = Path(f"/lib/modules/{kver}/build/scripts/sign-file")
+    mok_key = Path(os.environ.get("MOK_KEY", "/var/lib/dkms/mok.key"))
+    mok_cert = Path(os.environ.get("MOK_CERT", "/var/lib/dkms/mok.pub"))
+    if sf.is_file() and mok_key.is_file() and mok_cert.is_file():
+        subprocess.run([str(sf), "sha256", str(mok_key), str(mok_cert), str(ko_path)], check=True)
+
+
+def _detect_host_memmap(cmdline_path: Path = Path("/proc/cmdline")) -> tuple[int, str] | None:
+    try:
+        cmdline = cmdline_path.read_text(errors="replace")
+    except OSError:
+        return None
+    for tok in cmdline.split():
+        tok = tok.strip("\"'")
+        m = re.match(r"^memmap=(\d+)[Mm]\$(0x[0-9a-fA-F]+)$", tok)
+        if m:
+            return int(m.group(1)), m.group(2)
+    return None
+
+
+def _classify_apfs_console_line(line: str) -> str | None:
+    s = line.replace("\r", "").strip()
+    if not s or s.startswith(">") or 'echo "' in s:
+        return None
+    if s == "=== APFS_BUILD_SUCCESS ===":
+        return "success"
+    if s.startswith("APFS_BUILD_FAILED"):
+        return "failed"
+    return None
+
+
+def run_host_apfs_builder(
+    args: argparse.Namespace,
+    guest_script: str,
+) -> None:
+    """Run the one-shot XNU APFS builder directly via host fki.ko + xnu.ko (no QEMU RAM overhead)."""
+    ok, reason = _host_can_run_xnu()
+    if not ok:
+        raise SystemExit(f"x86-mk-apfs: --backend host unavailable ({reason})")
+
+    eff_carve_mb = args.carve_mb
+    eff_carve_base = args.carve_base
+    if eff_carve_mb <= 0:
+        detected = _detect_host_memmap()
+        if detected is not None:
+            eff_carve_mb, eff_carve_base = detected
+
+    kver = os.uname().release
+    fki_bytes, xnu_bytes = ensure_fki_xnu_ko(kver)
+    fki_tmp = args.work / "_mkapfs_fki.ko"
+    xnu_tmp = args.work / "_mkapfs_xnu.ko"
+    fki_tmp.write_bytes(fki_bytes)
+    xnu_tmp.write_bytes(xnu_bytes)
+    _maybe_sign_ko_bytes(fki_tmp, kver)
+    _maybe_sign_ko_bytes(xnu_tmp, kver)
+
+    fw_dir = Path("/lib/firmware/xnu")
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    kc_name = f"_mkapfs_kc_{pid}.bin"
+    tc_name = f"_mkapfs_tc_{pid}.bin"
+    kc_tmp = fw_dir / kc_name
+    tc_tmp = fw_dir / tc_name
+    shutil.copy2(args.kc, kc_tmp)
+    shutil.copy2(args.trustcache, tc_tmp)
+
+    loaded_fki_here = False
+    cons_fd: int | None = None
+    sender_stop = threading.Event()
+    sender_thread: threading.Thread | None = None
+    insmod_proc: subprocess.Popen[str] | None = None
+    log_path = args.work / "mk-apfs.log"
+    success = False
+    failed_line: str | None = None
+    saw_enomem = False
+    nmi_watchdog_path = Path("/proc/sys/kernel/nmi_watchdog")
+    saved_nmi_watchdog: str | None = None
+
+    def _run_cmd(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+    try:
+        try:
+            if nmi_watchdog_path.is_file():
+                cur_nmi = nmi_watchdog_path.read_text().strip()
+                if cur_nmi == "1":
+                    saved_nmi_watchdog = cur_nmi
+                    nmi_watchdog_path.write_text("0\n")
+        except OSError:
+            saved_nmi_watchdog = None
+        if eff_carve_mb > 0 and Path("/sys/module/fki").is_dir() and not Path("/sys/module/xnu").is_dir():
+            try:
+                cur_carve = int(Path("/sys/module/fki/parameters/carve_mb").read_text().strip(), 0)
+            except (OSError, ValueError):
+                cur_carve = 0
+            if cur_carve != eff_carve_mb:
+                _run_cmd(["rmmod", "fki"], check=True)
+        if not Path("/sys/module/fki").is_dir():
+            fki_cmd = ["insmod", str(fki_tmp)]
+            if eff_carve_mb > 0:
+                fki_cmd += [f"carve_base={eff_carve_base}", f"carve_mb={eff_carve_mb}"]
+            _run_cmd(fki_cmd, check=True)
+            loaded_fki_here = True
+
+        # Reclaim caches before contiguous RAM allocation
+        def _reclaim_pagecache() -> None:
+            os.sync()
+            for sysctl_p, val in (("/proc/sys/vm/drop_caches", "3\n"), ("/proc/sys/vm/compact_memory", "1\n")):
+                try:
+                    Path(sysctl_p).write_text(val)
+                except OSError:
+                    pass
+
+        _reclaim_pagecache()
+
+        cons_fd = os.open("/dev/xnu-console", os.O_RDWR | os.O_NONBLOCK)
+        boot_args = f"debug=0x14e serial=3 -v -s cpus={args.cpus} rd=md0 amfi_get_out_of_my_way=1 lp-sip0=2058"
+        if eff_carve_mb > 0:
+            ram_candidates = [min(args.ram_mb, eff_carve_mb)]
+        else:
+            ram_candidates = [args.ram_mb]
+            for fallback_mb in (1536, 1024):
+                if fallback_mb < args.ram_mb and fallback_mb not in ram_candidates:
+                    ram_candidates.append(fallback_mb)
+
+        wrapped = "/bin/sh <<'XNU_APFS_EOF'\n" + guest_script + "\nXNU_APFS_EOF\n"
+        lines_to_send = wrapped.splitlines(keepends=True)
+
+        def _send_script() -> None:
+            assert cons_fd is not None
+            time.sleep(2.0)
+            for ln in lines_to_send:
+                if sender_stop.is_set():
+                    return
+                raw = ln.encode("utf-8")
+                pos = 0
+                while pos < len(raw) and not sender_stop.is_set():
+                    try:
+                        wrote = os.write(cons_fd, raw[pos:])
+                        pos += wrote
+                    except BlockingIOError:
+                        time.sleep(0.01)
+                time.sleep(0.02)
+
+        rc = 0
+        for idx, try_ram_mb in enumerate(ram_candidates):
+            while True:
+                try:
+                    if not os.read(cons_fd, 4096):
+                        break
+                except BlockingIOError:
+                    break
+
+            xnu_cmd = [
+                "insmod",
+                str(xnu_tmp),
+                f"image=xnu/{kc_name}",
+                "mode=4",
+                f"ram_mb={try_ram_mb}",
+                f"cpus={args.cpus}",
+                "idle_max=0",
+                f'hostdisk="{args.src}"',
+                "hostdisk_rw=1",
+                f'disk="{args.out}"',
+                f"trustcache=xnu/{tc_name}",
+                f'boot_args="{boot_args}"',
+            ]
+            if idx == 0:
+                print(f"=== Running hosted XNU APFS builder directly on host (layout={args.layout}, log: {log_path}) ===")
+            insmod_proc = subprocess.Popen(xnu_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+            buf = ""
+            sent_started = False
+            deadline = time.monotonic() + args.timeout
+            sel = selectors.DefaultSelector()
+            sel.register(cons_fd, selectors.EVENT_READ)
+            try:
+                with open(log_path, "w" if idx == 0 else "a") as logf:
+                    if idx > 0:
+                        logf.write(f"\n=== retry with ram_mb={try_ram_mb} ===\n")
+                    while time.monotonic() < deadline:
+                        for _key, _ev in sel.select(timeout=0.25):
+                            while True:
+                                try:
+                                    chunk = os.read(cons_fd, 4096)
+                                except BlockingIOError:
+                                    break
+                                if not chunk:
+                                    break
+                                text = chunk.decode("utf-8", errors="replace")
+                                logf.write(text)
+                                logf.flush()
+                                buf += text
+                                while "\n" in buf:
+                                    line, buf = buf.split("\n", 1)
+                                    line = line.rstrip("\r")
+                                    stripped_line = line.replace("\r", "")
+                                    if "To boot the system:" in stripped_line and not sent_started:
+                                        sent_started = True
+                                        sender_thread = threading.Thread(target=_send_script, daemon=True)
+                                        sender_thread.start()
+                                    if not stripped_line.lstrip().startswith(">") and any(
+                                        k in stripped_line
+                                        for k in (
+                                            "=== [APFS",
+                                            "  cloning /",
+                                            "APFS_BUILD_",
+                                            "VOLUME_GROUP_UUID=",
+                                            "FIRMLINK",
+                                            "newfs_apfs",
+                                            "mount_apfs",
+                                            "Filesystem",
+                                            "/dev/disk1",
+                                        )
+                                    ):
+                                        print(" ", stripped_line)
+                                    cls = _classify_apfs_console_line(stripped_line)
+                                    if cls == "success":
+                                        success = True
+                                    elif cls == "failed":
+                                        failed_line = stripped_line.strip()
+                        rc = insmod_proc.poll()
+                        if rc is not None:
+                            # Drain any remaining console ring bytes after insmod finishes
+                            for _ in range(5):
+                                try:
+                                    chunk = os.read(cons_fd, 4096)
+                                except BlockingIOError:
+                                    break
+                                if not chunk:
+                                    break
+                                text = chunk.decode("utf-8", errors="replace")
+                                logf.write(text)
+                                for drain_line in (buf + text).split("\n"):
+                                    cls = _classify_apfs_console_line(drain_line)
+                                    if cls == "success":
+                                        success = True
+                                    elif cls == "failed":
+                                        failed_line = drain_line.replace("\r", "").strip()
+                                buf = ""
+                            break
+                    else:
+                        raise SystemExit(f"x86-mk-apfs: host APFS builder timed out after {args.timeout}s (see {log_path})")
+            finally:
+                sel.close()
+
+            rc = insmod_proc.returncode or 0
+            ins_out = insmod_proc.stdout.read() if insmod_proc.stdout else ""
+            if ins_out:
+                with open(log_path, "a") as logf:
+                    logf.write(f"\n=== insmod rc={rc} ===\n{ins_out}\n")
+            if "Cannot allocate memory" in ins_out:
+                saw_enomem = True
+            if (
+                rc != 0
+                and not sent_started
+                and "Cannot allocate memory" in ins_out
+                and idx + 1 < len(ram_candidates)
+            ):
+                if Path("/sys/module/xnu").is_dir():
+                    _run_cmd(["rmmod", "xnu"], check=False)
+                print(
+                    f"  note: {try_ram_mb} MiB contiguous DRAM unavailable on fragmented host; "
+                    f"retrying with {ram_candidates[idx + 1]} MiB..."
+                )
+                _reclaim_pagecache()
+                continue
+            break
+    finally:
+        sender_stop.set()
+        if sender_thread is not None:
+            sender_thread.join(timeout=2.0)
+        if cons_fd is not None:
+            os.close(cons_fd)
+        if Path("/sys/module/xnu").is_dir():
+            _run_cmd(["rmmod", "xnu"], check=False)
+        if loaded_fki_here and Path("/sys/module/fki").is_dir():
+            _run_cmd(["rmmod", "fki"], check=False)
+        if saved_nmi_watchdog is not None:
+            try:
+                nmi_watchdog_path.write_text(f"{saved_nmi_watchdog}\n")
+            except OSError:
+                pass
+        kc_tmp.unlink(missing_ok=True)
+        tc_tmp.unlink(missing_ok=True)
+        fki_tmp.unlink(missing_ok=True)
+        xnu_tmp.unlink(missing_ok=True)
+
+    with open(args.out, "rb+") as fh:
+        os.fsync(fh.fileno())
+    ensure_clean_hfs(args.src)
+
+    if not success or failed_line:
+        hint = ""
+        if saw_enomem and eff_carve_mb == 0:
+            hint = "; contiguous RAM unavailable — run 'sudo xnulinux grub install --carve-mb 4096 && sudo xnulinux grub boot-once && sudo reboot' then retry"
+        raise SystemExit(f"x86-mk-apfs: build failed ({failed_line or f'insmod rc={rc}'}; see {log_path}{hint})")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build a native multi-volume Intel macOS 26.x APFS disk image on Linux.")
-    ap.add_argument("--src", type=Path, default=ROOT / "build/macos26-intel/macos26-root.hfs", help="Source HFS+ rootfs image")
-    ap.add_argument("--out", type=Path, default=ROOT / "build/macos26-intel/macos26-root.apfs", help="Output APFS GPT disk image")
-    ap.add_argument("--kc", type=Path, default=ROOT / "build/macos26-intel/kc-x86_64.bin", help="Linked x86_64 kernel collection")
-    ap.add_argument("--trustcache", type=Path, default=ROOT / "build/macos26-intel/macos26-os.tc", help="Merged static trustcache")
+    ap.add_argument("--src", type=Path, default=BASE_ROOT / "build/macos26-intel/macos26-root.hfs", help="Source HFS+ rootfs image")
+    ap.add_argument("--out", type=Path, default=BASE_ROOT / "build/macos26-intel/macos26-root.apfs", help="Output APFS GPT disk image")
+    ap.add_argument("--kc", type=Path, default=BASE_ROOT / "build/macos26-intel/kc-x86_64.bin", help="Linked x86_64 kernel collection")
+    ap.add_argument("--trustcache", type=Path, default=BASE_ROOT / "build/macos26-intel/macos26-os.tc", help="Merged static trustcache")
+    ap.add_argument("--apfs-helper", type=Path, default=None, help="Prebuilt entitlement-signed xnu-apfs-helper Mach-O binary")
+    ap.add_argument("--backend", choices=("auto", "qemu", "host"), default="auto",
+                    help="Execution backend: qemu (KVM VM), host (direct fki.ko+xnu.ko), or auto (default)")
     ap.add_argument("--vol-name", default="Macintosh HD", help="APFS System volume name (default: Macintosh HD)")
     ap.add_argument("--layout", choices=("split", "single"), default="split", help="APFS layout: split (RO System + RW Data Volume Group + Firmlinks, default) or single")
     ap.add_argument("--size-gb", type=int, default=40, help="Target APFS sparse image size in GiB (default: 40)")
@@ -949,9 +1389,14 @@ def main() -> None:
     ap.add_argument("--ram-mb", type=int, default=2048, help="RAM handed to hosted XNU in MiB (default: 2048)")
     ap.add_argument("--carve-mb", type=int, default=0, help="Optional static memmap= carve-out in MiB (0 = stock cmdline dynamic allocation, default)")
     ap.add_argument("--carve-base", default="0x120000000", help="Optional static carve-out base GPA when --carve-mb > 0")
-    ap.add_argument("--kernel", type=Path, default=Path(f"/boot/vmlinuz-{os.uname().release}"), help="Host Linux kernel image for QEMU")
-    ap.add_argument("--timeout", type=int, default=1800, help="Overall QEMU conversion timeout in seconds (default: 1800)")
-    ap.add_argument("--work", type=Path, default=ROOT / "build/apfs-work", help="Working directory for temporary initramfs/logs")
+    ap.add_argument("--kernel", type=Path, default=_default_qemu_kernel(), help="Host Linux kernel image for QEMU")
+    ap.add_argument("--timeout", type=int, default=1800, help="Overall APFS conversion timeout in seconds (default: 1800)")
+    ap.add_argument(
+        "--work",
+        type=Path,
+        default=(BASE_ROOT / "build/apfs-work") if SCRIPT_DIR.name == "scripts" else None,
+        help="Working directory for temporary initramfs/logs",
+    )
     ap.add_argument("--empty-only", action="store_true", help="Smoke test: format APFS volumes and write tiny marker files without full OS clone")
     ap.add_argument("--verify-boot", action="store_true", help="After building, boot-test the APFS image in QEMU (snapshot=on) with strict AMFI")
     ap.add_argument("--verify-only", action="store_true", help="Skip image build and boot-verify an existing --out APFS image (snapshot=on)")
@@ -961,7 +1406,10 @@ def main() -> None:
     args.out = args.out.resolve()
     args.kc = args.kc.resolve()
     args.trustcache = args.trustcache.resolve()
-    args.work = args.work.resolve()
+    args.work = (args.work if args.work is not None else (args.out.parent / ".apfs-work")).resolve()
+    if args.apfs_helper is not None:
+        args.apfs_helper = args.apfs_helper.resolve()
+    probe_script = _find_script("apfs-probe.py")
 
     if args.verify_only:
         if not args.out.is_file():
@@ -976,7 +1424,7 @@ def main() -> None:
             build_initramfs(
                 args.work, args.kc, args.trustcache, "true\n", args.carve_base, args.carve_mb, args.ram_mb, args.cpus
             )
-        probe_out = subprocess.check_output([sys.executable, str(ROOT / "scripts/apfs-probe.py"), str(args.out)], text=True)
+        probe_out = subprocess.check_output([sys.executable, str(probe_script), str(args.out)], text=True)
         uuids = {
             k.strip(): v.strip()
             for ln in probe_out.splitlines()
@@ -992,10 +1440,26 @@ def main() -> None:
     for label, p in (("source HFS+ rootfs", args.src), ("kernel collection", args.kc), ("trustcache", args.trustcache)):
         if not p.is_file():
             raise SystemExit(f"x86-mk-apfs: missing {label}: {p}")
-    if not args.kernel.is_file():
-        raise SystemExit(f"x86-mk-apfs: host kernel not found at {args.kernel} (pass --kernel)")
-    if not shutil.which("qemu-system-x86_64"):
-        raise SystemExit("x86-mk-apfs: missing qemu-system-x86_64")
+
+    eff_backend = args.backend
+    if eff_backend == "auto":
+        host_ok, _ = _host_can_run_xnu()
+        qemu_ok = _qemu_usable(args.kernel)
+        if host_ok and ((not qemu_ok) or _mem_available_mb() < max(4096, args.ram_mb + 2048)):
+            eff_backend = "host"
+        elif qemu_ok:
+            eff_backend = "qemu"
+        elif host_ok:
+            eff_backend = "host"
+        else:
+            raise SystemExit(
+                "x86-mk-apfs: neither QEMU/KVM with readable kernel nor root host execution is available"
+            )
+    elif eff_backend == "qemu":
+        if not args.kernel.is_file():
+            raise SystemExit(f"x86-mk-apfs: host kernel not found at {args.kernel} (pass --kernel)")
+        if not shutil.which("qemu-system-x86_64"):
+            raise SystemExit("x86-mk-apfs: missing qemu-system-x86_64")
 
     ensure_clean_hfs(args.src)
 
@@ -1010,82 +1474,85 @@ def main() -> None:
             print(f"=== Auto-sized APFS image to {size_bytes // (1024 ** 3)} GiB to fit source + Preboot ===")
 
     args.work.mkdir(parents=True, exist_ok=True)
-    print(f"=== Creating {size_bytes // (1024 ** 3)} GiB sparse GPT Apple_APFS image ({args.layout}): {args.out} ===")
+    print(f"=== Creating {size_bytes // (1024 ** 3)} GiB sparse GPT Apple_APFS image ({args.layout}, backend={eff_backend}): {args.out} ===")
     create_gpt_apfs_image(args.out, size_bytes)
 
     helper_b64 = ""
     if args.layout == "split":
-        print("=== Building transient xnu-apfs-helper (Volume Group + Firmlinks) ===")
-        helper_bin = build_apfs_helper(args.work)
+        helper_bin = resolve_apfs_helper(args.work, args.apfs_helper)
         helper_b64 = _encode_helper_payload(helper_bin)
 
     guest_script = build_guest_script(args.vol_name, args.empty_only, layout=args.layout, helper_b64=helper_b64)
-    initrd = build_initramfs(
-        args.work, args.kc, args.trustcache, guest_script, args.carve_base, args.carve_mb, args.ram_mb, args.cpus
-    )
+    if eff_backend == "host":
+        run_host_apfs_builder(args, guest_script)
+    else:
+        initrd = build_initramfs(
+            args.work, args.kc, args.trustcache, guest_script, args.carve_base, args.carve_mb, args.ram_mb, args.cpus,
+            kver=_kver_for_kernel(args.kernel),
+        )
 
-    qemu_mem = max(9216, args.ram_mb + 6144)
-    qemu_cmd = [
-        "qemu-system-x86_64",
-        "-accel", "kvm",
-        "-cpu", "host,-kvm-asyncpf,-kvm-asyncpf-int",
-        "-smp", str(max(4, args.cpus)),
-        "-m", str(qemu_mem),
-        "-kernel", str(args.kernel),
-        "-initrd", str(initrd),
-        "-append", _kernel_append_str(args.carve_base, args.carve_mb),
-        "-drive", f"file={args.src},if=virtio,format=raw,cache=unsafe,snapshot=on",
-        "-drive", f"file={args.out},if=virtio,format=raw,cache=unsafe",
-        "-nographic",
-        "-no-reboot",
-    ]
+        qemu_mem = max(3584, args.ram_mb + 1536)
+        qemu_cmd = [
+            "qemu-system-x86_64",
+            "-accel", "kvm",
+            "-cpu", "host,-kvm-asyncpf,-kvm-asyncpf-int",
+            "-smp", str(max(4, args.cpus)),
+            "-m", str(qemu_mem),
+            "-kernel", str(args.kernel),
+            "-initrd", str(initrd),
+            "-append", _kernel_append_str(args.carve_base, args.carve_mb),
+            "-drive", f"file={args.src},if=virtio,format=raw,cache=unsafe,snapshot=on",
+            "-drive", f"file={args.out},if=virtio,format=raw,cache=unsafe",
+            "-nographic",
+            "-no-reboot",
+        ]
 
-    log_path = args.work / "mk-apfs.log"
-    print(f"=== Running hosted XNU APFS builder (layout={args.layout}, log: {log_path}) ===")
-    success = False
-    failed_line = None
-    with open(log_path, "w") as logf:
-        proc = subprocess.Popen(qemu_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                logf.write(line)
-                if "xnu-cons] > " in line:
-                    continue
-                if any(
-                    k in line
-                    for k in (
-                        "=== [APFS",
-                        "  cloning /",
-                        "APFS_BUILD_",
-                        "VOLUME_GROUP_UUID=",
-                        "FIRMLINK",
-                        "newfs_apfs",
-                        "mount_apfs",
-                        "xnu.ko rc=",
-                        "Filesystem",
-                        "/dev/disk1",
-                    )
-                ):
-                    print(" ", line.rstrip())
-                if "xnu-cons] === APFS_BUILD_SUCCESS ===" in line:
-                    success = True
-                elif "xnu-cons] APFS_BUILD_FAILED" in line:
-                    failed_line = line.strip()
-            rc = proc.wait(timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            raise SystemExit(f"x86-mk-apfs: timed out after {args.timeout}s (see {log_path})")
+        log_path = args.work / "mk-apfs.log"
+        print(f"=== Running hosted XNU APFS builder (layout={args.layout}, log: {log_path}) ===")
+        success = False
+        failed_line = None
+        with open(log_path, "w") as logf:
+            proc = subprocess.Popen(qemu_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    logf.write(line)
+                    if "xnu-cons] > " in line:
+                        continue
+                    if any(
+                        k in line
+                        for k in (
+                            "=== [APFS",
+                            "  cloning /",
+                            "APFS_BUILD_",
+                            "VOLUME_GROUP_UUID=",
+                            "FIRMLINK",
+                            "newfs_apfs",
+                            "mount_apfs",
+                            "xnu.ko rc=",
+                            "Filesystem",
+                            "/dev/disk1",
+                        )
+                    ):
+                        print(" ", line.rstrip())
+                    if "xnu-cons] === APFS_BUILD_SUCCESS ===" in line:
+                        success = True
+                    elif "xnu-cons] APFS_BUILD_FAILED" in line:
+                        failed_line = line.strip()
+                rc = proc.wait(timeout=args.timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise SystemExit(f"x86-mk-apfs: timed out after {args.timeout}s (see {log_path})")
 
-    with open(args.out, "rb+") as fh:
-        os.fsync(fh.fileno())
+        with open(args.out, "rb+") as fh:
+            os.fsync(fh.fileno())
 
-    if not success or failed_line:
-        raise SystemExit(f"x86-mk-apfs: build failed ({failed_line or f'qemu rc={rc}'}; see {log_path})")
+        if not success or failed_line:
+            raise SystemExit(f"x86-mk-apfs: build failed ({failed_line or f'qemu rc={rc}'}; see {log_path})")
 
     print(f"=== Probing generated APFS container ({args.out}) ===")
-    subprocess.run([sys.executable, str(ROOT / "scripts/apfs-probe.py"), "--list", str(args.out)], check=True)
-    probe_out = subprocess.check_output([sys.executable, str(ROOT / "scripts/apfs-probe.py"), str(args.out)], text=True)
+    subprocess.run([sys.executable, str(probe_script), "--list", str(args.out)], check=True)
+    probe_out = subprocess.check_output([sys.executable, str(probe_script), str(args.out)], text=True)
     conf_path = Path(f"{args.out}.conf")
     conf_path.write_text(probe_out)
     print(f"=== Wrote {conf_path} ===")

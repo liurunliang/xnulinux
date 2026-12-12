@@ -925,11 +925,14 @@ class NativeKextX86:
             assert base_len is not None and base_len > 2, (
                 f"x86-kclink: {self.id}: cannot determine base vtable length for {vt_spec['base']}"
             )
-            if "exact_slots" in vt_spec and vt_spec["exact_slots"] != base_len:
-                sys.exit(
-                    f"x86-kclink: {self.id}: {vt_spec['class']} expected {vt_spec['exact_slots']} "
-                    f"base vtable slots for {vt_spec['base']}, found {base_len}"
-                )
+            if "exact_slots" in vt_spec:
+                exp_slots = vt_spec["exact_slots"]
+                allowed = exp_slots if isinstance(exp_slots, (list, tuple)) else [exp_slots]
+                if base_len not in allowed:
+                    sys.exit(
+                        f"x86-kclink: {self.id}: {vt_spec['class']} expected {exp_slots} "
+                        f"base vtable slots for {vt_spec['base']}, found {base_len}"
+                    )
             fmap = seg_fixups[vseg]
             inherited_cnt = 0
             for slot_idx in range(2, base_len):
@@ -1199,11 +1202,25 @@ def main():
     # Load native kext specs upfront so their non-KPI Apple kext dependencies enter `keep` / `keep_sys`
     native_specs = []
     for sp_path in args.native:
-        sp = json.loads(Path(sp_path).read_text())
+        sp_p = Path(sp_path)
+        sp = json.loads(sp_p.read_text())
         objs_json = Path(args.native_dir) / sp["name"] / "objects.json"
+        if not objs_json.exists() and sp.get("objects"):
+            rel_obj = Path(sp["objects"])
+            for base in (sp_p.parent, sp_p.parent.parent, sp_p.parent.parent.parent):
+                cand = base / rel_obj
+                if cand.exists():
+                    objs_json = cand
+                    break
         if not objs_json.exists():
             sys.exit(f"x86-kclink: missing {objs_json} (run scripts/x86-build-kexts.py {sp['name']} first)")
-        obj_paths = json.loads(objs_json.read_text())
+        raw_objs = json.loads(objs_json.read_text())
+        obj_paths = [
+            str(objs_json.parent / p)
+            if not Path(p).is_absolute() and (objs_json.parent / p).exists()
+            else p
+            for p in raw_objs
+        ]
         native_specs.append((sp, obj_paths))
 
     # Transitive dependency closure of kept SystemKC kexts (and their BootKC deps)

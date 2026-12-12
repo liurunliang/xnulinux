@@ -1,0 +1,762 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Unified CLI for installing, configuring, and running hosted macOS via xnulinux (x86_64).
+
+Subcommands:
+  setup    Prepare macOS system disk, linked kernel collection kc-x86_64.bin, and Static TrustCache
+  fetch    Discover or download Apple InstallAssistant.pkg from swscan.apple.com / swcdn.apple.com
+  start    Boot hosted macOS (windowed viewer or direct DRM/KMS fullscreen)
+  stop     Cleanly shut down hosted macOS and unload xnu.ko
+  status   Check host readiness, loaded kernel modules, and active boot modes
+  viewer   Open the GTK3 desktop window (/dev/xnu-fb)
+  console  Send a command to or tail /dev/xnu-console
+  disk     Attach, detach, or inspect hotplug USB disk images (XnuExtDisk)
+  share    Manage the Linux <-> macOS Finder WebDAV shared folder
+  service  Manage the xnulinux systemd background service
+  grub     Manage the optional GRUB2 memmap= carve-out boot entry (install, boot-once, remove, status)
+  direct   Manage desktopless direct boot (GRUB2 + xnulinux-direct.target)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SELF_DIR = Path(__file__).resolve().parent
+IN_REPO = SELF_DIR.name == "scripts" and (
+    (SELF_DIR.parent / "fki-ko").is_dir() or (SELF_DIR.parent / "scripts/x86-boot.sh").is_file()
+)
+REPO_ROOT = SELF_DIR.parent if IN_REPO else None
+
+GUEST_TRUSTCACHE_NAMES = (
+    "XnuCpuMetal.bundle",
+    "XnuAudio.driver",
+    "xnu-clip-agent",
+    "XnuHostBar.app",
+    "xnu-bluetool",
+)
+
+
+def _resolve_paths(
+    kit_override: str | None = None,
+    guest_override: str | None = None,
+    macos_major: str = "26",
+) -> dict[str, Path]:
+    share = Path(os.environ.get("XNULINUX_SHARE", "/usr/share/xnulinux"))
+    libexec = Path(os.environ.get("XNULINUX_LIBEXEC", str(SELF_DIR if IN_REPO else Path("/usr/libexec/xnulinux"))))
+    etc = Path(os.environ.get("XNULINUX_ETC", "/etc"))
+    var = Path(os.environ.get("XNULINUX_VAR", "/var/lib/xnulinux"))
+    firmware = Path(os.environ.get("XNULINUX_FIRMWARE", "/lib/firmware"))
+    cache = Path(os.environ.get("XNULINUX_CACHE", "/var/cache/xnulinux"))
+    kit_sub = "kit/x86_64-15" if macos_major == "15" else "kit/x86_64"
+    repo_guest_sub = "build/macos15-intel" if macos_major == "15" else "build/macos26-intel"
+
+    if kit_override:
+        kit_dir = Path(kit_override).resolve()
+    elif os.environ.get("XNULINUX_KIT_DIR"):
+        kit_dir = Path(os.environ["XNULINUX_KIT_DIR"]).resolve()
+    elif (share / kit_sub / "kit.json").is_file():
+        kit_dir = share / kit_sub
+    elif IN_REPO and REPO_ROOT and (REPO_ROOT / "build" / kit_sub / "kit.json").is_file():
+        kit_dir = REPO_ROOT / "build" / kit_sub
+    else:
+        kit_dir = share / kit_sub
+
+    if guest_override:
+        guest_dir = Path(guest_override).resolve()
+    elif os.environ.get("XNULINUX_GUEST_DIR"):
+        guest_dir = Path(os.environ["XNULINUX_GUEST_DIR"]).resolve()
+    elif (share / "guest/x86_64/XnuCpuMetal.bundle").is_dir():
+        guest_dir = share / "guest/x86_64"
+    elif IN_REPO and REPO_ROOT and (REPO_ROOT / repo_guest_sub / "XnuCpuMetal.bundle").is_dir():
+        guest_dir = REPO_ROOT / repo_guest_sub
+    elif IN_REPO and REPO_ROOT and (REPO_ROOT / "build/macos26-intel/XnuCpuMetal.bundle").is_dir():
+        guest_dir = REPO_ROOT / "build/macos26-intel"
+    elif IN_REPO and REPO_ROOT:
+        guest_dir = REPO_ROOT / repo_guest_sub
+    else:
+        guest_dir = share / "guest/x86_64"
+
+    return {
+        "libexec": libexec,
+        "share": share,
+        "kit": kit_dir,
+        "guest": guest_dir,
+        "etc": etc,
+        "var": var,
+        "firmware": firmware,
+        "cache": cache,
+    }
+
+
+def _find_helper(paths: dict[str, Path], name: str) -> Path:
+    cands = [paths["libexec"] / name]
+    if IN_REPO and REPO_ROOT:
+        cands.extend([REPO_ROOT / "scripts" / name, REPO_ROOT / "tools/hosted" / name])
+    cands.extend([SELF_DIR / name, Path("/usr/libexec/xnulinux") / name])
+    for c in cands:
+        if c.is_file():
+            return c
+    raise SystemExit(f"xnulinux: missing helper script/binary '{name}' under {paths['libexec']}")
+
+
+def _can_write_target(target: Path) -> bool:
+    cur = target
+    while not cur.exists():
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return os.access(cur, os.W_OK | os.X_OK)
+
+
+def _needs_root_for_setup(args: argparse.Namespace, paths: dict[str, Path], disk_out: Path | None) -> bool:
+    if os.geteuid() == 0 or os.environ.get("NO_SUDO") == "1":
+        return False
+    check_targets = [paths["etc"], paths["firmware"] / "xnu", paths["var"]]
+    if disk_out is not None:
+        check_targets.append(disk_out.parent)
+    if args.fetch_apple:
+        cache_dir = Path(args.cache_dir) if args.cache_dir else paths["cache"]
+        check_targets.append(cache_dir)
+    if any(not _can_write_target(t) for t in check_targets):
+        return True
+    if args.backend == "mount":
+        return True
+    if args.apfs and Path(args.apfs).exists() and not os.access(args.apfs, os.R_OK):
+        return True
+    return False
+
+
+def _reexec_with_sudo() -> int:
+    sudo = shutil.which("sudo")
+    if not sudo:
+        raise SystemExit("xnulinux: root privileges required and 'sudo' was not found")
+    os.execv(sudo, [sudo, "-E", sys.executable, *sys.argv])
+    return 1
+
+
+def _read_kit_meta(kit_dir: Path) -> dict:
+    kj = kit_dir / "kit.json"
+    if kj.is_file():
+        return json.loads(kj.read_text())
+    return {}
+
+
+def _find_ko(kver: str, name: str) -> Path | None:
+    for base in (Path(f"/lib/modules/{kver}/updates/dkms"), Path(f"/lib/modules/{kver}/extra/xnulinux")):
+        for ext in (".ko", ".ko.xz", ".ko.zst", ".ko.gz"):
+            cand = base / f"{name}{ext}"
+            if cand.is_file():
+                return cand
+    modinfo = shutil.which("modinfo", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
+    if not modinfo:
+        return None
+    res = subprocess.run([modinfo, "-k", kver, "-n", name], capture_output=True, text=True)
+    if res.returncode == 0 and res.stdout.strip():
+        p = Path(res.stdout.strip())
+        if p.is_file():
+            return p
+    return None
+
+
+def _ensure_dkms_ready() -> None:
+    if os.environ.get("XNULINUX_SKIP_DKMS") == "1" or IN_REPO:
+        return
+    kver = os.uname().release
+    if _find_ko(kver, "fki") and _find_ko(kver, "xnu"):
+        return
+    if not shutil.which("dkms"):
+        return
+    if not Path(f"/lib/modules/{kver}/build").is_dir():
+        return
+    print(f"=== Building fki.ko + xnu.ko via DKMS for {kver} ===")
+    subprocess.run(["dkms", "autoinstall", "-k", kver], check=False)
+
+
+def _run_py(script: Path, cmd_args: list[str], env: dict[str, str] | None = None) -> None:
+    cmd = [sys.executable, str(script), *cmd_args]
+    subprocess.run(cmd, env=env, check=True)
+
+
+def _run_bash(script: Path, cmd_args: list[str], env: dict[str, str] | None = None) -> int:
+    res = subprocess.run(["bash", str(script), *cmd_args], env=env)
+    return res.returncode
+
+
+def _parse_probe_lines(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#") or "=" not in ln:
+            continue
+        k, v = ln.split("=", 1)
+        out[k.strip()] = v.strip().strip("\"'")
+    return out
+
+
+def _read_x86_conf(conf_path: Path) -> dict[str, str]:
+    if not conf_path.is_file():
+        return {}
+    res = subprocess.run(
+        ["bash", "-c", '. "$1" >/dev/null 2>&1; for v in KC TRUSTCACHE ROOTFS CONSOLE_IN; do printf "%s=%s\\n" "$v" "${!v:-}"; done', "_", str(conf_path)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return {}
+    return {k: v for k, v in _parse_probe_lines(res.stdout).items() if v}
+
+
+def _write_x86_conf(
+    etc_dir: Path,
+    kc_path: Path,
+    tc_path: Path,
+    rootfs_path: Path,
+    uuids: dict[str, str],
+) -> Path:
+    etc_dir.mkdir(parents=True, exist_ok=True)
+    conf_path = etc_dir / "xnulinux-x86.conf"
+    managed_keys = {
+        "KC", "TRUSTCACHE", "ROOTFS",
+        "ROOT_UUID", "BOOT_UUID", "PREBOOT_UUID",
+        "DATA_UUID", "VOLUME_GROUP_UUID", "APFS_LAYOUT",
+    }
+    preserved: list[str] = []
+    if conf_path.is_file():
+        for raw_ln in conf_path.read_text(errors="replace").splitlines():
+            stripped = raw_ln.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key = stripped.split("=", 1)[0].strip()
+            if key not in managed_keys:
+                preserved.append(raw_ln)
+
+    lines = [
+        "# SPDX-License-Identifier: GPL-2.0-only",
+        "# Generated by xnulinux setup (environment variables still take precedence).",
+        f"KC=${{KC:-{kc_path}}}",
+        f"TRUSTCACHE=${{TRUSTCACHE:-{tc_path}}}",
+        f"ROOTFS=${{ROOTFS:-{rootfs_path}}}",
+    ]
+    for k in ("ROOT_UUID", "BOOT_UUID", "PREBOOT_UUID", "DATA_UUID", "VOLUME_GROUP_UUID", "APFS_LAYOUT"):
+        val = uuids.get(k)
+        if val:
+            lines.append(f"{k}=${{{k}:-{val}}}")
+    lines.extend(preserved)
+    content = "\n".join(lines) + "\n"
+    tmp = conf_path.with_name(conf_path.name + ".tmp")
+    tmp.write_text(content)
+    os.replace(tmp, conf_path)
+    return conf_path
+
+
+def _base_env(paths: dict[str, Path], extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    env["LIBEXEC_DIR"] = str(paths["libexec"])
+    env["GUEST_DIR"] = str(paths["guest"])
+    env["XNU_CONF"] = str(paths["etc"] / "xnulinux-x86.conf")
+    env["DIRECT_CONF"] = str(paths["etc"] / "xnulinux-direct.conf")
+    env["FIRMWARE_DIR"] = str(paths["firmware"])
+    env["VAR_DIR"] = str(paths["var"])
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _guest_trustcache_targets(guest_dir: Path) -> list[str]:
+    targets = []
+    bundle = guest_dir / "XnuCpuMetal.bundle"
+    if not bundle.exists():
+        raise SystemExit(f"xnulinux setup: missing {bundle} in guest directory {guest_dir}")
+    for name in GUEST_TRUSTCACHE_NAMES:
+        p = guest_dir / name
+        if p.exists():
+            targets.append(str(p))
+    return targets
+
+
+def _resolve_remote_pkg_url(
+    args: argparse.Namespace,
+    paths: dict[str, Path],
+    kit_meta: dict,
+    fetch_py: Path,
+) -> str:
+    pkg_url = str(kit_meta.get("pkg_url") or (kit_meta.get("apple_pkg") or {}).get("url") or "")
+    if pkg_url and not args.catalog_url and not args.build and not args.version:
+        return pkg_url
+    list_args = ["list", "--catalog", args.catalog, "--json"]
+    if args.catalog_url:
+        list_args.extend(["--catalog-url", args.catalog_url])
+    res = subprocess.run([sys.executable, str(fetch_py), *list_args], capture_output=True, text=True, check=True)
+    items = json.loads(res.stdout or "[]")
+    target_build = args.build or str(kit_meta.get("macos_build") or "")
+    for item in items:
+        if target_build and item.get("build") == target_build and item.get("pkg_url"):
+            return str(item["pkg_url"])
+    if args.version:
+        for item in items:
+            if item.get("version") == args.version and item.get("pkg_url"):
+                return str(item["pkg_url"])
+    if items and items[0].get("pkg_url"):
+        return str(items[0]["pkg_url"])
+    raise SystemExit("xnulinux setup: could not locate InstallAssistant.pkg URL for TrustCache extraction (pass --pkg)")
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    if not args.pkg and not args.fetch_apple and not args.apfs:
+        raise SystemExit("xnulinux setup: specify --pkg PATH, --fetch-apple, or --apfs DISK_OR_IMG")
+
+    macos_major = getattr(args, "macos", "26")
+    os_prefix = f"macos{macos_major}"
+    paths = _resolve_paths(args.kit_dir, args.guest_dir, macos_major=macos_major)
+    if args.apfs:
+        disk_out = Path(args.apfs).resolve()
+    elif args.disk_out:
+        disk_out = Path(args.disk_out).resolve()
+    else:
+        disk_out = paths["var"] / (f"{os_prefix}-root.hfs" if args.hfs_only else f"{os_prefix}-root.apfs")
+
+    if _needs_root_for_setup(args, paths, disk_out):
+        return _reexec_with_sudo()
+
+    _ensure_dkms_ready()
+
+    kit_py = _find_helper(paths, "x86-kit.py")
+    tc_py = _find_helper(paths, "x86-trustcache.py")
+    fetch_py = _find_helper(paths, "x86-apple-fetch.py")
+    probe_py = _find_helper(paths, "apfs-probe.py")
+
+    fw_xnu = paths["firmware"] / "xnu"
+    fw_xnu.mkdir(parents=True, exist_ok=True)
+    kc_out = fw_xnu / "kc-x86_64.bin"
+    tc_out = fw_xnu / f"{os_prefix}-os.tc"
+    kit_meta = _read_kit_meta(paths["kit"])
+    env = _base_env(paths)
+
+    if args.apfs:
+        if not disk_out.exists():
+            raise SystemExit(f"xnulinux setup: APFS disk/image not found: {disk_out}")
+        probe_res = subprocess.run([sys.executable, str(probe_py), str(disk_out)], capture_output=True, text=True, check=True)
+        uuids = _parse_probe_lines(probe_res.stdout)
+        if not uuids.get("ROOT_UUID"):
+            raise SystemExit(f"xnulinux setup: could not find APFS System volume in {disk_out}")
+
+        stage_dir = Path(tempfile.mkdtemp(prefix=".xnulinux-apfs-", dir=str(paths["var"] if paths["var"].is_dir() else fw_xnu)))
+        try:
+            _run_py(kit_py, ["extract-apfs", "--apfs", str(disk_out), "--out-dir", str(stage_dir)], env=env)
+            boot_kc = stage_dir / "BootKernelExtensions.kc"
+            sys_kc = stage_dir / "SystemKernelExtensions.kc"
+            base_tc = stage_dir / "macos26-os.apple.tc"
+
+            if not base_tc.is_file():
+                if args.pkg:
+                    _run_py(fetch_py, ["extract-trustcache", "--pkg", str(Path(args.pkg).resolve()), "--out", str(base_tc)], env=env)
+                else:
+                    pkg_url = _resolve_remote_pkg_url(args, paths, kit_meta, fetch_py)
+                    _run_py(fetch_py, ["extract-trustcache", "--pkg", pkg_url, "--out", str(base_tc)], env=env)
+
+            link_args = ["link", "--kit-dir", str(paths["kit"]), "--boot-kc", str(boot_kc), "--sys-kc", str(sys_kc), "--out", str(kc_out)]
+            if args.allow_kc_mismatch:
+                link_args.append("--allow-kc-mismatch")
+            _run_py(kit_py, link_args, env=env)
+
+            targets = _guest_trustcache_targets(paths["guest"])
+            _run_py(tc_py, ["merge", "--base", str(base_tc), "--out", str(tc_out), *targets], env=env)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+        conf = _write_x86_conf(paths["etc"], kc_out, tc_out, disk_out, uuids)
+        print(f"=== Setup complete (APFS mode) -> {conf} ===")
+        return 0
+
+    # HFS+/InstallAssistant.pkg -> APFS mode
+    mk_rootfs_py = _find_helper(paths, "x86-mk-rootfs.py")
+    setup_desktop_py = _find_helper(paths, "x86-setup-desktop.py")
+    mk_apfs_py = _find_helper(paths, "x86-mk-apfs.py")
+
+    disk_out.parent.mkdir(parents=True, exist_ok=True)
+    downloaded_pkg: Path | None = None
+    if args.fetch_apple:
+        cache_dir = Path(args.cache_dir).resolve() if args.cache_dir else paths["cache"]
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        default_build = "24H241" if macos_major == "15" else "25G342"
+        target_build = args.build or str(kit_meta.get("macos_build") or default_build)
+        pkg_path = Path(args.pkg).resolve() if args.pkg else (cache_dir / f"InstallAssistant-{target_build}.pkg")
+        dl_args = ["download", "--catalog", args.catalog, "--major", macos_major, "--out", str(pkg_path)]
+        if (paths["kit"] / "kit.json").is_file():
+            dl_args.extend(["--kit", str(paths["kit"])])
+        if args.build:
+            dl_args.extend(["--build", args.build])
+        if args.version:
+            dl_args.extend(["--version", args.version])
+        if args.catalog_url:
+            dl_args.extend(["--catalog-url", args.catalog_url])
+        _run_py(fetch_py, dl_args, env=env)
+        downloaded_pkg = pkg_path
+    else:
+        pkg_path = Path(args.pkg).resolve()
+        if not pkg_path.is_file():
+            raise SystemExit(f"xnulinux setup: InstallAssistant.pkg not found: {pkg_path}")
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=".xnulinux-setup-", dir=str(disk_out.parent)))
+    uuids: dict[str, str] = {}
+    try:
+        if args.hfs_only:
+            hfs_path = disk_out
+        elif args.keep_hfs:
+            hfs_path = disk_out.with_suffix(".hfs")
+        else:
+            hfs_path = stage_dir / f"{os_prefix}-root.hfs"
+
+        hfs_backend = "auto" if args.backend == "host" else args.backend
+        _run_py(
+            mk_rootfs_py,
+            [
+                "--macos", macos_major,
+                "--pkg", str(pkg_path),
+                "--out-dir", str(stage_dir),
+                "--hfs", str(hfs_path),
+                "--disk-gb", str(args.hfs_gb),
+                "--backend", hfs_backend,
+            ],
+            env=env,
+        )
+
+        link_args = [
+            "link",
+            "--kit-dir", str(paths["kit"]),
+            "--boot-kc", str(stage_dir / "BootKernelExtensions.kc"),
+            "--sys-kc", str(stage_dir / "SystemKernelExtensions.kc"),
+            "--out", str(kc_out),
+        ]
+        if args.allow_kc_mismatch:
+            link_args.append("--allow-kc-mismatch")
+        _run_py(kit_py, link_args, env=env)
+
+        _run_py(
+            setup_desktop_py,
+            [
+                "--hfs", str(hfs_path),
+                "--guest-dir", str(paths["guest"]),
+                "--tc-base", str(stage_dir / f"{os_prefix}-os.apple.tc"),
+                "--tc-out", str(tc_out),
+                "--user", args.user,
+                "--password", args.password,
+                "--uid", str(args.uid),
+                "--backend", hfs_backend,
+            ],
+            env=env,
+        )
+
+        if not args.hfs_only:
+            apfs_backend = "auto" if args.backend == "mount" else args.backend
+            apfs_args = [
+                "--src", str(hfs_path),
+                "--out", str(disk_out),
+                "--kc", str(kc_out),
+                "--trustcache", str(tc_out),
+                "--layout", args.layout,
+                "--size-gb", str(args.size_gb),
+                "--backend", apfs_backend,
+            ]
+            apfs_helper = paths["guest"] / "xnu-apfs-helper"
+            if apfs_helper.is_file():
+                apfs_args.extend(["--apfs-helper", str(apfs_helper)])
+            _run_py(mk_apfs_py, apfs_args, env=env)
+
+            if not args.keep_hfs and hfs_path.exists():
+                hfs_path.unlink()
+
+            conf_sidecar = Path(f"{disk_out}.conf")
+            if conf_sidecar.is_file():
+                uuids = _parse_probe_lines(conf_sidecar.read_text())
+            else:
+                probe_res = subprocess.run([sys.executable, str(probe_py), str(disk_out)], capture_output=True, text=True, check=True)
+                uuids = _parse_probe_lines(probe_res.stdout)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    if downloaded_pkg is not None and args.rm_pkg and downloaded_pkg.exists():
+        downloaded_pkg.unlink()
+
+    conf = _write_x86_conf(paths["etc"], kc_out, tc_out, disk_out, uuids)
+    print(f"=== Setup complete -> {conf} ===")
+    print("  Next: xnulinux status && xnulinux start")
+    return 0
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    macos_major = "15" if args.major == "15" else "26"
+    paths = _resolve_paths(args.kit_dir, macos_major=macos_major)
+    fetch_py = _find_helper(paths, "x86-apple-fetch.py")
+    if args.list:
+        cmd = ["list", "--catalog", args.catalog, "--major", args.major]
+        if args.catalog_url:
+            cmd.extend(["--catalog-url", args.catalog_url])
+        if args.json:
+            cmd.append("--json")
+        _run_py(fetch_py, cmd)
+        return 0
+
+    kit_meta = _read_kit_meta(paths["kit"])
+    default_build = "24H241" if macos_major == "15" else "25G342"
+    target_build = args.build or str(kit_meta.get("macos_build") or default_build)
+    out_path = Path(args.out).resolve() if args.out else (paths["cache"] / f"InstallAssistant-{target_build}.pkg")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["download", "--catalog", args.catalog, "--major", args.major, "--out", str(out_path)]
+    if (paths["kit"] / "kit.json").is_file():
+        cmd.extend(["--kit", str(paths["kit"])])
+    if args.build:
+        cmd.extend(["--build", args.build])
+    if args.version:
+        cmd.extend(["--version", args.version])
+    if args.url:
+        cmd.extend(["--url", args.url])
+    if args.integrity_url:
+        cmd.extend(["--integrity-url", args.integrity_url])
+    if args.catalog_url:
+        cmd.extend(["--catalog-url", args.catalog_url])
+    _run_py(fetch_py, cmd)
+    return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    paths = _resolve_paths()
+    boot_sh = _find_helper(paths, "x86-boot.sh")
+    extra: dict[str, str] = {}
+    if args.drm:
+        extra["DISPLAY_MODE"] = "drm"
+    elif args.viewer:
+        extra["DISPLAY_MODE"] = "viewer"
+    boot_args = ["--wait"] if args.wait else []
+    rc = _run_bash(boot_sh, boot_args, env=_base_env(paths, extra))
+    if rc != 0:
+        return rc
+    if args.open_viewer and not args.wait and not args.drm:
+        viewer_py = _find_helper(paths, "xnu-viewer.py")
+        os.execv(sys.executable, [sys.executable, str(viewer_py)])
+    return 0
+
+
+def cmd_stop(_args: argparse.Namespace) -> int:
+    paths = _resolve_paths()
+    boot_sh = _find_helper(paths, "x86-boot.sh")
+    return _run_bash(boot_sh, ["stop"], env=_base_env(paths))
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    paths = _resolve_paths()
+    boot_sh = _find_helper(paths, "x86-boot.sh")
+    rc = _run_bash(boot_sh, ["check"], env=_base_env(paths))
+    fki_loaded = Path("/sys/module/fki").is_dir()
+    xnu_loaded = Path("/sys/module/xnu").is_dir()
+    print(f"  modules loaded: fki={'yes' if fki_loaded else 'no'}, xnu={'yes' if xnu_loaded else 'no'}")
+    print(f"  direct-boot config: {(paths['etc'] / 'xnulinux-direct.conf')} ({'present' if (paths['etc'] / 'xnulinux-direct.conf').is_file() else 'not configured'})")
+    if shutil.which("systemctl"):
+        svc = subprocess.run(["systemctl", "is-enabled", "xnulinux.service"], capture_output=True, text=True)
+        print(f"  xnulinux.service: {svc.stdout.strip() or 'disabled'}")
+    return rc
+
+
+def cmd_viewer(args: argparse.Namespace) -> int:
+    paths = _resolve_paths()
+    viewer_py = _find_helper(paths, "xnu-viewer.py")
+    os.execv(sys.executable, [sys.executable, str(viewer_py), *args.viewer_args])
+    return 1
+
+
+def cmd_console(args: argparse.Namespace) -> int:
+    paths = _resolve_paths()
+    conf = _read_x86_conf(paths["etc"] / "xnulinux-x86.conf")
+    dev = Path("/dev/xnu-console")
+    if not dev.exists():
+        fallback = Path(conf.get("CONSOLE_IN", "/var/tmp/xnu-x86-console-in"))
+        dev = fallback
+    if args.command:
+        line = " ".join(args.command) + "\n"
+        if dev.exists() and os.access(dev, os.W_OK):
+            with dev.open("a") as fh:
+                fh.write(line)
+            return 0
+        if os.environ.get("NO_SUDO") != "1":
+            proc = subprocess.run(["sudo", "tee", "-a", str(dev)], input=line, text=True, stdout=subprocess.DEVNULL)
+            return proc.returncode
+        raise SystemExit(f"xnulinux console: cannot write to {dev}")
+    if dev.exists() and os.access(dev, os.R_OK):
+        return subprocess.run(["cat", str(dev)]).returncode
+    if os.environ.get("NO_SUDO") != "1":
+        return subprocess.run(["sudo", "cat", str(dev)]).returncode
+    raise SystemExit(f"xnulinux console: cannot read {dev}")
+
+
+def cmd_disk(args: argparse.Namespace) -> int:
+    paths = _resolve_paths()
+    boot_sh = _find_helper(paths, "x86-boot.sh")
+    return _run_bash(boot_sh, [f"disk-{args.action}", *args.extra], env=_base_env(paths))
+
+
+def cmd_share(args: argparse.Namespace) -> int:
+    paths = _resolve_paths()
+    boot_sh = _find_helper(paths, "x86-boot.sh")
+    return _run_bash(boot_sh, [f"share-{args.action}", *args.extra], env=_base_env(paths))
+
+
+def cmd_service(args: argparse.Namespace) -> int:
+    paths = _resolve_paths()
+    if args.action == "status":
+        return subprocess.run(["systemctl", "status", "--no-pager", "xnulinux.service"]).returncode
+    inst_sh = _find_helper(paths, "install-service.sh")
+    sub_args = [] if args.action == "enable" else ["remove"]
+    return _run_bash(inst_sh, sub_args, env=_base_env(paths))
+
+
+def cmd_grub(args: argparse.Namespace) -> int:
+    paths = _resolve_paths()
+    boot_sh = _find_helper(paths, "x86-boot.sh")
+    action_map = {
+        "install": "install-grub",
+        "boot-once": "boot-once",
+        "remove": "remove-grub",
+        "status": "check",
+    }
+    extra: dict[str, str] = {}
+    if args.carve_mb is not None:
+        extra["CARVE_MB"] = str(args.carve_mb)
+        if "RAM_MB" not in os.environ:
+            extra["RAM_MB"] = str(args.carve_mb)
+    if args.carve_base:
+        extra["CARVE_BASE"] = args.carve_base
+    return _run_bash(boot_sh, [action_map[args.action]], env=_base_env(paths, extra))
+
+
+def cmd_direct(args: argparse.Namespace) -> int:
+    paths = _resolve_paths()
+    inst_sh = _find_helper(paths, "x86-direct-install.sh")
+    conf_vals = _read_x86_conf(paths["etc"] / "xnulinux-x86.conf")
+    extra: dict[str, str] = {}
+    for key in ("KC", "TRUSTCACHE", "ROOTFS"):
+        if key not in os.environ and key in conf_vals:
+            extra[key] = conf_vals[key]
+    action_map = {
+        "enable": "install",
+        "disable": "remove",
+        "boot-once": "boot-once",
+        "status": "status",
+    }
+    if args.action == "disable":
+        extra["KEEP_PACKAGE_FILES"] = "1"
+    return _run_bash(inst_sh, [action_map[args.action], *args.extra], env=_base_env(paths, extra))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="xnulinux",
+        description="Unified CLI for installing and running hosted macOS 26.x on x86_64 Linux.",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_set = sub.add_parser("setup", help="Prepare system disk, kc-x86_64.bin, and Static TrustCache")
+    p_set.add_argument("--macos", choices=("26", "15"), default=os.environ.get("MACOS_VERSION", "26"),
+                       help="Target macOS major version (26 = Tahoe, 15 = Sequoia; default: 26)")
+    p_set.add_argument("--pkg", default=None, help="Path to local InstallAssistant.pkg")
+    p_set.add_argument("--fetch-apple", action="store_true", help="Download InstallAssistant.pkg from Apple CDN")
+    p_set.add_argument("--apfs", default=None, help="Configure existing macOS APFS disk image or partition")
+    p_set.add_argument("--build", default=None, help="Target macOS build (e.g. 25G342 or 24H241)")
+    p_set.add_argument("--version", default=None, help="Target macOS version (e.g. 26.7.3 or 15.8.3)")
+    p_set.add_argument("--catalog", choices=("public", "seed", "beta", "all"), default="all")
+    p_set.add_argument("--catalog-url", default=None)
+    p_set.add_argument("--cache-dir", default=None)
+    p_set.add_argument("--rm-pkg", action="store_true", help="Delete downloaded InstallAssistant.pkg after setup")
+    p_set.add_argument("--disk-out", default=None, help="Output root disk path (default: <var>/macos26-root.apfs)")
+    p_set.add_argument("--size-gb", type=int, default=40)
+    p_set.add_argument("--hfs-gb", type=int, default=28)
+    p_set.add_argument("--layout", choices=("split", "single"), default="split")
+    p_set.add_argument("--hfs-only", action="store_true", help="Stop after building desktop-configured HFS+ image")
+    p_set.add_argument("--keep-hfs", action="store_true", help="Keep intermediate HFS+ image alongside APFS output")
+    p_set.add_argument("--user", default="xnu")
+    p_set.add_argument("--password", default="xnulinux")
+    p_set.add_argument("--uid", type=int, default=501)
+    p_set.add_argument("--backend", choices=("auto", "mount", "host", "qemu"), default="auto")
+    p_set.add_argument("--kit-dir", default=None)
+    p_set.add_argument("--guest-dir", default=None)
+    p_set.add_argument("--allow-kc-mismatch", action="store_true")
+    p_set.set_defaults(func=cmd_setup)
+
+    p_ft = sub.add_parser("fetch", help="List or download InstallAssistant.pkg from Apple")
+    p_ft.add_argument("--list", action="store_true", help="List available macOS releases")
+    p_ft.add_argument("--catalog", choices=("public", "seed", "beta", "all"), default="public")
+    p_ft.add_argument("--catalog-url", default=None)
+    p_ft.add_argument("--major", default="26")
+    p_ft.add_argument("--json", action="store_true")
+    p_ft.add_argument("--build", default=None)
+    p_ft.add_argument("--version", default=None)
+    p_ft.add_argument("--url", default=None)
+    p_ft.add_argument("--integrity-url", default=None)
+    p_ft.add_argument("--kit-dir", default=None)
+    p_ft.add_argument("--out", default=None)
+    p_ft.set_defaults(func=cmd_fetch)
+
+    p_st = sub.add_parser("start", help="Boot hosted macOS")
+    disp = p_st.add_mutually_exclusive_group()
+    disp.add_argument("--drm", action="store_true", help="Use fullscreen DRM/KMS direct scanout")
+    disp.add_argument("--viewer", action="store_true", help="Use windowed zero-copy GTK3 viewer")
+    p_st.add_argument("--open-viewer", action="store_true", help="Launch viewer window automatically after boot")
+    p_st.add_argument("--wait", action="store_true", help="Wait for hosted run completion and write log")
+    p_st.set_defaults(func=cmd_start)
+
+    p_sp = sub.add_parser("stop", help="Cleanly stop hosted macOS")
+    p_sp.set_defaults(func=cmd_stop)
+
+    for nm, hlp in (("status", "Show host readiness and module status"), ("check", "Alias for status")):
+        p_ss = sub.add_parser(nm, help=hlp)
+        p_ss.set_defaults(func=cmd_status)
+
+    p_vw = sub.add_parser("viewer", help="Open GTK3 desktop window")
+    p_vw.add_argument("viewer_args", nargs=argparse.REMAINDER)
+    p_vw.set_defaults(func=cmd_viewer)
+
+    p_cn = sub.add_parser("console", help="Send a command to or read /dev/xnu-console")
+    p_cn.add_argument("command", nargs=argparse.REMAINDER)
+    p_cn.set_defaults(func=cmd_console)
+
+    p_dk = sub.add_parser("disk", help="Hotplug external USB disk image management")
+    p_dk.add_argument("action", choices=("attach", "detach", "status"))
+    p_dk.add_argument("extra", nargs=argparse.REMAINDER)
+    p_dk.set_defaults(func=cmd_disk)
+
+    p_sh = sub.add_parser("share", help="Manage Linux <-> macOS Finder shared folder")
+    p_sh.add_argument("action", choices=("start", "stop", "status"))
+    p_sh.add_argument("extra", nargs=argparse.REMAINDER)
+    p_sh.set_defaults(func=cmd_share)
+
+    p_sv = sub.add_parser("service", help="Manage xnulinux.service systemd unit")
+    p_sv.add_argument("action", choices=("enable", "disable", "status"))
+    p_sv.set_defaults(func=cmd_service)
+
+    p_gr = sub.add_parser("grub", help="Manage optional GRUB2 memmap= carve-out boot entry")
+    p_gr.add_argument("action", choices=("install", "boot-once", "remove", "status"))
+    p_gr.add_argument("--carve-mb", type=int, default=None, help="Static carve-out size in MiB (e.g. 4096)")
+    p_gr.add_argument("--carve-base", default=None, help="Explicit 2 MiB-aligned physical base address (hex)")
+    p_gr.set_defaults(func=cmd_grub)
+
+    p_dr = sub.add_parser("direct", help="Manage desktopless Direct Boot (GRUB2 + systemd)")
+    p_dr.add_argument("action", choices=("enable", "disable", "boot-once", "status"))
+    p_dr.add_argument("extra", nargs=argparse.REMAINDER)
+    p_dr.set_defaults(func=cmd_direct)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

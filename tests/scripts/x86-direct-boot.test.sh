@@ -152,6 +152,7 @@ case "$mod" in
     exit 0
     ;;
   *xnu.ko*)
+    printf '%s\n' "$*" > "$T/xnu_insmod_args"
     mkdir -p "$T/env/sys/module/xnu/parameters"
     : > "$T/env/sys/module/xnu/parameters/stop_run"
     if [ -r "$T/env/sys/class/drm/card0/gt/gt0/rps_up_threshold_pct" ] && \
@@ -279,6 +280,58 @@ check "genuine Intel Mac keeps real DMI model" grep -qx 'MAC_MODEL=Macmini7,1' <
 check "genuine Intel Mac keeps real DMI serial" grep -qx 'MAC_SERIAL=C07TESTMAC01' <<< "$plan_mac"
 check "genuine pre-T2 Intel Mac selects hw SMC" grep -qx 'SMC_EFFECTIVE=hw' <<< "$plan_mac"
 
+# Early-boot simpledrm (card0:Unknown-1) waits for PCI GPU DRM (card1:eDP-1 + renderD128)
+mk_base_env "$T/env_race"
+rm -rf "$T/env_race/sys/class/drm/card0/device/vendor" "$T/env_race/sys/class/drm/renderD128"
+mkdir -p "$T/env_race/sys/bus/pci/devices/0000:07:00.0" "$T/env_race/sys/class/drm/card1/device"
+printf '0x030000\n' > "$T/env_race/sys/bus/pci/devices/0000:07:00.0/class"
+printf '0x1002\n' > "$T/env_race/sys/bus/pci/devices/0000:07:00.0/vendor"
+: > "$T/env_race/icd/radeon_icd.json"
+: > "$T/env_race/icd/lvp_icd.json"
+rm -f "$T/env_race/probe_count"
+cat > "$T/env_race/libexec/xnud" <<'EOF'
+#!/bin/bash
+[ "${1:-}" = "--probe" ] || exit 0
+n=0
+[ -r "$T/env_race/probe_count" ] && n=$(cat "$T/env_race/probe_count")
+n=$((n + 1))
+echo "$n" > "$T/env_race/probe_count"
+if [ "$n" -eq 1 ]; then
+  cat <<PROBE
+DRM_CARD=/dev/dri/card0
+DRM_CONNECTOR=Unknown-1
+DRM_WIDTH=1920
+DRM_HEIGHT=1080
+DRM_HZ=60
+DRM_MM_WIDTH=508
+DRM_MM_HEIGHT=285
+DRM_HIDPI=0
+PROBE
+else
+  mkdir -p "$T/env_race/sys/class/drm/renderD128/device"
+  printf '0x1002\n' > "$T/env_race/sys/class/drm/card1/device/vendor"
+  printf '0x1002\n' > "$T/env_race/sys/class/drm/renderD128/device/vendor"
+  cat <<PROBE
+DRM_CARD=/dev/dri/card1
+DRM_CONNECTOR=eDP-1
+DRM_WIDTH=1920
+DRM_HEIGHT=1080
+DRM_HZ=60
+DRM_MM_WIDTH=294
+DRM_MM_HEIGHT=165
+DRM_HIDPI=1
+PROBE
+fi
+EOF
+chmod +x "$T/env_race/libexec/xnud"
+plan_race=$(DRM_PROBE_RETRIES=4 DRM_PROBE_SLEEP=0.01 run_direct "$T/env_race" plan)
+check "early simpledrm waits for PCI GPU and switches to card1:eDP-1" bash -c '
+  grep -qx "DRM_CARD=/dev/dri/card1" <<< "$1" &&
+  grep -qx "DRM_CONNECTOR=eDP-1" <<< "$1" &&
+  grep -qx "FB_HIDPI=1" <<< "$1"
+' _ "$plan_race"
+check "early simpledrm wait yields radeon_icd.json instead of lvp_icd.json" grep -q 'radeon_icd\.json$' <<< "$plan_race"
+
 # ---- 2. Lifecycle: clean halt -> poweroff ----
 mk_base_env "$T/env"
 echo 4 > "$T/nproc"
@@ -289,6 +342,7 @@ check "clean macOS halt exits 0" test "$rc" -eq 0
 check "clean macOS halt triggers systemctl poweroff" called '^systemctl poweroff$'
 check "unified xnud launched with --early-black and --audio-backend alsa" called '^xnud --early-black .*--audio-backend alsa'
 check "unified xnud supervises local-vk xm2v-server directly" called '^xnud .*--gpu-mode local-vk --gpu-server-bin '
+check "xnu.ko insmod embeds double quotes around boot_args for kmod" grep -qE 'boot_args="[^"]+"' "$T/xnu_insmod_args"
 
 # ---- 2b. Intel i915 RPS threshold tuning + restore ----
 mk_base_env "$T/env"
@@ -483,6 +537,14 @@ IOMEM
 printf '0x10de\n' > "$T/inst/sys/class/drm/renderD128/device/vendor"
 CARVE_MB=auto run_install install >/dev/null
 check "CARVE_MB=auto on 32 GiB dGPU embeds 29440M (~29 GiB) static carve-out" grep -qF "'memmap=29440M\$0x140000000'" "$T/inst/boot/grub/grub.cfg"
+
+# Socket-activated OpenSSH (Ubuntu 24.04 ssh.socket without ssh.service)
+printf 'dbus.service\nNetworkManager.service\nssh.socket\n' > "$T/enabled_svcs"
+run_install install >/dev/null
+check "installer wires enabled ssh.socket when ssh.service is socket-activated" bash -c '
+  test -L "$T/inst/systemd/xnulinux-direct.target.wants/ssh.socket" &&
+  test ! -e "$T/inst/systemd/xnulinux-direct.target.wants/ssh.service"
+'
 
 : > "$T/calls"
 run_install boot-once >/dev/null
