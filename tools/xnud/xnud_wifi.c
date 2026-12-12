@@ -29,6 +29,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -135,6 +138,7 @@ struct xnud_wifi {
 	pthread_t tid;
 	bool started;
 	int stop_flag;
+	int force_sync;
 	int wake[2];
 	pid_t dnsmasq_pid;
 
@@ -413,6 +417,92 @@ size_t xnud_wifi_parse_nmcli_scan(const char *text, struct xnud_wifi_ap *out, si
 	return count;
 }
 
+static bool read_small_sysfs_file(const char *path, char *buf, size_t cap)
+{
+	if (!path || !buf || cap == 0)
+		return false;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	ssize_t r = read(fd, buf, cap - 1);
+	close(fd);
+	if (r <= 0) {
+		buf[0] = '\0';
+		return false;
+	}
+	buf[r] = '\0';
+	while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == '\r' ||
+			 buf[r - 1] == ' ' || buf[r - 1] == '\t'))
+		buf[--r] = '\0';
+	return true;
+}
+
+static bool netdev_is_wireless(const char *sys_net_dir, const char *name)
+{
+	if (!name || !name[0] || name[0] == '.' || strcmp(name, "lo") == 0)
+		return false;
+	char wpath[512], ppath[512];
+	struct stat st;
+	snprintf(wpath, sizeof(wpath), "%s/%s/wireless", sys_net_dir, name);
+	snprintf(ppath, sizeof(ppath), "%s/%s/phy80211", sys_net_dir, name);
+	return (stat(wpath, &st) == 0 || stat(ppath, &st) == 0);
+}
+
+static bool netdev_has_carrier(const char *sys_net_dir, const char *name)
+{
+	char path[512], op[32] = "", car[16] = "";
+	snprintf(path, sizeof(path), "%s/%s/operstate", sys_net_dir, name);
+	bool have_op = read_small_sysfs_file(path, op, sizeof(op));
+	snprintf(path, sizeof(path), "%s/%s/carrier", sys_net_dir, name);
+	bool have_car = read_small_sysfs_file(path, car, sizeof(car));
+
+	if (have_car && car[0] != '1')
+		return false;
+	if (have_op)
+		return strcmp(op, "up") == 0 || strcmp(op, "dormant") == 0;
+	return have_car && car[0] == '1';
+}
+
+static bool find_wireless_dev_ranked(const char *sys_net_dir, bool require_carrier,
+				     char *out_name, size_t out_cap)
+{
+	if (out_name && out_cap > 0)
+		out_name[0] = '\0';
+	if (!sys_net_dir || !sys_net_dir[0])
+		return false;
+	DIR *d = opendir(sys_net_dir);
+	if (!d)
+		return false;
+
+	char best[64] = "";
+	bool best_up = false;
+	bool best_wl = false;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (!netdev_is_wireless(sys_net_dir, de->d_name))
+			continue;
+		bool cand_up = netdev_has_carrier(sys_net_dir, de->d_name);
+		if (require_carrier && !cand_up)
+			continue;
+		bool cand_wl = (strncmp(de->d_name, "wl", 2) == 0);
+		if (best[0] == '\0' ||
+		    (cand_up && !best_up) ||
+		    (cand_up == best_up && cand_wl && !best_wl) ||
+		    (cand_up == best_up && cand_wl == best_wl && strcmp(de->d_name, best) < 0)) {
+			snprintf(best, sizeof(best), "%.63s", de->d_name);
+			best_up = cand_up;
+			best_wl = cand_wl;
+		}
+	}
+	closedir(d);
+
+	if (best[0] == '\0')
+		return false;
+	if (out_name && out_cap > 0)
+		snprintf(out_name, out_cap, "%s", best);
+	return true;
+}
+
 bool xnud_wifi_find_dev_path(const char *sys_net_dir, char *dev_out, size_t dev_cap, uint8_t mac_out[6])
 {
 	if (!sys_net_dir || !dev_out || dev_cap == 0)
@@ -421,39 +511,12 @@ bool xnud_wifi_find_dev_path(const char *sys_net_dir, char *dev_out, size_t dev_
 	if (mac_out)
 		memset(mac_out, 0, 6);
 
-	DIR *d = opendir(sys_net_dir);
-	if (!d)
+	if (!find_wireless_dev_ranked(sys_net_dir, false, dev_out, dev_cap))
 		return false;
 
-	char best[64] = "";
-	struct dirent *de;
-	while ((de = readdir(d)) != NULL) {
-		if (de->d_name[0] == '.')
-			continue;
-		if (strcmp(de->d_name, "lo") == 0)
-			continue;
-		char wpath[512], ppath[512];
-		struct stat st;
-		snprintf(wpath, sizeof(wpath), "%s/%s/wireless", sys_net_dir, de->d_name);
-		snprintf(ppath, sizeof(ppath), "%s/%s/phy80211", sys_net_dir, de->d_name);
-		if (stat(wpath, &st) != 0 && stat(ppath, &st) != 0)
-			continue;
-		bool cand_wl = (strncmp(de->d_name, "wl", 2) == 0);
-		bool best_wl = (strncmp(best, "wl", 2) == 0);
-		if (best[0] == '\0' || (cand_wl && !best_wl) ||
-		    (cand_wl == best_wl && strcmp(de->d_name, best) < 0)) {
-			snprintf(best, sizeof(best), "%.63s", de->d_name);
-		}
-	}
-	closedir(d);
-
-	if (best[0] == '\0')
-		return false;
-
-	snprintf(dev_out, dev_cap, "%s", best);
 	if (mac_out) {
 		char apath[512];
-		snprintf(apath, sizeof(apath), "%s/%s/address", sys_net_dir, best);
+		snprintf(apath, sizeof(apath), "%s/%s/address", sys_net_dir, dev_out);
 		int fd = open(apath, O_RDONLY | O_CLOEXEC);
 		if (fd >= 0) {
 			char abuf[32];
@@ -466,6 +529,119 @@ bool xnud_wifi_find_dev_path(const char *sys_net_dir, char *dev_out, size_t dev_
 		}
 	}
 	return true;
+}
+
+bool xnud_wifi_has_active_carrier_path(const char *sys_net_dir, char *active_dev, size_t dev_cap)
+{
+	return find_wireless_dev_ranked(sys_net_dir, true, active_dev, dev_cap);
+}
+
+bool xnud_wifi_rfkill_unblocked_path(const char *sys_rfkill_dir)
+{
+	if (!sys_rfkill_dir || !sys_rfkill_dir[0])
+		return true;
+	DIR *d = opendir(sys_rfkill_dir);
+	if (!d)
+		return true;
+
+	size_t wlan_seen = 0;
+	bool any_unblocked = false;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] == '.')
+			continue;
+		char path[512], rtype[32] = "", rstate[16] = "";
+		snprintf(path, sizeof(path), "%s/%s/type", sys_rfkill_dir, de->d_name);
+		if (!read_small_sysfs_file(path, rtype, sizeof(rtype)) ||
+		    strcmp(rtype, "wlan") != 0)
+			continue;
+		wlan_seen++;
+		snprintf(path, sizeof(path), "%s/%s/state", sys_rfkill_dir, de->d_name);
+		if (read_small_sysfs_file(path, rstate, sizeof(rstate)) && rstate[0] == '1')
+			any_unblocked = true;
+	}
+	closedir(d);
+	return (wlan_seen == 0) ? true : any_unblocked;
+}
+
+bool xnud_wifi_parse_nmcli_dev_status(const char *text,
+				      char *active_dev, size_t dev_cap,
+				      char *active_conn, size_t conn_cap,
+				      char active_wifi_devs[][64], size_t *active_wifi_count,
+				      size_t max_devs, size_t *total_wifi_devs)
+{
+	if (active_dev && dev_cap > 0)
+		active_dev[0] = '\0';
+	if (active_conn && conn_cap > 0)
+		active_conn[0] = '\0';
+	if (active_wifi_count)
+		*active_wifi_count = 0;
+	if (total_wifi_devs)
+		*total_wifi_devs = 0;
+	if (!text)
+		return false;
+
+	bool any_connected = false;
+	size_t n_active = 0;
+	size_t n_total = 0;
+	const char *p = text;
+	while (*p) {
+		const char *nl = strchr(p, '\n');
+		size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+		if (llen > 0 && llen < 512) {
+			char line[512];
+			memcpy(line, p, llen);
+			line[llen] = '\0';
+
+			char f[4][128];
+			memset(f, 0, sizeof(f));
+			size_t nf = split_nmcli_fields(line, f, 4);
+			if (nf >= 3 && f[0][0] != '\0' && strcmp(f[1], "wifi") == 0) {
+				n_total++;
+				const char *dev = f[0];
+				const char *state = f[2];
+				const char *conn = (nf >= 4) ? f[3] : "";
+
+				bool is_inactive = (state[0] == '\0' ||
+						    strncmp(state, "disconnected", 12) == 0 ||
+						    strncmp(state, "unavailable", 11) == 0 ||
+						    strncmp(state, "unmanaged", 9) == 0);
+				if (!is_inactive && active_wifi_devs && n_active < max_devs) {
+					bool dup = false;
+					for (size_t i = 0; i < n_active; i++) {
+						if (strcmp(active_wifi_devs[i], dev) == 0) {
+							dup = true;
+							break;
+						}
+					}
+					if (!dup) {
+						snprintf(active_wifi_devs[n_active], 64, "%s", dev);
+						n_active++;
+					}
+				}
+
+				if (strcmp(state, "connected") == 0 ||
+				    strncmp(state, "connected ", 10) == 0) {
+					if (!any_connected) {
+						if (active_dev && dev_cap > 0)
+							snprintf(active_dev, dev_cap, "%s", dev);
+						if (active_conn && conn_cap > 0)
+							snprintf(active_conn, conn_cap, "%s", conn);
+					}
+					any_connected = true;
+				}
+			}
+		}
+		if (!nl)
+			break;
+		p = nl + 1;
+	}
+
+	if (active_wifi_count)
+		*active_wifi_count = n_active;
+	if (total_wifi_devs)
+		*total_wifi_devs = n_total;
+	return any_connected;
 }
 
 /* ---- Safe subprocess runner (fork/execvp, zero shell) ---- */
@@ -828,6 +1004,69 @@ static bool query_wifi_power(void)
 	return true;
 }
 
+static bool query_nmcli_wifi_status(char *active_dev, size_t dev_cap,
+				    char *active_conn, size_t conn_cap,
+				    char active_devs[][64], size_t *active_count,
+				    size_t max_devs, size_t *total_wifi_devs,
+				    bool *cmd_ok)
+{
+	char buf[2048];
+	char *argv[] = {
+		"nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION",
+		"device", "status", NULL
+	};
+	int rc = run_cmd_capture(argv, buf, sizeof(buf), 3000);
+	if (cmd_ok)
+		*cmd_ok = (rc == 0);
+	if (rc != 0) {
+		if (active_dev && dev_cap > 0)
+			active_dev[0] = '\0';
+		if (active_conn && conn_cap > 0)
+			active_conn[0] = '\0';
+		if (active_count)
+			*active_count = 0;
+		if (total_wifi_devs)
+			*total_wifi_devs = 0;
+		return false;
+	}
+	return xnud_wifi_parse_nmcli_dev_status(buf, active_dev, dev_cap,
+						active_conn, conn_cap,
+						active_devs, active_count,
+						max_devs, total_wifi_devs);
+}
+
+static void disconnect_all_host_wifi(const char *fallback_dev)
+{
+	char devs[8][64];
+	size_t ndev = 0, total_wifi = 0;
+	bool ok = false;
+	(void)query_nmcli_wifi_status(NULL, 0, NULL, 0, devs, &ndev, 8, &total_wifi, &ok);
+	if (!ok) {
+		if (fallback_dev && fallback_dev[0]) {
+			char *argv[] = { "nmcli", "dev", "disconnect", (char *)fallback_dev, NULL };
+			run_cmd_quiet(argv, 5000);
+			xnud_log("wifi", "disconnected %s", fallback_dev);
+		}
+		return;
+	}
+	for (size_t i = 0; i < ndev; i++) {
+		char *argv[] = { "nmcli", "dev", "disconnect", devs[i], NULL };
+		run_cmd_quiet(argv, 5000);
+		xnud_log("wifi", "disconnected %s", devs[i]);
+	}
+	/* On dual-Wi-Fi hosts, disconnecting one adapter can make NetworkManager
+	 * auto-activate a saved profile on a second adapter; drain once more. */
+	if (total_wifi >= 2 && ndev > 0) {
+		size_t ndev2 = 0;
+		(void)query_nmcli_wifi_status(NULL, 0, NULL, 0, devs, &ndev2, 8, NULL, &ok);
+		for (size_t i = 0; ok && i < ndev2; i++) {
+			char *argv[] = { "nmcli", "dev", "disconnect", devs[i], NULL };
+			run_cmd_quiet(argv, 5000);
+			xnud_log("wifi", "disconnected failover adapter %s", devs[i]);
+		}
+	}
+}
+
 static size_t query_wifi_scan(bool rescan, struct xnud_wifi_ap *aps, size_t max_aps)
 {
 	char *buf = malloc(65536);
@@ -927,13 +1166,27 @@ static void handle_init_req(struct wifi_dispatch_ctx *ctx)
 {
 	struct xnud_wifi *wf = ctx->wf;
 	refresh_host_dev(wf);
+	__atomic_store_n(&wf->force_sync, 0, __ATOMIC_RELEASE);
 
 	bool pwr = query_wifi_power();
 	struct xnud_wifi_ap aps[WIFI_MAX_SCAN_APS];
 	size_t n = pwr ? query_wifi_scan(false, aps, WIFI_MAX_SCAN_APS) : 0;
 
+	bool nm_ok = false;
+	char active_conn[128] = "";
+	bool nm_conn = pwr && query_nmcli_wifi_status(NULL, 0, active_conn, sizeof(active_conn),
+						       NULL, NULL, 0, NULL, &nm_ok);
 	struct xnud_wifi_ap cur;
-	bool conn = find_connected_ap(aps, n, &cur);
+	bool conn = pwr && (!nm_ok || nm_conn) && find_connected_ap(aps, n, &cur);
+	if (!conn && pwr && nm_ok && nm_conn && active_conn[0]) {
+		memset(&cur, 0, sizeof(cur));
+		snprintf(cur.ssid, sizeof(cur.ssid), "%s", active_conn);
+		synth_bssid_for_ssid(cur.ssid, cur.bssid);
+		cur.channel = 36;
+		cur.rssi = -50;
+		cur.rate_mbps = 433;
+		conn = true;
+	}
 
 	struct wifi_wire_init_rsp rsp;
 	memset(&rsp, 0, sizeof(rsp));
@@ -945,19 +1198,14 @@ static void handle_init_req(struct wifi_dispatch_ctx *ctx)
 	}
 	memcpy(rsp.mac, wf->mac, 6);
 	wf->power = pwr;
-	wf->connected = conn;
+	/* Keep xnud's associated flag synced with XnuWifi.kext: both start in S0(LINK_DOWN)
+	 * at boot and transition to connected only once airportd completes kWireJoinRsp. */
+	wf->connected = false;
+	wf->cur_ssid[0] = '\0';
 	if (n > 0) {
 		memcpy(wf->cached_aps, aps, n * sizeof(aps[0]));
 		wf->cached_ap_count = n;
 		wf->last_scan_ms = xnud_now_ms();
-	}
-	if (conn) {
-		snprintf(wf->cur_ssid, sizeof(wf->cur_ssid), "%s", cur.ssid);
-		memcpy(wf->cur_bssid, cur.bssid, 6);
-		wf->cur_channel = cur.channel;
-		wf->cur_rssi = cur.rssi;
-	} else {
-		wf->cur_ssid[0] = '\0';
 	}
 	pthread_mutex_unlock(&wf->mu);
 
@@ -1021,7 +1269,11 @@ static void handle_scan_req(struct wifi_dispatch_ctx *ctx)
 
 	if (pwr) {
 		uint64_t now = xnud_now_ms();
-		bool avoid_rescan = wf->connected ||
+		bool is_conn;
+		pthread_mutex_lock(&wf->mu);
+		is_conn = wf->connected;
+		pthread_mutex_unlock(&wf->mu);
+		bool avoid_rescan = is_conn ||
 				    (wf->last_join_ms != 0 && (now - wf->last_join_ms) < 12000);
 		bool do_rescan = !avoid_rescan &&
 				 (wf->last_scan_ms == 0 || (now - wf->last_scan_ms) >= 6000);
@@ -1077,6 +1329,7 @@ static void handle_join_req(struct wifi_dispatch_ctx *ctx, const uint8_t *payloa
 	memcpy(ssid, req.ssid, slen);
 	ssid[slen] = '\0';
 
+	refresh_host_dev(wf);
 	char dev[64];
 	pthread_mutex_lock(&wf->mu);
 	snprintf(dev, sizeof(dev), "%s", wf->wifi_dev);
@@ -1099,12 +1352,19 @@ static void handle_join_req(struct wifi_dispatch_ctx *ctx, const uint8_t *payloa
 		return;
 	}
 
-	/* Check whether host is already associated with this exact SSID, and look
-	 * up the real AP security mode (e.g. WPA3-only vs WPA2/WPA3 transitional). */
+	/* Check whether host is genuinely associated with this exact SSID (using live
+	 * nmcli device status, not cached IN-USE scan flags alone), and look up the
+	 * real AP security mode (e.g. WPA3-only vs WPA2/WPA3 transitional). */
 	struct xnud_wifi_ap aps[WIFI_MAX_SCAN_APS];
 	size_t n = query_wifi_scan(false, aps, WIFI_MAX_SCAN_APS);
+	bool nm_ok = false;
+	char active_conn[128] = "";
+	bool nm_conn = query_nmcli_wifi_status(NULL, 0, active_conn, sizeof(active_conn),
+					       NULL, NULL, 0, NULL, &nm_ok);
 	struct xnud_wifi_ap cur;
-	bool already_conn = find_connected_ap(aps, n, &cur) && strcmp(cur.ssid, ssid) == 0;
+	bool already_conn = (!nm_ok || nm_conn) &&
+			    ((find_connected_ap(aps, n, &cur) && strcmp(cur.ssid, ssid) == 0) ||
+			     (nm_conn && strcmp(active_conn, ssid) == 0));
 	bool wpa3_only = false;
 	for (size_t i = 0; i < n; i++) {
 		if (strcmp(aps[i].ssid, ssid) == 0) {
@@ -1232,11 +1492,7 @@ static void handle_leave_req(struct wifi_dispatch_ctx *ctx)
 	wf->cur_ssid[0] = '\0';
 	pthread_mutex_unlock(&wf->mu);
 
-	if (dev[0]) {
-		char *argv[] = { "nmcli", "dev", "disconnect", dev, NULL };
-		run_cmd_quiet(argv, 5000);
-		xnud_log("wifi", "disconnected %s", dev);
-	}
+	disconnect_all_host_wifi(dev);
 }
 
 static void on_guest_wifi_frame(uint16_t type, const uint8_t *payload, uint16_t len, void *arg)
@@ -1263,13 +1519,110 @@ static void on_guest_wifi_frame(uint16_t type, const uint8_t *payload, uint16_t 
 		break;
 	case WIFI_MSG_ETH_TX:
 		if (ctx->tap_fd >= 0 && len >= 14 && len <= WIFI_TAP_FRAME_MAX) {
-			ssize_t w = write(ctx->tap_fd, payload, len);
-			if (w > 0)
-				__atomic_fetch_add(&ctx->wf->tx_frames, 1, __ATOMIC_RELAXED);
+			bool is_conn;
+			pthread_mutex_lock(&ctx->wf->mu);
+			is_conn = ctx->wf->connected;
+			pthread_mutex_unlock(&ctx->wf->mu);
+			if (is_conn) {
+				ssize_t w = write(ctx->tap_fd, payload, len);
+				if (w > 0)
+					__atomic_fetch_add(&ctx->wf->tx_frames, 1, __ATOMIC_RELAXED);
+			}
 		}
 		break;
 	default:
 		break;
+	}
+}
+
+/* ---- Event-driven host link/radio monitor ---- */
+
+static int open_netlink_route_mon(void)
+{
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (fd < 0)
+		return -1;
+	struct sockaddr_nl sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static void drain_netlink(int fd)
+{
+	uint8_t buf[4096];
+	for (;;) {
+		ssize_t r = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (r > 0)
+			continue;
+		if (r < 0 && (errno == EINTR || errno == ENOBUFS))
+			continue;
+		break;
+	}
+}
+
+static void sync_host_wifi_state(struct xnud_wifi *wf, int chan_fd, bool *chan_reopen)
+{
+	bool forced = (__atomic_exchange_n(&wf->force_sync, 0, __ATOMIC_ACQ_REL) != 0);
+	refresh_host_dev(wf);
+
+	bool peer_active, was_conn, was_pwr;
+	uint8_t prev_bssid[6];
+	pthread_mutex_lock(&wf->mu);
+	peer_active = wf->peer_active;
+	was_conn = wf->connected;
+	was_pwr = wf->power;
+	memcpy(prev_bssid, wf->cur_bssid, 6);
+	pthread_mutex_unlock(&wf->mu);
+
+	if (chan_fd < 0 || !peer_active)
+		return;
+
+	bool carrier_up = xnud_wifi_has_active_carrier_path("/sys/class/net", NULL, 0);
+	bool rfkill_on = xnud_wifi_rfkill_unblocked_path("/sys/class/rfkill");
+	if (!forced && rfkill_on == was_pwr && (!was_conn || carrier_up))
+		return;
+
+	bool actual_pwr = rfkill_on && query_wifi_power();
+	if (actual_pwr != was_pwr) {
+		pthread_mutex_lock(&wf->mu);
+		wf->power = actual_pwr;
+		if (!actual_pwr) {
+			wf->connected = false;
+			wf->cur_ssid[0] = '\0';
+		}
+		pthread_mutex_unlock(&wf->mu);
+		xnud_log("wifi", "host radio power changed -> %s", actual_pwr ? "on" : "off");
+		uint8_t p = actual_pwr ? 1 : 0;
+		if (!send_wire_msg(wf, chan_fd, WIFI_MSG_POWER_RSP, &p, sizeof(p)))
+			*chan_reopen = true;
+		if (!actual_pwr)
+			return;
+	}
+
+	if (was_conn) {
+		bool nm_ok = false;
+		bool nm_conn = query_nmcli_wifi_status(NULL, 0, NULL, 0, NULL, NULL, 0, NULL, &nm_ok);
+		bool still_conn = nm_ok ? nm_conn : carrier_up;
+		if (!still_conn) {
+			pthread_mutex_lock(&wf->mu);
+			wf->connected = false;
+			wf->cur_ssid[0] = '\0';
+			pthread_mutex_unlock(&wf->mu);
+
+			struct wifi_wire_link_ind ind;
+			memset(&ind, 0, sizeof(ind));
+			ind.up = 0;
+			memcpy(ind.bssid, prev_bssid, 6);
+			xnud_log("wifi", "host Wi-Fi link down -> notifying guest");
+			if (!send_wire_msg(wf, chan_fd, WIFI_MSG_LINK_IND, &ind, sizeof(ind)))
+				*chan_reopen = true;
+		}
 	}
 }
 
@@ -1292,6 +1645,10 @@ static void *wifi_thread(void *arg)
 	xnud_wifi_frame_init(&parser, parse_buf, WIFI_PARSE_BUF_CAP);
 
 	refresh_host_dev(wf);
+	int nl_fd = open_netlink_route_mon();
+	if (nl_fd < 0)
+		xnud_log("wifi", "NETLINK_ROUTE link monitor unavailable (%s); using uevent/hostctl sync",
+			 strerror(errno));
 	int tap_fd = setup_wifi_tap(wf);
 	pthread_mutex_lock(&wf->mu);
 	wf->tap_open = (tap_fd >= 0);
@@ -1323,14 +1680,18 @@ static void *wifi_thread(void *arg)
 				 wf->wifi_dev[0] ? wf->wifi_dev : "nmcli", wf->chan_path);
 		}
 
-		struct pollfd pfds[3];
+		struct pollfd pfds[4];
 		nfds_t nfds = 0;
 		pfds[nfds++] = (struct pollfd){ .fd = chan_fd,     .events = POLLIN };
 		pfds[nfds++] = (struct pollfd){ .fd = wf->wake[0], .events = POLLIN };
-		int tap_idx = -1;
+		int tap_idx = -1, nl_idx = -1;
 		if (tap_fd >= 0) {
 			tap_idx = (int)nfds;
 			pfds[nfds++] = (struct pollfd){ .fd = tap_fd, .events = POLLIN };
+		}
+		if (nl_fd >= 0) {
+			nl_idx = (int)nfds;
+			pfds[nfds++] = (struct pollfd){ .fd = nl_fd, .events = POLLIN };
 		}
 
 		int pr = poll(pfds, nfds, -1);
@@ -1339,15 +1700,22 @@ static void *wifi_thread(void *arg)
 				continue;
 			break;
 		}
-		if (pfds[1].revents & POLLIN)
+		bool wake_fired = (pfds[1].revents & POLLIN) != 0;
+		if (wake_fired)
 			drain_pipe(wf->wake[0]);
+		bool nl_fired = (nl_idx >= 0 && (pfds[nl_idx].revents & (POLLIN | POLLERR)));
+		if (nl_fired)
+			drain_netlink(nl_fd);
 		if (__atomic_load_n(&wf->stop_flag, __ATOMIC_ACQUIRE))
 			break;
 
 		bool chan_reopen = false;
 
+		if (wake_fired || nl_fired)
+			sync_host_wifi_state(wf, chan_fd, &chan_reopen);
+
 		/* Guest (XnuWifi.kext) -> Host */
-		if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+		if (!chan_reopen && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
 			uint8_t chunk[16384];
 			struct wifi_dispatch_ctx dctx = {
 				.wf = wf,
@@ -1390,7 +1758,7 @@ static void *wifi_thread(void *arg)
 			size_t cob_bytes = 0, cob_frames = 0;
 
 			pthread_mutex_lock(&wf->mu);
-			active = wf->peer_active;
+			active = wf->peer_active && wf->connected;
 			pthread_mutex_unlock(&wf->mu);
 			for (int burst = 0; burst < 64; burst++) {
 				ssize_t r = read(tap_fd, frame, sizeof(frame));
@@ -1436,12 +1804,16 @@ static void *wifi_thread(void *arg)
 			pthread_mutex_lock(&wf->mu);
 			wf->chan_open = false;
 			wf->peer_active = false;
+			wf->connected = false;
+			wf->cur_ssid[0] = '\0';
 			pthread_mutex_unlock(&wf->mu);
 		}
 	}
 
 	if (chan_fd >= 0)
 		close(chan_fd);
+	if (nl_fd >= 0)
+		close(nl_fd);
 	if (tap_fd >= 0) {
 		close(tap_fd);
 		stop_wifi_dnsmasq(wf);
@@ -1504,14 +1876,26 @@ void xnud_wifi_on_uevent(struct xnud_wifi *wf, const struct xnud_uevent *ev)
 {
 	if (!wf || !ev)
 		return;
-	if (strcmp(ev->subsystem, "net") == 0 || strcmp(ev->subsystem, "ieee80211") == 0)
+	if (strcmp(ev->subsystem, "rfkill") == 0) {
+		__atomic_store_n(&wf->force_sync, 1, __ATOMIC_RELEASE);
 		wake_worker(wf);
+	} else if (strcmp(ev->subsystem, "net") == 0 || strcmp(ev->subsystem, "ieee80211") == 0) {
+		wake_worker(wf);
+	}
 }
 
 void xnud_wifi_notify_guest_ready(struct xnud_wifi *wf)
 {
 	if (wf)
 		wake_worker(wf);
+}
+
+void xnud_wifi_notify_link_change(struct xnud_wifi *wf)
+{
+	if (!wf)
+		return;
+	__atomic_store_n(&wf->force_sync, 1, __ATOMIC_RELEASE);
+	wake_worker(wf);
 }
 
 void xnud_wifi_format_status(const struct xnud_wifi *wf, char *buf, size_t cap)

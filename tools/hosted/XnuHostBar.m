@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
@@ -221,6 +222,7 @@
 	XnuHostCtlClient *_client;
 	dispatch_queue_t _rpcQueue;
 	NSTimer *_openRefreshTimer;
+	int _netNotifyToken;
 	BOOL _menuOpen;
 	BOOL _busy;
 	NSString *_busyMessage;
@@ -235,6 +237,7 @@
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
 	(void)note;
 	signal(SIGPIPE, SIG_IGN);
+	_netNotifyToken = NOTIFY_TOKEN_INVALID;
 	_client = [[XnuHostCtlClient alloc] init];
 	_rpcQueue = dispatch_queue_create("org.xnulinux.hostbar.rpc", DISPATCH_QUEUE_SERIAL);
 
@@ -246,8 +249,29 @@
 
 	[self updateStatusIcon];
 	[self rebuildMenu];
-	/* Single initial status fetch so menu bar icon reflects live Ethernet/Wi-Fi state at login. */
+	/* Single initial status fetch + event-driven Darwin network change notification
+	 * (zero idle polling when menu is closed). */
+	__weak XnuHostBarDelegate *weakSelf = self;
+	if (notify_register_dispatch("com.apple.system.config.network_change",
+				     &_netNotifyToken,
+				     dispatch_get_main_queue(),
+				     ^(int token) {
+		(void)token;
+		XnuHostBarDelegate *strongSelf = weakSelf;
+		if (strongSelf && !strongSelf->_busy)
+			[strongSelf refreshStatusAndWifiRescan:NO];
+	}) != NOTIFY_STATUS_OK) {
+		_netNotifyToken = NOTIFY_TOKEN_INVALID;
+	}
 	[self refreshStatusAndWifiRescan:NO];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)note {
+	(void)note;
+	if (_netNotifyToken != NOTIFY_TOKEN_INVALID) {
+		notify_cancel(_netNotifyToken);
+		_netNotifyToken = NOTIFY_TOKEN_INVALID;
+	}
 }
 
 - (void)updateStatusIcon {
@@ -559,6 +583,8 @@ static NSString *signalBars(NSInteger sig) {
 				self->_lastError = nil;
 				if (nets)
 					self->_networks = nets;
+				else if (![st[@"net"][@"wifi_enabled"] boolValue])
+					self->_networks = @[];
 			} else if (err) {
 				self->_lastError = err;
 			}

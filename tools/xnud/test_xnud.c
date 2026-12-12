@@ -734,7 +734,7 @@ static void test_drm_dmabuf_and_multidisplay(void)
 	      rx.width == 1920 && rx.height == 1080 &&
 	      got_fd >= 0);
 
-	/* Verify v2 ping-pong reply fields (active_gen, pending_gen) over SOCK_SEQPACKET. */
+	/* Verify v3 reply + async OP_RELEASED event framing over SOCK_SEQPACKET. */
 	struct xm2v_dmabuf_reply rep_tx = {
 		.magic = XM2V_DMABUF_MAGIC,
 		.status = 0,
@@ -743,13 +743,30 @@ static void test_drm_dmabuf_and_multidisplay(void)
 	};
 	struct xm2v_dmabuf_reply rep_rx;
 	memset(&rep_rx, 0, sizeof(rep_rx));
-	CHECK("SOCK_SEQPACKET v2 reply carries active_gen and pending_gen",
+	CHECK("SOCK_SEQPACKET v3 reply carries active_gen and pending_gen",
 	      send(sv[1], &rep_tx, sizeof(rep_tx), 0) == (ssize_t)sizeof(rep_tx) &&
 	      recv(sv[0], &rep_rx, sizeof(rep_rx), 0) == (ssize_t)sizeof(rep_rx) &&
 	      rep_rx.magic == XM2V_DMABUF_MAGIC &&
 	      rep_rx.status == 0 &&
 	      rep_rx.active_gen == 7 &&
 	      rep_rx.pending_gen == 8);
+
+	struct xm2v_dmabuf_event ev_tx = {
+		.magic = XM2V_DMABUF_EV_MAGIC,
+		.op = XM2V_DMABUF_OP_RELEASED,
+		.surface_id = 0x42,
+		.generation = 7,
+	};
+	struct xm2v_dmabuf_event ev_rx;
+	memset(&ev_rx, 0, sizeof(ev_rx));
+	CHECK("SOCK_SEQPACKET v3 OP_RELEASED event matches reply packet size and restores fields",
+	      sizeof(ev_tx) == sizeof(rep_tx) &&
+	      send(sv[1], &ev_tx, sizeof(ev_tx), 0) == (ssize_t)sizeof(ev_tx) &&
+	      recv(sv[0], &ev_rx, sizeof(ev_rx), 0) == (ssize_t)sizeof(ev_rx) &&
+	      ev_rx.magic == XM2V_DMABUF_EV_MAGIC &&
+	      ev_rx.op == XM2V_DMABUF_OP_RELEASED &&
+	      ev_rx.surface_id == 0x42 &&
+	      ev_rx.generation == 7);
 
 	if (got_fd >= 0) close(got_fd);
 	close(pfd[0]);
@@ -1266,6 +1283,308 @@ static void test_wifi_bridge(const char *tmp)
 	      mac[0] == 0xa4 && mac[1] == 0xb1 && mac[5] == 0xf5);
 }
 
+static void test_bt_controller_evt_filter_and_mtu_clamp(void)
+{
+	printf("=== test_bt_controller_evt_filter_and_mtu_clamp ===\n");
+
+	/* Intel (0x0002) 0xff vendor event dropped; Broadcom (0x000f) and Apple (0x004c) preserved */
+	uint8_t vse_intel[] = { 0x04, 0xff, 0x03, 0x19, 0x00, 0x01 };
+	uint8_t vse_bcm[]   = { 0x04, 0xff, 0x03, 0x19, 0x00, 0x01 };
+	uint8_t vse_apple[] = { 0x04, 0xff, 0x03, 0x19, 0x00, 0x01 };
+	CHECK("drops non-Broadcom/Apple 0xff vendor event on Intel controller",
+	      !xnud_bt_filter_controller_evt(0x0002, vse_intel, sizeof(vse_intel)));
+	CHECK("passes 0xff vendor event on Broadcom controller",
+	      xnud_bt_filter_controller_evt(0x000f, vse_bcm, sizeof(vse_bcm)));
+	CHECK("passes 0xff vendor event on Apple controller",
+	      xnud_bt_filter_controller_evt(0x004c, vse_apple, sizeof(vse_apple)));
+
+	/* Command_Complete Read_Buffer_Size (0x1005): ACL MTU 1024 -> clamped to 1023, <= 1023 preserved */
+	uint8_t rbs_1024[14] = {
+		0x04, 0x0e, 0x0b, 0x01, 0x05, 0x10, 0x00,
+		0x00, 0x04, /* HC_ACL_Data_Packet_Length = 1024 */
+		0x40,       /* HC_SCO_Data_Packet_Length = 64 */
+		0x08, 0x00, /* Total_Num_ACL_Data_Packets = 8 */
+		0x04, 0x00  /* Total_Num_SCO_Data_Packets = 4 */
+	};
+	CHECK("clamps Read_Buffer_Size ACL MTU 1024 -> 1023 (leaves Linux 1028B H4 margin)",
+	      xnud_bt_filter_controller_evt(0x0002, rbs_1024, sizeof(rbs_1024)) &&
+	      ((uint16_t)rbs_1024[7] | ((uint16_t)rbs_1024[8] << 8)) == XNUD_BT_USER_MAX_PAYLOAD &&
+	      rbs_1024[9] == 0x40 && rbs_1024[10] == 0x08 && rbs_1024[12] == 0x04);
+
+	uint8_t rbs_512[14] = {
+		0x04, 0x0e, 0x0b, 0x01, 0x05, 0x10, 0x00,
+		0x00, 0x02, 0x40, 0x08, 0x00, 0x04, 0x00
+	};
+	CHECK("leaves Read_Buffer_Size ACL MTU 512 unchanged",
+	      xnud_bt_filter_controller_evt(0x0002, rbs_512, sizeof(rbs_512)) &&
+	      ((uint16_t)rbs_512[7] | ((uint16_t)rbs_512[8] << 8)) == 512U);
+
+	/* Command_Complete LE_Read_Buffer_Size (0x2002): 1024 -> 1023; 0 (shared) -> 0 */
+	uint8_t le_1024[10] = { 0x04, 0x0e, 0x07, 0x01, 0x02, 0x20, 0x00, 0x00, 0x04, 0x08 };
+	uint8_t le_zero[10] = { 0x04, 0x0e, 0x07, 0x01, 0x02, 0x20, 0x00, 0x00, 0x00, 0x00 };
+	CHECK("clamps LE_Read_Buffer_Size MTU 1024 -> 1023 and preserves 0",
+	      xnud_bt_filter_controller_evt(0x0002, le_1024, sizeof(le_1024)) &&
+	      ((uint16_t)le_1024[7] | ((uint16_t)le_1024[8] << 8)) == XNUD_BT_USER_MAX_PAYLOAD &&
+	      xnud_bt_filter_controller_evt(0x0002, le_zero, sizeof(le_zero)) &&
+	      ((uint16_t)le_zero[7] | ((uint16_t)le_zero[8] << 8)) == 0U);
+
+	/* Command_Complete LE_Read_Buffer_Size_v2 (0x2060): clamps both LE ACL and ISO MTU */
+	uint8_t le_v2[13] = {
+		0x04, 0x0e, 0x0a, 0x01, 0x60, 0x20, 0x00,
+		0x00, 0x08, /* LE ACL = 2048 */
+		0x04,
+		0xdc, 0x05, /* ISO = 1500 */
+		0x06
+	};
+	CHECK("clamps LE_Read_Buffer_Size_v2 LE ACL and ISO MTUs to 1023",
+	      xnud_bt_filter_controller_evt(0x0002, le_v2, sizeof(le_v2)) &&
+	      ((uint16_t)le_v2[7] | ((uint16_t)le_v2[8] << 8)) == XNUD_BT_USER_MAX_PAYLOAD &&
+	      ((uint16_t)le_v2[10] | ((uint16_t)le_v2[11] << 8)) == XNUD_BT_USER_MAX_PAYLOAD);
+}
+
+static void test_bt_conn_tracker_and_teardown(void)
+{
+	printf("=== test_bt_conn_tracker_and_teardown ===\n");
+
+	struct xnud_bt_conn_tracker t;
+	xnud_bt_tracker_init(&t);
+
+	/* Classic Connection_Complete (0x03): handle 0x000b, status 0x00 -> tracked */
+	const uint8_t conn_ok[] = {
+		0x04, 0x03, 0x0b, 0x00, 0x0b, 0x00,
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x01, 0x00
+	};
+	/* Failed Classic Connection_Complete: status 0x04 -> ignored */
+	const uint8_t conn_fail[] = {
+		0x04, 0x03, 0x0b, 0x04, 0x0c, 0x00,
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x01, 0x00
+	};
+	/* LE Enhanced Connection Complete (0x3e sub 0x0a): handle 0x0041 -> tracked */
+	const uint8_t le_enh[34] = {
+		0x04, 0x3e, 0x1f, 0x0a, 0x00, 0x41, 0x00
+	};
+	/* Synchronous_Connection_Complete (0x2c): handle 0x0102 -> tracked */
+	const uint8_t sco_ok[20] = {
+		0x04, 0x2c, 0x11, 0x00, 0x02, 0x01
+	};
+	/* Disconnection_Complete (0x05): handle 0x000b -> removed */
+	const uint8_t disc_b[] = { 0x04, 0x05, 0x04, 0x00, 0x0b, 0x00, 0x13 };
+
+	xnud_bt_tracker_on_host_evt(&t, conn_ok, sizeof(conn_ok));
+	xnud_bt_tracker_on_host_evt(&t, conn_fail, sizeof(conn_fail));
+	xnud_bt_tracker_on_host_evt(&t, le_enh, sizeof(le_enh));
+	xnud_bt_tracker_on_host_evt(&t, sco_ok, sizeof(sco_ok));
+	CHECK("tracker records 3 successful Classic/LE/SCO handles and ignores failed handle",
+	      t.count == 3 && t.handles[0] == 0x000b && t.handles[1] == 0x0041 && t.handles[2] == 0x0102);
+
+	xnud_bt_tracker_on_host_evt(&t, disc_b, sizeof(disc_b));
+	CHECK("Disconnection_Complete removes 0x000b while retaining 0x0041 and 0x0102",
+	      t.count == 2 && t.handles[0] == 0x0041 && t.handles[1] == 0x0102);
+
+	uint8_t td[64];
+	size_t td_len = xnud_bt_tracker_build_teardown(&t, td, sizeof(td));
+	const uint8_t exp[18] = {
+		0x04, 0x05, 0x04, 0x00, 0x41, 0x00, 0x08,
+		0x04, 0x05, 0x04, 0x00, 0x02, 0x01, 0x08,
+		0x04, 0x10, 0x01, 0x01
+	};
+	CHECK("teardown emits Disconnection_Complete for active handles + Hardware_Error",
+	      td_len == sizeof(exp) && memcmp(td, exp, sizeof(exp)) == 0);
+
+	const uint8_t cmd_reset[] = { 0x01, 0x03, 0x0c, 0x00 };
+	xnud_bt_tracker_on_guest_cmd(&t, cmd_reset, sizeof(cmd_reset));
+	td_len = xnud_bt_tracker_build_teardown(&t, td, sizeof(td));
+	const uint8_t exp_rst[4] = { 0x04, 0x10, 0x01, 0x01 };
+	CHECK("guest HCI_Reset clears tracked handles and teardown emits only Hardware_Error",
+	      t.count == 0 && td_len == sizeof(exp_rst) && memcmp(td, exp_rst, sizeof(exp_rst)) == 0);
+}
+
+static void test_wifi_multi_adapter_active_selection_and_rfkill(const char *tmp)
+{
+	printf("=== test_wifi_multi_adapter_active_selection_and_rfkill ===\n");
+
+	char netdir[512], rfdir[512], p[768];
+	fmt_path(netdir, sizeof(netdir), tmp, "wifi_dual_net");
+	fmt_path(p, sizeof(p), netdir, "wlo1/wireless"); mkdir_p(p);
+	fmt_path(p, sizeof(p), netdir, "wlo1/operstate"); write_file(p, "down\n");
+	fmt_path(p, sizeof(p), netdir, "wlo1/carrier"); write_file(p, "0\n");
+	fmt_path(p, sizeof(p), netdir, "wlp5s0/wireless"); mkdir_p(p);
+	fmt_path(p, sizeof(p), netdir, "wlp5s0/operstate"); write_file(p, "up\n");
+	fmt_path(p, sizeof(p), netdir, "wlp5s0/carrier"); write_file(p, "1\n");
+
+	char dev[64] = "";
+	bool found = xnud_wifi_find_dev_path(netdir, dev, sizeof(dev), NULL);
+	char act_dev[64] = "";
+	bool car = xnud_wifi_has_active_carrier_path(netdir, act_dev, sizeof(act_dev));
+	CHECK("prefers active wlp5s0 over disconnected wlo1 on multi-Wi-Fi host",
+	      found && strcmp(dev, "wlp5s0") == 0 && car && strcmp(act_dev, "wlp5s0") == 0);
+
+	fmt_path(p, sizeof(p), netdir, "wlp5s0/operstate"); write_file(p, "down\n");
+	fmt_path(p, sizeof(p), netdir, "wlp5s0/carrier"); write_file(p, "0\n");
+	car = xnud_wifi_has_active_carrier_path(netdir, act_dev, sizeof(act_dev));
+	found = xnud_wifi_find_dev_path(netdir, dev, sizeof(dev), NULL);
+	CHECK("drops active carrier when wlp5s0 disconnects and falls back to wlo1",
+	      !car && act_dev[0] == '\0' && found && strcmp(dev, "wlo1") == 0);
+
+	fmt_path(rfdir, sizeof(rfdir), tmp, "wifi_rfkill");
+	fmt_path(p, sizeof(p), rfdir, "rfkill0"); mkdir_p(p);
+	fmt_path(p, sizeof(p), rfdir, "rfkill0/type"); write_file(p, "bluetooth\n");
+	fmt_path(p, sizeof(p), rfdir, "rfkill0/state"); write_file(p, "0\n");
+	fmt_path(p, sizeof(p), rfdir, "rfkill1"); mkdir_p(p);
+	fmt_path(p, sizeof(p), rfdir, "rfkill1/type"); write_file(p, "wlan\n");
+	fmt_path(p, sizeof(p), rfdir, "rfkill1/state"); write_file(p, "0\n");
+	CHECK("rfkill check detects blocked wlan radio despite bluetooth rfkill",
+	      !xnud_wifi_rfkill_unblocked_path(rfdir));
+
+	fmt_path(p, sizeof(p), rfdir, "rfkill1/state"); write_file(p, "1\n");
+	CHECK("rfkill check reports unblocked when wlan state is 1",
+	      xnud_wifi_rfkill_unblocked_path(rfdir));
+}
+
+static void test_wifi_parse_nmcli_dev_status(void)
+{
+	printf("=== test_wifi_parse_nmcli_dev_status ===\n");
+
+	const char *disc_out =
+		"enp4s0:ethernet:connected:Wired connection 1\n"
+		"wlo1:wifi:disconnecting:OldNet\n"
+		"p2p-dev-wlo1:wifi-p2p:disconnected:\n"
+		"Meta:tun:connected (externally):Meta\n"
+		"wlp5s0:wifi:disconnected:\n";
+	char adev[64], aconn[128], devs[4][64];
+	size_t nact = 99, ntot = 99;
+	bool conn = xnud_wifi_parse_nmcli_dev_status(disc_out, adev, sizeof(adev),
+						     aconn, sizeof(aconn),
+						     devs, &nact, 4, &ntot);
+	CHECK("ignores ethernet/tun/wifi-p2p and disconnecting wifi is not connected",
+	      !conn && adev[0] == '\0' && aconn[0] == '\0' &&
+	      nact == 1 && strcmp(devs[0], "wlo1") == 0 && ntot == 2);
+
+	const char *conn_out =
+		"wlo1:wifi:disconnected:\n"
+		"wlp5s0:wifi:connected:My\\:Cafe\\:5G\n";
+	conn = xnud_wifi_parse_nmcli_dev_status(conn_out, adev, sizeof(adev),
+						aconn, sizeof(aconn),
+						devs, &nact, 4, &ntot);
+	CHECK("extracts connected dual-card wifi dev and unescapes connection name",
+	      conn && strcmp(adev, "wlp5s0") == 0 && strcmp(aconn, "My:Cafe:5G") == 0 &&
+	      nact == 1 && strcmp(devs[0], "wlp5s0") == 0 && ntot == 2);
+}
+
+static void test_hostctl_nmcli_wifi_preserves_connected_at_capacity(void)
+{
+	printf("=== test_hostctl_nmcli_wifi_preserves_connected_at_capacity ===\n");
+
+	const char *many =
+		" :Strong1:95:WPA2\n"
+		" :Strong2:90:WPA2\n"
+		" :Strong3:85:WPA2\n"
+		" :Strong4:80:WPA2\n"
+		"*:WeakConnected:25:WPA2\n";
+	struct xnud_wifi_net nets[3];
+	size_t n = xnud_hostctl_parse_nmcli_wifi(many, nets, 3);
+	CHECK("retains connected network at index 0 even when capacity was full",
+	      n == 3 && nets[0].connected && strcmp(nets[0].ssid, "WeakConnected") == 0);
+}
+
+static void arm_ready_cb(void *ctx, uint32_t cid)
+{
+	int *hits = ctx;
+	if (cid == 1)
+		__atomic_add_fetch(hits, 1, __ATOMIC_SEQ_CST);
+}
+
+static void test_gpu_relay_send_arm(void)
+{
+	printf("=== test_gpu_relay_send_arm ===\n");
+	int sv[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) == 0);
+	int hits = 0;
+	struct xnud_relay *r = xnud_relay_create(arm_ready_cb, &hits);
+	assert(r != NULL);
+	int cid = xnud_relay_add_client(r, sv[0]);
+	CHECK("adds relay client", cid == 1);
+
+	const uint8_t req[4] = { 1, 2, 3, 4 };
+	CHECK("send_arm(arm_rx=true) succeeds", xnud_relay_send_arm(r, (uint32_t)cid, req, sizeof(req), true) == 0);
+	uint8_t got[4] = {};
+	ssize_t n = recv(sv[1], got, sizeof(got), 0);
+	CHECK("peer receives request bytes", n == (ssize_t)sizeof(req) && memcmp(got, req, sizeof(req)) == 0);
+
+	const uint8_t rep[4] = { 9, 8, 7, 6 };
+	assert(send(sv[1], rep, sizeof(rep), 0) == (ssize_t)sizeof(rep));
+	for (int i = 0; i < 200 && __atomic_load_n(&hits, __ATOMIC_SEQ_CST) == 0; i++)
+		usleep(1000);
+	CHECK("pre-armed send triggers ready_cb on reply without empty recv",
+	      __atomic_load_n(&hits, __ATOMIC_SEQ_CST) == 1);
+
+	uint8_t rbuf[8] = {};
+	size_t rlen = 0;
+	CHECK("recv reads pre-armed reply immediately",
+	      xnud_relay_recv(r, (uint32_t)cid, rbuf, sizeof(rbuf), &rlen) == 0 &&
+	      rlen == sizeof(rep) && memcmp(rbuf, rep, sizeof(rep)) == 0);
+
+	assert(xnud_relay_close_client(r, (uint32_t)cid) == 0);
+	xnud_relay_destroy(r);
+	close(sv[1]);
+}
+
+static void test_drm_dmabuf_circuit_breaker(void)
+{
+	printf("=== test_drm_dmabuf_circuit_breaker ===\n");
+	uint32_t fails = 0;
+	bool disabled = false;
+
+	CHECK("fails 1 and 2 keep circuit closed",
+	      !xnud_drm_dmabuf_note_failure(&fails, &disabled, 3U) && fails == 1U && !disabled &&
+	      !xnud_drm_dmabuf_note_failure(&fails, &disabled, 3U) && fails == 2U && !disabled);
+	CHECK("3rd consecutive failure trips DMA-BUF circuit breaker once",
+	      xnud_drm_dmabuf_note_failure(&fails, &disabled, 3U) && fails == 3U && disabled);
+	CHECK("subsequent failures keep circuit open without re-tripping",
+	      !xnud_drm_dmabuf_note_failure(&fails, &disabled, 3U) && fails == 4U && disabled);
+	xnud_drm_dmabuf_reset(&fails, &disabled);
+	CHECK("reset clears failure count and re-enables DMA-BUF import",
+	      fails == 0U && !disabled);
+}
+
+static void test_drm_present_decide(void)
+{
+	printf("=== test_drm_present_decide ===\n");
+	/* 1. force_modeset commits immediately if any BO exists, else waits */
+	CHECK("force_modeset commits when any BO is ready",
+	      xnud_present_decide(5, true, false, true, 0, 0, 1000, 48) == XNUD_PRES_COMMIT);
+	CHECK("force_modeset waits when no BO exists yet",
+	      xnud_present_decide(5, true, false, false, 0, 0, 1000, 48) == XNUD_PRES_WAIT);
+
+	/* 2. W == 0 (untracked / no GPU write) commits latest BO immediately */
+	CHECK("W==0 commits latest BO without waiting for write_seq",
+	      xnud_present_decide(0, false, false, true, 0, 1000, 1000, 48) == XNUD_PRES_COMMIT &&
+	      xnud_present_decide(0, false, false, false, 0, 1000, 1000, 48) == XNUD_PRES_WAIT);
+
+	/* 3. PRESENT arrived before TAKE (exact match immediately) */
+	CHECK("PRESENT before TAKE commits immediately on exact W match",
+	      xnud_present_decide(7, false, true, true, 7, 1000, 1000, 48) == XNUD_PRES_COMMIT);
+
+	/* 4. TAKE arrived before PRESENT (max_ready_seq < want_seq): waits until exact W arrives */
+	CHECK("TAKE before PRESENT waits while max_ready_seq < want_seq and within 3 refreshes",
+	      xnud_present_decide(7, false, false, true, 6, 0, 1000, 48) == XNUD_PRES_WAIT &&
+	      xnud_present_decide(7, false, false, true, 6, 1000, 1000, 48) == XNUD_PRES_WAIT &&
+	      xnud_present_decide(7, false, false, true, 6, 1000, 1047, 48) == XNUD_PRES_WAIT);
+
+	/* 5. PRESENT never arrived after 3 refresh periods -> UNMATCHED_DROP (never stale flip) */
+	CHECK("missing PRESENT after 3 refreshes drops cleanly instead of stale flip",
+	      xnud_present_decide(7, false, false, true, 6, 1000, 1048, 48) == XNUD_PRES_UNMATCHED_DROP &&
+	      xnud_present_decide(7, false, false, true, 0, 1000, 1200, 48) == XNUD_PRES_UNMATCHED_DROP);
+
+	/* 6. Sequence regression: ready W > want W without exact match -> REGRESSION */
+	CHECK("max_ready_seq > want_seq without exact match reports regression",
+	      xnud_present_decide(7, false, false, true, 8, 1000, 1000, 48) == XNUD_PRES_REGRESSION);
+
+	/* 7. Exact match still commits even if a newer BO also exists in the 3-BO ring */
+	CHECK("exact match in ring commits even if max_ready_seq > want_seq",
+	      xnud_present_decide(7, false, true, true, 8, 1000, 1000, 48) == XNUD_PRES_COMMIT);
+}
+
 int main(void)
 {
 	char tmpl[] = "/tmp/test-xnud-XXXXXX";
@@ -1283,6 +1602,14 @@ int main(void)
 	test_system_integration(tmp);
 	test_bt_h4_bridge(tmp);
 	test_wifi_bridge(tmp);
+	test_bt_controller_evt_filter_and_mtu_clamp();
+	test_bt_conn_tracker_and_teardown();
+	test_wifi_multi_adapter_active_selection_and_rfkill(tmp);
+	test_wifi_parse_nmcli_dev_status();
+	test_hostctl_nmcli_wifi_preserves_connected_at_capacity();
+	test_gpu_relay_send_arm();
+	test_drm_dmabuf_circuit_breaker();
+	test_drm_present_decide();
 
 	rm_rf(tmp);
 

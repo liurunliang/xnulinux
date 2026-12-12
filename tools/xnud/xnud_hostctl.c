@@ -51,6 +51,7 @@ struct xnud_hostctl {
 	struct xnud_audio *audio;
 	struct xnud_storage *storage;
 	struct xnud_power *power;
+	struct xnud_wifi *wifi;
 	bool can_rescue;
 
 	int wake[2];
@@ -444,8 +445,26 @@ static void add_or_merge_wifi(struct xnud_wifi_net *out, size_t *count, size_t m
 			return;
 		}
 	}
-	if (*count >= max_out)
+	if (*count >= max_out) {
+		if (!connected)
+			return;
+		size_t victim = max_out;
+		for (size_t i = 0; i < *count; i++) {
+			if (out[i].connected)
+				continue;
+			if (victim == max_out || out[i].signal <= out[victim].signal)
+				victim = i;
+		}
+		if (victim == max_out)
+			return;
+		struct xnud_wifi_net *v = &out[victim];
+		memset(v, 0, sizeof(*v));
+		snprintf(v->ssid, sizeof(v->ssid), "%s", ssid);
+		snprintf(v->security, sizeof(v->security), "%s", clean_sec);
+		v->signal = signal;
+		v->connected = true;
 		return;
+	}
 	struct xnud_wifi_net *e = &out[(*count)++];
 	memset(e, 0, sizeof(*e));
 	snprintf(e->ssid, sizeof(e->ssid), "%s", ssid);
@@ -772,24 +791,7 @@ static bool has_executable(const char *name)
 
 static bool find_wifi_iface(char *out, size_t cap)
 {
-	out[0] = '\0';
-	DIR *d = opendir("/sys/class/net");
-	if (!d)
-		return false;
-	struct dirent *de;
-	while ((de = readdir(d)) != NULL) {
-		if (de->d_name[0] == '.')
-			continue;
-		char p[PATH_MAX];
-		int n = snprintf(p, sizeof(p), "/sys/class/net/%s/wireless", de->d_name);
-		if (n > 0 && (size_t)n < sizeof(p) && access(p, F_OK) == 0) {
-			snprintf(out, cap, "%.*s", (int)(cap - 1), de->d_name);
-			closedir(d);
-			return true;
-		}
-	}
-	closedir(d);
-	return false;
+	return xnud_wifi_find_dev_path("/sys/class/net", out, cap, NULL);
 }
 
 static void probe_ipv4_for_ifaces(const char *wifi_dev, char *wifi_ip, size_t wifi_ip_cap,
@@ -929,6 +931,37 @@ static void mark_nmcli_saved_networks(struct xnud_wifi_net *nets, size_t n)
 	}
 }
 
+static bool nmcli_query_dev_status(bool *cmd_ok,
+				   char *active_dev, size_t dev_cap,
+				   char *active_conn, size_t conn_cap,
+				   char active_devs[][64], size_t *active_count,
+				   size_t max_devs, size_t *total_wifi_devs)
+{
+	char buf[2048];
+	char *argv[] = {
+		"nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION",
+		"device", "status", NULL
+	};
+	int rc = run_cmd_capture(argv, 3000, buf, sizeof(buf));
+	if (cmd_ok)
+		*cmd_ok = (rc == 0);
+	if (rc != 0) {
+		if (active_dev && dev_cap > 0)
+			active_dev[0] = '\0';
+		if (active_conn && conn_cap > 0)
+			active_conn[0] = '\0';
+		if (active_count)
+			*active_count = 0;
+		if (total_wifi_devs)
+			*total_wifi_devs = 0;
+		return false;
+	}
+	return xnud_wifi_parse_nmcli_dev_status(buf, active_dev, dev_cap,
+						active_conn, conn_cap,
+						active_devs, active_count,
+						max_devs, total_wifi_devs);
+}
+
 static bool query_wifi_summary(enum wifi_backend be, const char *wdev,
 			       bool *radio_on, bool *connected,
 			       char *ssid, size_t ssid_cap, int *signal)
@@ -939,22 +972,44 @@ static bool query_wifi_summary(enum wifi_backend be, const char *wdev,
 	*signal = 0;
 
 	if (be == WIFI_BE_NMCLI) {
-		char out[2048];
+		char out[8192];
 		char *rargv[] = { "nmcli", "radio", "wifi", NULL };
 		if (run_cmd_capture(rargv, 2000, out, sizeof(out)) == 0) {
 			trim_tail(out);
 			*radio_on = (strcmp(out, "enabled") == 0);
 		}
 		if (*radio_on) {
-			char *sargv[] = { "nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
-					  "device", "wifi", "list", "--rescan", "no", NULL };
-			if (run_cmd_capture(sargv, 3000, out, sizeof(out)) == 0) {
-				struct xnud_wifi_net nets[16];
-				size_t n = xnud_hostctl_parse_nmcli_wifi(out, nets, 16);
-				if (n > 0 && nets[0].connected) {
+			bool status_ok = false;
+			char active_conn[128] = "";
+			bool dev_conn = nmcli_query_dev_status(&status_ok, NULL, 0,
+							       active_conn, sizeof(active_conn),
+							       NULL, NULL, 0, NULL);
+			if (!status_ok || dev_conn) {
+				char *sargv[] = { "nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
+						  "device", "wifi", "list", "--rescan", "no", NULL };
+				if (run_cmd_capture(sargv, 3000, out, sizeof(out)) == 0) {
+					struct xnud_wifi_net nets[64];
+					size_t n = xnud_hostctl_parse_nmcli_wifi(out, nets, 64);
+					if (n > 0 && nets[0].connected) {
+						*connected = true;
+						snprintf(ssid, ssid_cap, "%s", nets[0].ssid);
+						*signal = nets[0].signal;
+					} else if (dev_conn && active_conn[0]) {
+						for (size_t i = 0; i < n; i++) {
+							if (strcmp(nets[i].ssid, active_conn) == 0) {
+								*signal = nets[i].signal;
+								break;
+							}
+						}
+						*connected = true;
+						snprintf(ssid, ssid_cap, "%s", active_conn);
+						if (*signal <= 0)
+							*signal = 70;
+					}
+				} else if (dev_conn && active_conn[0]) {
 					*connected = true;
-					snprintf(ssid, ssid_cap, "%s", nets[0].ssid);
-					*signal = nets[0].signal;
+					snprintf(ssid, ssid_cap, "%s", active_conn);
+					*signal = 70;
 				}
 			}
 		}
@@ -1081,8 +1136,7 @@ void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
 		}
 		if (be == WIFI_BE_NONE)
 			be = detect_wifi_backend(hc);
-		if (!wdev[0])
-			find_wifi_iface(wdev, sizeof(wdev));
+		find_wifi_iface(wdev, sizeof(wdev));
 
 		char wifi_ip[64] = { 0 }, eth_dev[64] = { 0 }, eth_ip[64] = { 0 };
 		bool eth_up = false;
@@ -1217,6 +1271,11 @@ void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
 				}
 				nnets = xnud_hostctl_parse_nmcli_wifi(cmd_out, nets, 48);
 				mark_nmcli_saved_networks(nets, nnets);
+				bool st_ok = false;
+				if (!nmcli_query_dev_status(&st_ok, NULL, 0, NULL, 0, NULL, NULL, 0, NULL) && st_ok) {
+					for (size_t i = 0; i < nnets; i++)
+						nets[i].connected = false;
+				}
 			}
 		} else if (be == WIFI_BE_IWD) {
 			if (rescan) {
@@ -1313,6 +1372,8 @@ void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
 		jb_raw(&jb, "}\n");
 		xnud_log("hostctl", "Wi-Fi connected to '%s' on %s (ip=%s)",
 			 ssid, wdev, wifi_ip[0] ? wifi_ip : "pending");
+		if (hc)
+			xnud_wifi_notify_link_change(hc->wifi);
 		return;
 	}
 
@@ -1327,8 +1388,32 @@ void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
 		char cmd_out[512];
 		int rc = -1;
 		if (be == WIFI_BE_NMCLI) {
-			char *argv[] = { "nmcli", "device", "disconnect", wdev, NULL };
-			rc = run_cmd_capture(argv, 5000, cmd_out, sizeof(cmd_out));
+			bool status_ok = false;
+			char devs[8][64];
+			size_t ndev = 0, total_wifi = 0;
+			(void)nmcli_query_dev_status(&status_ok, NULL, 0, NULL, 0,
+						     devs, &ndev, 8, &total_wifi);
+			if (status_ok) {
+				rc = 0;
+				for (size_t i = 0; i < ndev; i++) {
+					char *argv[] = { "nmcli", "device", "disconnect", devs[i], NULL };
+					int drc = run_cmd_capture(argv, 5000, cmd_out, sizeof(cmd_out));
+					if (drc != 0)
+						rc = drc;
+				}
+				if (rc == 0 && total_wifi >= 2 && ndev > 0) {
+					size_t ndev2 = 0;
+					(void)nmcli_query_dev_status(&status_ok, NULL, 0, NULL, 0,
+								     devs, &ndev2, 8, NULL);
+					for (size_t i = 0; status_ok && i < ndev2; i++) {
+						char *argv[] = { "nmcli", "device", "disconnect", devs[i], NULL };
+						(void)run_cmd_capture(argv, 5000, cmd_out, sizeof(cmd_out));
+					}
+				}
+			} else {
+				char *argv[] = { "nmcli", "device", "disconnect", wdev, NULL };
+				rc = run_cmd_capture(argv, 5000, cmd_out, sizeof(cmd_out));
+			}
 		} else {
 			char *argv[] = { "iwctl", "station", wdev, "disconnect", NULL };
 			rc = run_cmd_capture(argv, 5000, cmd_out, sizeof(cmd_out));
@@ -1338,6 +1423,8 @@ void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
 			send_err(&jb, id, cmd_out[0] ? cmd_out : "disconnect failed");
 			return;
 		}
+		if (hc)
+			xnud_wifi_notify_link_change(hc->wifi);
 		jb_fmt(&jb, "{\"id\":%lld,\"ok\":true}\n", id);
 		return;
 	}
@@ -1366,6 +1453,8 @@ void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
 			send_err(&jb, id, cmd_out[0] ? cmd_out : "forget failed");
 			return;
 		}
+		if (hc)
+			xnud_wifi_notify_link_change(hc->wifi);
 		jb_fmt(&jb, "{\"id\":%lld,\"ok\":true}\n", id);
 		return;
 	}
@@ -1397,6 +1486,8 @@ void xnud_hostctl_handle_line(struct xnud_hostctl *hc, const char *req_line,
 			send_err(&jb, id, cmd_out[0] ? cmd_out : "radio toggle failed");
 			return;
 		}
+		if (hc)
+			xnud_wifi_notify_link_change(hc->wifi);
 		jb_fmt(&jb, "{\"id\":%lld,\"ok\":true,\"enabled\":%s}\n", id, enabled ? "true" : "false");
 		return;
 	}
@@ -1645,7 +1736,8 @@ static void *hostctl_thread(void *arg)
 struct xnud_hostctl *xnud_hostctl_start(const struct xnud_config *cfg,
 					struct xnud_audio *audio,
 					struct xnud_storage *storage,
-					struct xnud_power *power)
+					struct xnud_power *power,
+					struct xnud_wifi *wifi)
 {
 	const char *path = (cfg && cfg->hostctl_chan_path) ? cfg->hostctl_chan_path : XNU_HOSTCTL_HOST_DEV;
 	if (!path[0] || strcmp(path, "none") == 0)
@@ -1658,6 +1750,7 @@ struct xnud_hostctl *xnud_hostctl_start(const struct xnud_config *cfg,
 	hc->audio = audio;
 	hc->storage = storage;
 	hc->power = power;
+	hc->wifi = wifi;
 	hc->can_rescue = (cfg && cfg->hotkey_pid > 0);
 	hc->wake[0] = hc->wake[1] = -1;
 	hc->act_pipe[0] = hc->act_pipe[1] = -1;

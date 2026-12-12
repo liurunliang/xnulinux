@@ -51,6 +51,7 @@ static void usage(const char *prog)
 		"  %s --probe [--card PATH] [--connector NAME] [--mode WxH[@HZ]]\n"
 		"  %s ctl [--sock PATH] <status|attach|detach|screenshot PATH [UNIT]|disk-attach [--ro] PATH|disk-detach [SLOT]|disk-status>\n"
 		"\nDaemon options:\n"
+		"  --no-drm                   Disable DRM/KMS scanout (viewer or headless mode)\n"
 		"  --early-black              Take DRM master and scan out black while waiting for /dev/xnu-fb\n"
 		"  --tty PATH                 Console TTY for KD_GRAPHICS (default: stdin or /dev/tty0)\n"
 		"  --card /dev/dri/cardN      DRM KMS card (default: auto-detect)\n"
@@ -236,6 +237,17 @@ static void arm_timer(int tfd, uint64_t interval_ms)
 	(void)timerfd_settime(tfd, 0, &its, NULL);
 }
 
+static void notify_guest_ready(struct xnud_power *power, struct xnud_storage *storage,
+			       struct xnud_hostctl *hostctl, struct xnud_bt *bt,
+			       struct xnud_wifi *wifi)
+{
+	xnud_power_push_bus(power);
+	xnud_storage_initial_scan(storage);
+	xnud_hostctl_notify_guest_ready(hostctl);
+	xnud_bt_notify_guest_ready(bt);
+	xnud_wifi_notify_guest_ready(wifi);
+}
+
 static uint64_t desired_timer_ms(const struct xnud_drm *drm, const struct xnud_input *input,
 				 const struct xnud_gpu *gpu)
 {
@@ -244,6 +256,8 @@ static uint64_t desired_timer_ms(const struct xnud_drm *drm, const struct xnud_i
 	if (drm && !xnud_drm_fb_ready(drm))
 		return 100;
 	if (drm && !xnud_drm_is_suspended(drm) && !xnud_drm_pipe_driven(drm))
+		return xnud_drm_frame_interval_ms(drm);
+	if (drm && xnud_drm_has_waiting_present(drm))
 		return xnud_drm_frame_interval_ms(drm);
 	if (drm && xnud_drm_needs_secondary_poll(drm))
 		return 200;
@@ -310,7 +324,9 @@ static void handle_ctl_connection(int listen_fd, struct xnud_drm *drm, struct xn
 			xnud_drm_suspend(drm);
 			snprintf(resp, sizeof(resp), "OK detached\n");
 		} else if (strcmp(req, "attach") == 0) {
-			if (xnud_drm_resume(drm)) {
+			if (!drm) {
+				snprintf(resp, sizeof(resp), "ERR DRM is disabled (--no-drm)\n");
+			} else if (xnud_drm_resume(drm)) {
 				xnud_input_resume(input);
 				snprintf(resp, sizeof(resp), "OK attached\n");
 			} else {
@@ -414,6 +430,8 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--probe") == 0) {
 			cfg.do_probe = true;
+		} else if (strcmp(argv[i], "--no-drm") == 0) {
+			cfg.no_drm = true;
 		} else if (strcmp(argv[i], "--early-black") == 0) {
 			cfg.early_black = true;
 		} else if (strcmp(argv[i], "--tty") == 0 && i + 1 < argc) {
@@ -514,7 +532,7 @@ int main(int argc, char **argv)
 	if (cfg.do_probe)
 		return xnud_drm_run_probe(cfg.want_card, cfg.want_conn, cfg.want_mode);
 
-	if (!cfg.dmabuf_sock_path && cfg.gpu_mode == XNUD_GPU_LOCAL_VK)
+	if (!cfg.no_drm && !cfg.dmabuf_sock_path && cfg.gpu_mode == XNUD_GPU_LOCAL_VK)
 		cfg.dmabuf_sock_path = DEFAULT_DMABUF_SOCK;
 
 	signal(SIGPIPE, SIG_IGN);
@@ -580,25 +598,30 @@ int main(int argc, char **argv)
 		}
 	}
 
-	drm = xnud_drm_create(epfd, &cfg, input);
-	if (!drm) {
-		exit_code = 1;
-		goto cleanup;
-	}
-	if (input) {
-		xnud_input_set_screen_size(input, xnud_drm_width(drm), xnud_drm_height(drm));
-		if (cfg.early_black) {
-			xnud_input_open_sink(input, cfg.input_path);
-			xnud_input_scan(input);
+	if (!cfg.no_drm) {
+		drm = xnud_drm_create(epfd, &cfg, input);
+		if (!drm) {
+			exit_code = 1;
+			goto cleanup;
 		}
+		if (input) {
+			xnud_input_set_screen_size(input, xnud_drm_width(drm), xnud_drm_height(drm));
+			if (cfg.early_black) {
+				xnud_input_open_sink(input, cfg.input_path);
+				xnud_input_scan(input);
+			}
+		}
+	} else if (input) {
+		xnud_input_open_sink(input, cfg.input_path);
+		xnud_input_scan(input);
 	}
 
 	audio = xnud_audio_start(&cfg);
 	storage = xnud_storage_create(&cfg);
 	power = xnud_power_create(&cfg);
-	hostctl = xnud_hostctl_start(&cfg, audio, storage, power);
 	bt = xnud_bt_start(&cfg);
 	wifi = xnud_wifi_start(&cfg);
+	hostctl = xnud_hostctl_start(&cfg, audio, storage, power, wifi);
 	if (xnud_hostctl_action_fd(hostctl) >= 0)
 		(void)xnud_ep_add(epfd, xnud_hostctl_action_fd(hostctl), EPOLLIN, XNUD_EP_HOSTCTL);
 
@@ -619,22 +642,23 @@ int main(int argc, char **argv)
 	bool stop = false;
 	bool fb_was_ready = false;
 
-	int fbr = xnud_drm_try_open_fb(drm, xnud_now_ms());
-	if (fbr < 0) {
-		exit_code = 1;
-		goto cleanup;
-	} else if (fbr == 1) {
+	if (cfg.no_drm) {
 		fb_was_ready = true;
-		if (input) {
-			xnud_input_open_sink(input, cfg.input_path);
-			if (!cfg.early_black)
-				xnud_input_scan(input);
+		notify_guest_ready(power, storage, hostctl, bt, wifi);
+	} else {
+		int fbr = xnud_drm_try_open_fb(drm, xnud_now_ms());
+		if (fbr < 0) {
+			exit_code = 1;
+			goto cleanup;
+		} else if (fbr == 1) {
+			fb_was_ready = true;
+			if (input) {
+				xnud_input_open_sink(input, cfg.input_path);
+				if (!cfg.early_black)
+					xnud_input_scan(input);
+			}
+			notify_guest_ready(power, storage, hostctl, bt, wifi);
 		}
-		xnud_power_push_bus(power);
-		xnud_storage_initial_scan(storage);
-		xnud_hostctl_notify_guest_ready(hostctl);
-		xnud_bt_notify_guest_ready(bt);
-		xnud_wifi_notify_guest_ready(wifi);
 	}
 
 	uint64_t cur_timer_ms = (uint64_t)-1;
@@ -670,7 +694,7 @@ int main(int argc, char **argv)
 						xnud_gpu_on_sigchld(gpu);
 					} else if (si.ssi_signo == SIGUSR1) {
 						/* Supervisor requests display re-attach after rescue menu [A]. */
-						if (xnud_drm_is_suspended(drm)) {
+						if (drm && xnud_drm_is_suspended(drm)) {
 							if (xnud_drm_resume(drm))
 								xnud_input_resume(input);
 						}
@@ -703,6 +727,9 @@ int main(int argc, char **argv)
 				break;
 			case XNUD_EP_DMABUF_CONN:
 				xnud_drm_on_dmabuf_conn(drm, fd, evs[i].events);
+				break;
+			case XNUD_EP_FENCE:
+				xnud_drm_on_fence_fd(drm, fd);
 				break;
 			case XNUD_EP_EVDEV:
 				if (xnud_input_on_fd(input, fd)) {
@@ -749,7 +776,7 @@ int main(int argc, char **argv)
 				while (read(tfd, &exp, sizeof(exp)) > 0)
 					;
 				uint64_t now = xnud_now_ms();
-				if (!fb_was_ready) {
+				if (drm && !fb_was_ready) {
 					int r = xnud_drm_try_open_fb(drm, now);
 					if (r < 0) {
 						exit_code = 1;
@@ -762,13 +789,9 @@ int main(int argc, char **argv)
 							if (!cfg.early_black)
 								xnud_input_scan(input);
 						}
-						xnud_power_push_bus(power);
-						xnud_storage_initial_scan(storage);
-						xnud_hostctl_notify_guest_ready(hostctl);
-						xnud_bt_notify_guest_ready(bt);
-						xnud_wifi_notify_guest_ready(wifi);
+						notify_guest_ready(power, storage, hostctl, bt, wifi);
 					}
-				} else {
+				} else if (drm) {
 					if (xnud_drm_on_tick(drm, now)) {
 						stop = true;
 						break;
@@ -792,9 +815,9 @@ cleanup:
 	}
 	if (bus_fd >= 0)
 		close(bus_fd);
+	xnud_hostctl_stop(hostctl);
 	xnud_wifi_stop(wifi);
 	xnud_bt_stop(bt);
-	xnud_hostctl_stop(hostctl);
 	xnud_audio_stop(audio);
 	xnud_gpu_stop(gpu);
 	xnud_storage_destroy(storage);

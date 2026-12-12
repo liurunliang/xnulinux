@@ -26,6 +26,7 @@ enum xnud_ep_tag {
 	XNUD_EP_DMABUF_LISTEN = 9,
 	XNUD_EP_DMABUF_CONN   = 10,
 	XNUD_EP_HOSTCTL       = 11,
+	XNUD_EP_FENCE         = 12,
 };
 
 enum xnud_audio_backend {
@@ -52,6 +53,7 @@ struct xnud_uevent {
 
 struct xnud_config {
 	bool do_probe;
+	bool no_drm;
 	bool early_black;
 	bool enable_input;
 	bool grab_input;
@@ -168,6 +170,7 @@ uint32_t xnud_drm_height(const struct xnud_drm *drm);
 bool xnud_drm_fb_ready(const struct xnud_drm *drm);
 bool xnud_drm_pipe_driven(const struct xnud_drm *drm);
 bool xnud_drm_needs_secondary_poll(const struct xnud_drm *drm);
+bool xnud_drm_has_waiting_present(const struct xnud_drm *drm);
 bool xnud_drm_is_suspended(const struct xnud_drm *drm);
 uint64_t xnud_drm_frame_interval_ms(const struct xnud_drm *drm);
 /* Returns: 0 = ok/waiting, 1 = fb just became ready, -1 = timed out */
@@ -177,6 +180,7 @@ void xnud_drm_on_drm_fd(struct xnud_drm *drm);
 bool xnud_drm_on_fb_fd(struct xnud_drm *drm, int fd, uint32_t events);
 void xnud_drm_on_dmabuf_listen(struct xnud_drm *drm);
 void xnud_drm_on_dmabuf_conn(struct xnud_drm *drm, int fd, uint32_t events);
+void xnud_drm_on_fence_fd(struct xnud_drm *drm, int fd);
 void xnud_drm_on_bus_event(struct xnud_drm *drm);
 void xnud_drm_push_displays(struct xnud_drm *drm);
 /* Returns true if guest FB deactivated while presenting. */
@@ -200,6 +204,21 @@ bool xnud_drm_read_cursor_hdr(const void *shm_base, size_t shm_size, uint32_t un
 void xnud_drm_blend_cursor_row(uint8_t *rgb_row, uint32_t row_w, int32_t dst_y,
 			       const uint32_t *cursor_argb, uint32_t cur_w, uint32_t cur_h,
 			       int32_t cur_x, int32_t cur_y);
+bool xnud_drm_dmabuf_note_failure(uint32_t *consec_fails, bool *disabled, uint32_t limit);
+void xnud_drm_dmabuf_reset(uint32_t *consec_fails, bool *disabled);
+
+enum xnud_present_action {
+	XNUD_PRES_WAIT           = 0,
+	XNUD_PRES_COMMIT         = 1,
+	XNUD_PRES_REGRESSION     = 2,
+	XNUD_PRES_UNMATCHED_DROP = 3,
+};
+
+enum xnud_present_action xnud_present_decide(uint64_t want_seq, bool force_modeset,
+					     bool has_exact, bool has_any_ready,
+					     uint64_t max_ready_seq,
+					     uint64_t wait_since_ms, uint64_t now_ms,
+					     uint64_t max_wait_ms);
 
 /* ---- xnud_audio.c ---- */
 struct xnud_audio;
@@ -276,6 +295,7 @@ struct xnud_relay *xnud_relay_create(void (*ready)(void *ctx, uint32_t cid), voi
 void xnud_relay_destroy(struct xnud_relay *r);
 int xnud_relay_add_client(struct xnud_relay *r, int fd);
 int xnud_relay_send(struct xnud_relay *r, uint32_t cid, const uint8_t *p, size_t len);
+int xnud_relay_send_arm(struct xnud_relay *r, uint32_t cid, const uint8_t *p, size_t len, bool arm_rx);
 int xnud_relay_recv(struct xnud_relay *r, uint32_t cid, uint8_t *buf, size_t max, size_t *out_len);
 int xnud_relay_close_client(struct xnud_relay *r, uint32_t cid);
 size_t xnud_relay_client_qlen(struct xnud_relay *r, uint32_t cid);
@@ -330,6 +350,7 @@ bool xnud_power_apply_backlight_req_path(struct xnud_power *pw, const char *bl_d
 
 /* ---- xnud_hostctl.c ---- */
 struct xnud_hostctl;
+struct xnud_wifi;
 
 enum xnud_hostctl_action {
 	XNUD_HOSTCTL_ACT_NONE           = 0,
@@ -358,7 +379,8 @@ struct xnud_telemetry {
 struct xnud_hostctl *xnud_hostctl_start(const struct xnud_config *cfg,
 					struct xnud_audio *audio,
 					struct xnud_storage *storage,
-					struct xnud_power *power);
+					struct xnud_power *power,
+					struct xnud_wifi *wifi);
 void xnud_hostctl_stop(struct xnud_hostctl *hc);
 void xnud_hostctl_notify_guest_ready(struct xnud_hostctl *hc);
 int xnud_hostctl_action_fd(const struct xnud_hostctl *hc);
@@ -392,6 +414,16 @@ void xnud_bt_on_uevent(struct xnud_bt *bt, const struct xnud_uevent *ev);
 void xnud_bt_notify_guest_ready(struct xnud_bt *bt);
 void xnud_bt_format_status(const struct xnud_bt *bt, char *buf, size_t cap);
 
+/* Linux HCI_CHANNEL_USER enforces sk->mtu = 1028 (1B H4 + 4B ACL/ISO hdr + 1023B payload). */
+#define XNUD_BT_USER_MAX_FRAME    1028U
+#define XNUD_BT_USER_MAX_PAYLOAD  1023U
+#define XNUD_BT_MAX_TRACKED_CONNS 64U
+
+struct xnud_bt_conn_tracker {
+	uint16_t handles[XNUD_BT_MAX_TRACKED_CONNS];
+	size_t count;
+};
+
 /* Pure/testable H4 helpers for test_xnud.c */
 void xnud_bt_h4_init(struct xnud_bt_h4_parser *p, uint8_t *buf, size_t cap);
 void xnud_bt_h4_reset(struct xnud_bt_h4_parser *p);
@@ -401,6 +433,11 @@ int xnud_bt_find_hci_dev_path(const char *sys_bt_dir);
 bool xnud_bt_synth_vsc_reply(uint16_t hw_manufacturer, const uint8_t *cmd, size_t cmd_len,
 			     uint8_t *reply, size_t *reply_len);
 bool xnud_bt_cmd_uses_random_own_addr(const uint8_t *pkt, size_t len);
+bool xnud_bt_filter_controller_evt(uint16_t hw_manufacturer, uint8_t *pkt, size_t len);
+void xnud_bt_tracker_init(struct xnud_bt_conn_tracker *t);
+void xnud_bt_tracker_on_guest_cmd(struct xnud_bt_conn_tracker *t, const uint8_t *pkt, size_t len);
+void xnud_bt_tracker_on_host_evt(struct xnud_bt_conn_tracker *t, const uint8_t *pkt, size_t len);
+size_t xnud_bt_tracker_build_teardown(const struct xnud_bt_conn_tracker *t, uint8_t *out, size_t cap);
 
 /* ---- xnud_wifi.c ---- */
 struct xnud_wifi;
@@ -427,6 +464,7 @@ struct xnud_wifi *xnud_wifi_start(const struct xnud_config *cfg);
 void xnud_wifi_stop(struct xnud_wifi *wf);
 void xnud_wifi_on_uevent(struct xnud_wifi *wf, const struct xnud_uevent *ev);
 void xnud_wifi_notify_guest_ready(struct xnud_wifi *wf);
+void xnud_wifi_notify_link_change(struct xnud_wifi *wf);
 void xnud_wifi_format_status(const struct xnud_wifi *wf, char *buf, size_t cap);
 
 /* Pure/testable Wi-Fi helpers for test_xnud.c */
@@ -438,5 +476,12 @@ int xnud_wifi_signal_to_rssi(int signal_pct);
 void xnud_wifi_encode_pmk_hex(const uint8_t pmk[32], char hex_out[65]);
 size_t xnud_wifi_parse_nmcli_scan(const char *text, struct xnud_wifi_ap *out, size_t max_out);
 bool xnud_wifi_find_dev_path(const char *sys_net_dir, char *dev_out, size_t dev_cap, uint8_t mac_out[6]);
+bool xnud_wifi_has_active_carrier_path(const char *sys_net_dir, char *active_dev, size_t dev_cap);
+bool xnud_wifi_rfkill_unblocked_path(const char *sys_rfkill_dir);
+bool xnud_wifi_parse_nmcli_dev_status(const char *text,
+				      char *active_dev, size_t dev_cap,
+				      char *active_conn, size_t conn_cap,
+				      char active_wifi_devs[][64], size_t *active_wifi_count,
+				      size_t max_devs, size_t *total_wifi_devs);
 
 #endif /* XNUD_H */

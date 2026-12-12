@@ -45,7 +45,7 @@
       "base": "IO80211InfraProtocol",
       "base_kext": "com.apple.iokit.IO80211Family",
       "inherit_base": true,
-      "exact_slots": 670
+      "exact_slots": [670, 657]
     }
   ]
 }

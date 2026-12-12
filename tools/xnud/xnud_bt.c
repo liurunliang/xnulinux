@@ -45,6 +45,9 @@
 #define HCI_CHANNEL_USER  1
 #define HCIDEVUP          _IOW('H', 201, int)
 #define HCIDEVDOWN        _IOW('H', 202, int)
+#ifndef ERFKILL
+#define ERFKILL           132
+#endif
 
 /* Bluetooth H4 packet indicators */
 #define H4_CMD 0x01
@@ -238,6 +241,165 @@ int xnud_bt_find_hci_dev_path(const char *sys_bt_dir)
 	}
 	closedir(d);
 	return best;
+}
+
+/* ---- Pure/testable controller event filter & connection handle tracker ---- */
+
+static inline uint16_t get_le16(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline void put_le16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v & 0xffU);
+	p[1] = (uint8_t)((v >> 8) & 0xffU);
+}
+
+bool xnud_bt_filter_controller_evt(uint16_t hw_manufacturer, uint8_t *pkt, size_t len)
+{
+	if (!pkt || len < 3)
+		return false;
+	if (pkt[0] != H4_EVT)
+		return true;
+
+	uint8_t evt = pkt[1];
+	size_t plen = pkt[2];
+	if (plen + 3 > len)
+		return true;
+
+	if (evt == 0xff) {
+		/* Non-Broadcom/non-Apple radios emit vendor telemetry (e.g. Intel 0xff)
+		 * on connect/disconnect that macOS bluetoothd misreads as Broadcom VSEs. */
+		if (hw_manufacturer != BT_MFR_BROADCOM &&
+		    hw_manufacturer != BT_MFR_APPLE &&
+		    hw_manufacturer != BT_MFR_UNKNOWN)
+			return false;
+		return true;
+	}
+
+	if (evt == 0x0e && len >= 7 && pkt[6] == 0x00) {
+		uint16_t oc = get_le16(pkt + 4);
+		if (oc == 0x1005 && len >= 14) {
+			/* HCI_Read_Buffer_Size: clamp HC_ACL_Data_Packet_Length so
+			 * H4_ACL (1 + 4 + N) never exceeds Linux HCI_CHANNEL_USER 1028B MTU. */
+			if (get_le16(pkt + 7) > XNUD_BT_USER_MAX_PAYLOAD)
+				put_le16(pkt + 7, XNUD_BT_USER_MAX_PAYLOAD);
+		} else if (oc == 0x2002 && len >= 10) {
+			/* HCI_LE_Read_Buffer_Size: 0 means shared classic ACL buffer. */
+			uint16_t le_mtu = get_le16(pkt + 7);
+			if (le_mtu > XNUD_BT_USER_MAX_PAYLOAD)
+				put_le16(pkt + 7, XNUD_BT_USER_MAX_PAYLOAD);
+		} else if (oc == 0x2060 && len >= 13) {
+			/* HCI_LE_Read_Buffer_Size_v2: clamp both LE ACL and ISO MTU. */
+			if (get_le16(pkt + 7) > XNUD_BT_USER_MAX_PAYLOAD)
+				put_le16(pkt + 7, XNUD_BT_USER_MAX_PAYLOAD);
+			if (get_le16(pkt + 10) > XNUD_BT_USER_MAX_PAYLOAD)
+				put_le16(pkt + 10, XNUD_BT_USER_MAX_PAYLOAD);
+		}
+	}
+
+	return true;
+}
+
+void xnud_bt_tracker_init(struct xnud_bt_conn_tracker *t)
+{
+	if (t)
+		memset(t, 0, sizeof(*t));
+}
+
+static void tracker_add_handle(struct xnud_bt_conn_tracker *t, uint16_t handle)
+{
+	handle &= 0x0fffU;
+	for (size_t i = 0; i < t->count; i++) {
+		if (t->handles[i] == handle)
+			return;
+	}
+	if (t->count < XNUD_BT_MAX_TRACKED_CONNS)
+		t->handles[t->count++] = handle;
+}
+
+static void tracker_remove_handle(struct xnud_bt_conn_tracker *t, uint16_t handle)
+{
+	handle &= 0x0fffU;
+	for (size_t i = 0; i < t->count; i++) {
+		if (t->handles[i] == handle) {
+			for (size_t j = i + 1; j < t->count; j++)
+				t->handles[j - 1] = t->handles[j];
+			t->count--;
+			return;
+		}
+	}
+}
+
+void xnud_bt_tracker_on_guest_cmd(struct xnud_bt_conn_tracker *t, const uint8_t *pkt, size_t len)
+{
+	if (!t || !pkt || len < 4 || pkt[0] != H4_CMD)
+		return;
+	if (get_le16(pkt + 1) == 0x0c03)
+		t->count = 0;
+}
+
+void xnud_bt_tracker_on_host_evt(struct xnud_bt_conn_tracker *t, const uint8_t *pkt, size_t len)
+{
+	if (!t || !pkt || len < 3 || pkt[0] != H4_EVT)
+		return;
+	if ((size_t)pkt[2] + 3 > len)
+		return;
+
+	uint8_t evt = pkt[1];
+	switch (evt) {
+	case 0x03: /* Connection_Complete */
+	case 0x2c: /* Synchronous_Connection_Complete */
+		if (len >= 6 && pkt[3] == 0x00)
+			tracker_add_handle(t, get_le16(pkt + 4));
+		break;
+	case 0x3e: /* LE_Meta_Event */
+		if (len >= 7 && pkt[4] == 0x00) {
+			uint8_t sub = pkt[3];
+			if (sub == 0x01 || sub == 0x0a || sub == 0x19 || sub == 0x29)
+				tracker_add_handle(t, get_le16(pkt + 5));
+		}
+		break;
+	case 0x05: /* Disconnection_Complete */
+		if (len >= 7 && pkt[3] == 0x00)
+			tracker_remove_handle(t, get_le16(pkt + 4));
+		break;
+	case 0x0e: /* Command_Complete */
+		if (len >= 7 && pkt[6] == 0x00 && get_le16(pkt + 4) == 0x0c03)
+			t->count = 0;
+		break;
+	default:
+		break;
+	}
+}
+
+size_t xnud_bt_tracker_build_teardown(const struct xnud_bt_conn_tracker *t, uint8_t *out, size_t cap)
+{
+	if (!out)
+		return 0;
+	size_t pos = 0;
+	if (t) {
+		for (size_t i = 0; i < t->count && pos + 7 <= cap; i++) {
+			uint16_t h = t->handles[i] & 0x0fffU;
+			out[pos++] = H4_EVT;
+			out[pos++] = 0x05; /* Disconnection_Complete */
+			out[pos++] = 0x04;
+			out[pos++] = 0x00; /* Status: Success */
+			out[pos++] = (uint8_t)(h & 0xffU);
+			out[pos++] = (uint8_t)((h >> 8) & 0x0fU);
+			out[pos++] = 0x08; /* Reason: Connection Timeout */
+		}
+	}
+	if (pos + 4 <= cap) {
+		/* HCI_Hardware_Error prompts bluetoothd to close /dev/cu.BLTH and restart cleanly
+		 * rather than getting stuck in bm3_uart:RxLoop EOF without tearing down links. */
+		out[pos++] = H4_EVT;
+		out[pos++] = 0x10;
+		out[pos++] = 0x01;
+		out[pos++] = 0x01;
+	}
+	return pos;
 }
 
 /* ---- Pure/testable Apple/Broadcom VSC filter ---- */
@@ -503,6 +665,7 @@ struct guest_tx_ctx {
 	uint16_t hw_mfr;
 	const uint8_t *hw_bdaddr;
 	bool *le_rand_addr_set;
+	struct xnud_bt_conn_tracker *tracker;
 	bool hci_dead;
 	bool chan_dead;
 };
@@ -602,6 +765,9 @@ static void hci_ensure_le_random_addr(struct guest_tx_ctx *ctx)
 			break;
 		}
 		/* Forward any unrelated concurrent HCI event to guest without loss. */
+		xnud_bt_tracker_on_host_evt(ctx->tracker, ev, (size_t)r);
+		if (!xnud_bt_filter_controller_evt(ctx->hw_mfr, ev, (size_t)r))
+			continue;
 		if (!write_all_chan(ctx->chan_fd, ctx->bt->wake[0], &ctx->bt->stop_flag, ev, (size_t)r)) {
 			ctx->chan_dead = true;
 			break;
@@ -609,11 +775,20 @@ static void hci_ensure_le_random_addr(struct guest_tx_ctx *ctx)
 	}
 }
 
+static bool hci_write_err_is_fatal(int err)
+{
+	return err == ENODEV || err == ENETDOWN || err == EIO ||
+	       err == ESHUTDOWN || err == EBADF || err == ENXIO ||
+	       err == EPIPE || err == ERFKILL;
+}
+
 static void on_guest_h4_pkt(const uint8_t *pkt, size_t len, void *arg)
 {
 	struct guest_tx_ctx *ctx = (struct guest_tx_ctx *)arg;
 	if (ctx->hci_dead || ctx->chan_dead)
 		return;
+
+	xnud_bt_tracker_on_guest_cmd(ctx->tracker, pkt, len);
 
 	uint8_t reply[64];
 	size_t rlen = sizeof(reply);
@@ -659,9 +834,17 @@ static void on_guest_h4_pkt(const uint8_t *pkt, size_t len, void *arg)
 			if (pr > 0 && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
 				continue;
 		}
-		xnud_err("bt", "HCI write failed (type=0x%02x len=%zu): %s",
-			 pkt[0], len, strerror(errno));
-		ctx->hci_dead = true;
+		int err = errno;
+		if (hci_write_err_is_fatal(err)) {
+			xnud_err("bt", "HCI write failed (type=0x%02x len=%zu): %s",
+				 pkt[0], len, strerror(err));
+			ctx->hci_dead = true;
+		} else {
+			/* Packet-level rejection (e.g. EINVAL/EMSGSIZE/ENOBUFS) must not
+			 * tear down hci_fd + chan_fd and freeze bluetoothd's bm3_uart loop. */
+			xnud_log("bt", "dropping rejected H4 packet (type=0x%02x len=%zu): %s",
+				 pkt[0], len, strerror(err));
+		}
 		return;
 	}
 }
@@ -680,6 +863,8 @@ static void *bt_thread(void *arg)
 
 	struct xnud_bt_h4_parser parser;
 	xnud_bt_h4_init(&parser, h4_buf, H4_MAX_PKT);
+	struct xnud_bt_conn_tracker tracker;
+	xnud_bt_tracker_init(&tracker);
 
 	int hci_fd = -1;
 	int hci_dev = -1;
@@ -774,6 +959,7 @@ static void *bt_thread(void *arg)
 				.hw_mfr = hw_mfr,
 				.hw_bdaddr = hw_bdaddr,
 				.le_rand_addr_set = &le_rand_addr_set,
+				.tracker = &tracker,
 				.hci_dead = false,
 				.chan_dead = false,
 			};
@@ -817,6 +1003,9 @@ static void *bt_thread(void *arg)
 					    rx_buf[4] == 0x01 && rx_buf[5] == 0x10 && rx_buf[6] == 0x00) {
 						hw_mfr = (uint16_t)rx_buf[11] | ((uint16_t)rx_buf[12] << 8);
 					}
+					xnud_bt_tracker_on_host_evt(&tracker, rx_buf, (size_t)r);
+					if (!xnud_bt_filter_controller_evt(hw_mfr, rx_buf, (size_t)r))
+						continue;
 					if (!write_all_chan(chan_fd, bt->wake[0], &bt->stop_flag, rx_buf, (size_t)r)) {
 						chan_reopen = true;
 						break;
@@ -842,14 +1031,26 @@ static void *bt_thread(void *arg)
 		}
 
 		if (hci_lost) {
+			bool was_active;
+			pthread_mutex_lock(&bt->mu);
+			was_active = bt->peer_active;
+			pthread_mutex_unlock(&bt->mu);
+
 			xnud_log("bt", "hci%d disconnected", hci_dev);
 			hci_release_user_channel(&hci_fd, hci_dev, false);
 			hci_dev = -1;
 			hw_mfr = BT_MFR_UNKNOWN;
 			if (chan_fd >= 0) {
+				if (was_active) {
+					uint8_t td[XNUD_BT_MAX_TRACKED_CONNS * 7 + 8];
+					size_t td_len = xnud_bt_tracker_build_teardown(&tracker, td, sizeof(td));
+					if (td_len > 0)
+						(void)write_all_chan(chan_fd, bt->wake[0], &bt->stop_flag, td, td_len);
+				}
 				close(chan_fd);
 				chan_fd = -1;
 			}
+			xnud_bt_tracker_init(&tracker);
 			xnud_bt_h4_reset(&parser);
 			pthread_mutex_lock(&bt->mu);
 			bt->hci_dev = -1;
@@ -860,6 +1061,7 @@ static void *bt_thread(void *arg)
 		} else if (chan_reopen) {
 			close(chan_fd);
 			chan_fd = -1;
+			xnud_bt_tracker_init(&tracker);
 			xnud_bt_h4_reset(&parser);
 			pthread_mutex_lock(&bt->mu);
 			bt->chan_open = false;
@@ -937,7 +1139,7 @@ void xnud_bt_on_uevent(struct xnud_bt *bt, const struct xnud_uevent *ev)
 {
 	if (!bt || !ev)
 		return;
-	if (strcmp(ev->subsystem, "bluetooth") == 0)
+	if (strcmp(ev->subsystem, "bluetooth") == 0 || strcmp(ev->subsystem, "rfkill") == 0)
 		wake_worker(bt);
 }
 

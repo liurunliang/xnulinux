@@ -336,7 +336,7 @@ int xnud_relay_add_client(struct xnud_relay *r, int fd)
 	return c;
 }
 
-int xnud_relay_send(struct xnud_relay *r, uint32_t cid, const uint8_t *p, size_t left)
+int xnud_relay_send_arm(struct xnud_relay *r, uint32_t cid, const uint8_t *p, size_t left, bool arm_rx)
 {
 	int st = 0;
 	bool need_wake = false;
@@ -419,10 +419,19 @@ int xnud_relay_send(struct xnud_relay *r, uint32_t cid, const uint8_t *p, size_t
 			}
 		}
 	}
+	if (!st && arm_rx && c && c->active && !c->closing && !c->dead && !c->rx_armed) {
+		c->rx_armed = true;
+		need_wake = true;
+	}
 	pthread_mutex_unlock(&r->mu);
 	if (need_wake)
 		wake_relay(r);
 	return st;
+}
+
+int xnud_relay_send(struct xnud_relay *r, uint32_t cid, const uint8_t *p, size_t left)
+{
+	return xnud_relay_send_arm(r, cid, p, left, false);
 }
 
 int xnud_relay_recv(struct xnud_relay *r, uint32_t cid, uint8_t *buf, size_t max, size_t *out_len)
@@ -445,6 +454,18 @@ int xnud_relay_recv(struct xnud_relay *r, uint32_t cid, uint8_t *buf, size_t max
 	if (n > 0) {
 		if (out_len)
 			*out_len = (size_t)n;
+		if ((size_t)n < max) {
+			bool need_wake = false;
+			pthread_mutex_lock(&r->mu);
+			c = &r->clients[cid];
+			if (c->active && !c->closing && c->fd == fd && !c->rx_armed) {
+				c->rx_armed = true;
+				need_wake = true;
+			}
+			pthread_mutex_unlock(&r->mu);
+			if (need_wake)
+				wake_relay(r);
+		}
 		return 0;
 	}
 	if (n == 0)
@@ -1229,6 +1250,21 @@ static bool spawn_xm2v_server(struct xnud_gpu *gpu)
 			}
 		}
 
+		if (!getenv("LD_PRELOAD")) {
+			static const char *const jemalloc_paths[] = {
+				"/usr/lib/x86_64-linux-gnu/libjemalloc.so.2",
+				"/usr/lib/aarch64-linux-gnu/libjemalloc.so.2",
+				"/usr/lib64/libjemalloc.so.2",
+				"/usr/lib/libjemalloc.so.2",
+			};
+			for (size_t ji = 0; ji < sizeof(jemalloc_paths) / sizeof(jemalloc_paths[0]); ji++) {
+				if (access(jemalloc_paths[ji], R_OK) == 0) {
+					setenv("LD_PRELOAD", jemalloc_paths[ji], 0);
+					break;
+				}
+			}
+		}
+
 		char *argv[6];
 		argv[0] = gpu->server_bin;
 		argv[1] = gpu->target_desc;
@@ -1411,7 +1447,8 @@ static void *hostcall_thread(void *arg)
 			break;
 		case XNUDRM_IOCTL:
 			if (h->arg0 == 1) {
-				st = xnud_relay_send(gpu->relay, h->client, payload, h->payload_len);
+				st = xnud_relay_send_arm(gpu->relay, h->client, payload, h->payload_len,
+							 h->arg1 != 0);
 			} else if (h->arg0 == 2) {
 				size_t max = (h->arg1 < XNUDRM_MAX_MSG - 4096)
 						 ? (size_t)h->arg1 : (XNUDRM_MAX_MSG - 4096);

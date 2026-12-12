@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <linux/kd.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -76,6 +77,7 @@ struct drm_atomic_props {
 	uint32_t plane_crtc_y;
 	uint32_t plane_crtc_w;
 	uint32_t plane_crtc_h;
+	uint32_t plane_in_fence_fd;
 	bool valid;
 };
 
@@ -137,9 +139,12 @@ struct drm_output {
 	bool need_shm_present;
 
 	bool need_dmabuf_present;
+	uint64_t dmabuf_wait_since_ms;
+	int wait_fence_fd;
 	uint32_t want_surf_id;
 	uint32_t want_surf_w;
 	uint32_t want_surf_h;
+	uint64_t want_write_seq;
 
 	struct drm_buf cursor_bos[2];
 	int cursor_back;
@@ -169,6 +174,9 @@ struct dmabuf_entry {
 	uint32_t gem_handle;
 	uint32_t fb_id;
 	uint64_t ready_seq;
+	uint64_t write_seq;
+	int fence_fd;
+	bool server_busy;
 };
 
 struct xnud_drm {
@@ -215,9 +223,62 @@ struct xnud_drm {
 	size_t cursor_map_size;
 
 	uint64_t dmabuf_flips;
+	uint64_t dmabuf_unmatched_takes;
+	uint64_t dmabuf_seq_regressions;
 	uint64_t shm_blits;
 	uint64_t hotplug_count;
+	uint32_t dmabuf_consec_fails;
+	bool dmabuf_disabled;
 };
+
+bool xnud_drm_dmabuf_note_failure(uint32_t *consec_fails, bool *disabled, uint32_t limit)
+{
+	if (!consec_fails || !disabled)
+		return false;
+	(*consec_fails)++;
+	if (*consec_fails >= limit && !*disabled) {
+		*disabled = true;
+		return true;
+	}
+	return false;
+}
+
+enum xnud_present_action xnud_present_decide(uint64_t want_seq, bool force_modeset,
+					     bool has_exact, bool has_any_ready,
+					     uint64_t max_ready_seq,
+					     uint64_t wait_since_ms, uint64_t now_ms,
+					     uint64_t max_wait_ms)
+{
+	if (force_modeset)
+		return has_any_ready ? XNUD_PRES_COMMIT : XNUD_PRES_WAIT;
+	if (want_seq == 0)
+		return has_any_ready ? XNUD_PRES_COMMIT : XNUD_PRES_WAIT;
+	if (has_exact)
+		return XNUD_PRES_COMMIT;
+	if (max_ready_seq > want_seq)
+		return XNUD_PRES_REGRESSION;
+	if (wait_since_ms != 0 && now_ms >= wait_since_ms &&
+	    now_ms - wait_since_ms >= max_wait_ms)
+		return XNUD_PRES_UNMATCHED_DROP;
+	return XNUD_PRES_WAIT;
+}
+
+void xnud_drm_dmabuf_reset(uint32_t *consec_fails, bool *disabled)
+{
+	if (consec_fails)
+		*consec_fails = 0;
+	if (disabled)
+		*disabled = false;
+}
+
+static void note_dmabuf_import_fail(struct xnud_drm *drm)
+{
+	if (xnud_drm_dmabuf_note_failure(&drm->dmabuf_consec_fails, &drm->dmabuf_disabled, 3U)) {
+		xnud_log("drm",
+			 "DMA-BUF import failed %u times consecutively; falling back to SHM until next hotplug",
+			 drm->dmabuf_consec_fails);
+	}
+}
 
 int xnud_drm_connector_priority(uint32_t conn_type)
 {
@@ -690,11 +751,16 @@ static bool resolve_atomic_for_outputs(struct xnud_drm *drm)
 		pr->plane_crtc_y  = lookup_prop_id(drm->card_fd, o->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
 		pr->plane_crtc_w  = lookup_prop_id(drm->card_fd, o->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
 		pr->plane_crtc_h  = lookup_prop_id(drm->card_fd, o->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
+		pr->plane_in_fence_fd = lookup_prop_id(drm->card_fd, o->plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD");
 
 		pr->valid = pr->conn_crtc_id && pr->crtc_active && pr->crtc_mode_id &&
 			    pr->plane_fb_id && pr->plane_crtc_id &&
 			    pr->plane_src_x && pr->plane_src_y && pr->plane_src_w && pr->plane_src_h &&
 			    pr->plane_crtc_x && pr->plane_crtc_y && pr->plane_crtc_w && pr->plane_crtc_h;
+		if (pr->valid && !pr->plane_in_fence_fd) {
+			xnud_log("drm", "%s: plane IN_FENCE_FD unavailable; using epoll fence wait",
+				 o->conn_name);
+		}
 		if (!pr->valid)
 			all_ok = false;
 	}
@@ -866,10 +932,74 @@ void xnud_drm_push_displays(struct xnud_drm *drm)
 	}
 }
 
+static void dmabuf_close_fence(struct xnud_drm *drm, struct dmabuf_entry *e)
+{
+	if (!e || e->fence_fd < 0)
+		return;
+	int fd = e->fence_fd;
+	e->fence_fd = -1;
+	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
+		if (drm->outputs[u].wait_fence_fd == fd) {
+			if (drm->epfd >= 0)
+				xnud_ep_del(drm->epfd, fd);
+			drm->outputs[u].wait_fence_fd = -1;
+		}
+	}
+	close(fd);
+}
+
+static bool dmabuf_fb_in_use(const struct xnud_drm *drm, uint32_t fb_id)
+{
+	if (!fb_id)
+		return false;
+	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
+		const struct drm_output *o = &drm->outputs[u];
+		if (o->active_fb_id == fb_id || o->pending_fb_id == fb_id)
+			return true;
+	}
+	return false;
+}
+
+static bool dmabuf_entry_is_wanted(const struct xnud_drm *drm, const struct dmabuf_entry *e)
+{
+	if (!e || !e->used || e->zombie || !e->surface_id || !e->write_seq)
+		return false;
+	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
+		const struct drm_output *o = &drm->outputs[u];
+		if (o->connected && o->need_dmabuf_present &&
+		    o->want_surf_id == e->surface_id &&
+		    o->want_write_seq == e->write_seq)
+			return true;
+	}
+	return false;
+}
+
+static void dmabuf_release_to_server(struct xnud_drm *drm, struct dmabuf_entry *e)
+{
+	if (!e || !e->used || !e->server_busy)
+		return;
+	if (dmabuf_fb_in_use(drm, e->fb_id))
+		return;
+	if (dmabuf_entry_is_wanted(drm, e))
+		return;
+	dmabuf_close_fence(drm, e);
+	if (e->owner_fd >= 0 && e->surface_id && e->generation) {
+		struct xm2v_dmabuf_event ev = {
+			.magic = XM2V_DMABUF_EV_MAGIC,
+			.op = XM2V_DMABUF_OP_RELEASED,
+			.surface_id = e->surface_id,
+			.generation = e->generation,
+		};
+		(void)send(e->owner_fd, &ev, sizeof(ev), MSG_NOSIGNAL | MSG_DONTWAIT);
+	}
+	e->server_busy = false;
+}
+
 static void destroy_dmabuf_entry(struct xnud_drm *drm, struct dmabuf_entry *e)
 {
 	if (!e->used)
 		return;
+	dmabuf_close_fence(drm, e);
 	if (e->fb_id && drm->card_fd >= 0)
 		drmModeRmFB(drm->card_fd, e->fb_id);
 	if (e->gem_handle && drm->card_fd >= 0) {
@@ -891,6 +1021,7 @@ static void destroy_dmabuf_entry(struct xnud_drm *drm, struct dmabuf_entry *e)
 	memset(e, 0, sizeof(*e));
 	e->owner_fd = -1;
 	e->dmabuf_fd = -1;
+	e->fence_fd = -1;
 }
 
 static void reap_zombie_dmabufs(struct xnud_drm *drm)
@@ -955,6 +1086,49 @@ static struct dmabuf_entry *find_dmabuf_by_surface_gen(struct xnud_drm *drm,
 			return e;
 	}
 	return NULL;
+}
+
+static struct dmabuf_entry *find_dmabuf_by_surface_seq(struct xnud_drm *drm,
+						       uint32_t surf_id, uint64_t write_seq)
+{
+	if (!surf_id || !write_seq)
+		return NULL;
+	struct dmabuf_entry *best = NULL;
+	for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
+		struct dmabuf_entry *e = &drm->dmabufs[i];
+		if (!e->used || e->zombie || e->surface_id != surf_id || e->write_seq != write_seq)
+			continue;
+		if (!best || e->ready_seq > best->ready_seq)
+			best = e;
+	}
+	return best;
+}
+
+static uint64_t dmabuf_max_write_seq(const struct xnud_drm *drm, uint32_t surf_id)
+{
+	if (!surf_id)
+		return 0;
+	uint64_t best = 0;
+	for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
+		const struct dmabuf_entry *e = &drm->dmabufs[i];
+		if (e->used && !e->zombie && e->surface_id == surf_id && e->write_seq > best)
+			best = e->write_seq;
+	}
+	return best;
+}
+
+static void dmabuf_release_superseded(struct xnud_drm *drm, uint32_t surf_id)
+{
+	if (!surf_id)
+		return;
+	struct dmabuf_entry *latest = find_dmabuf_by_surface(drm, surf_id);
+	for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
+		struct dmabuf_entry *other = &drm->dmabufs[i];
+		if (other == latest || !other->used || other->zombie ||
+		    other->surface_id != surf_id || !other->server_busy)
+			continue;
+		dmabuf_release_to_server(drm, other);
+	}
 }
 
 static struct dmabuf_entry *find_dmabuf_by_fb(struct xnud_drm *drm, uint32_t fb_id)
@@ -1028,7 +1202,8 @@ static void notify_bus_flip_done(struct xnud_drm *drm, uint32_t unit);
 
 static int commit_output_fb(struct xnud_drm *drm, struct drm_output *o,
 			    uint32_t fb_id, uint32_t src_w, uint32_t src_h,
-			    uint32_t dmabuf_surf_id, bool force_modeset)
+			    uint32_t dmabuf_surf_id, bool force_modeset,
+			    int in_fence_fd)
 {
 	if (!o->connected || drm->card_fd < 0 || !fb_id)
 		return -EINVAL;
@@ -1065,6 +1240,10 @@ static int commit_output_fb(struct xnud_drm *drm, struct drm_output *o,
 		err |= drmModeAtomicAddProperty(req, o->plane_id, pr->plane_crtc_y, 0) < 0;
 		err |= drmModeAtomicAddProperty(req, o->plane_id, pr->plane_crtc_w, o->dw) < 0;
 		err |= drmModeAtomicAddProperty(req, o->plane_id, pr->plane_crtc_h, o->dh) < 0;
+		if (!do_modeset && in_fence_fd >= 0 && pr->plane_in_fence_fd) {
+			err |= drmModeAtomicAddProperty(req, o->plane_id, pr->plane_in_fence_fd,
+							(uint64_t)(int64_t)in_fence_fd) < 0;
+		}
 		if (err) {
 			drmModeAtomicFree(req);
 			return -EINVAL;
@@ -1079,12 +1258,18 @@ static int commit_output_fb(struct xnud_drm *drm, struct drm_output *o,
 		drmModeAtomicFree(req);
 		if (rc == 0) {
 			if (do_modeset) {
+				uint32_t old_fb = o->active_fb_id;
 				o->modeset_done = true;
 				o->flip_pending = false;
 				o->active_fb_id = fb_id;
 				o->pending_fb_id = 0;
 				o->active_dmabuf_surf_id = dmabuf_surf_id;
 				o->pending_dmabuf_surf_id = 0;
+				if (old_fb && old_fb != fb_id) {
+					struct dmabuf_entry *oe = find_dmabuf_by_fb(drm, old_fb);
+					if (oe)
+						dmabuf_release_to_server(drm, oe);
+				}
 				reap_zombie_dmabufs(drm);
 				notify_bus_flip_done(drm, o->unit);
 			} else {
@@ -1129,12 +1314,18 @@ static int commit_output_fb(struct xnud_drm *drm, struct drm_output *o,
 	if (drmModeSetCrtc(drm->card_fd, o->crtc_id, fb_id, 0, 0,
 			   &o->conn_id, 1, &o->mode) < 0)
 		return -errno;
+	uint32_t old_fb = o->active_fb_id;
 	o->modeset_done = true;
 	o->flip_pending = false;
 	o->active_fb_id = fb_id;
 	o->pending_fb_id = 0;
 	o->active_dmabuf_surf_id = dmabuf_surf_id;
 	o->pending_dmabuf_surf_id = 0;
+	if (old_fb && old_fb != fb_id) {
+		struct dmabuf_entry *oe = find_dmabuf_by_fb(drm, old_fb);
+		if (oe)
+			dmabuf_release_to_server(drm, oe);
+	}
 	reap_zombie_dmabufs(drm);
 	notify_bus_flip_done(drm, o->unit);
 	return 0;
@@ -1163,12 +1354,24 @@ static void disable_output_crtc(struct xnud_drm *drm, struct drm_output *o)
 		(void)drmModeSetCursor(drm->card_fd, o->crtc_id, 0, 0, 0);
 	o->cursor_shown = false;
 	o->active_cursor_idx = -1;
+	uint32_t old_fb = o->active_fb_id;
+	uint32_t pend_fb = o->pending_fb_id;
 	o->modeset_done = false;
 	o->flip_pending = false;
 	o->active_fb_id = 0;
 	o->pending_fb_id = 0;
 	o->active_dmabuf_surf_id = 0;
 	o->pending_dmabuf_surf_id = 0;
+	if (old_fb) {
+		struct dmabuf_entry *oe = find_dmabuf_by_fb(drm, old_fb);
+		if (oe)
+			dmabuf_release_to_server(drm, oe);
+	}
+	if (pend_fb && pend_fb != old_fb) {
+		struct dmabuf_entry *pe = find_dmabuf_by_fb(drm, pend_fb);
+		if (pe)
+			dmabuf_release_to_server(drm, pe);
+	}
 }
 
 static void blit_to_drm(const uint8_t *src, uint32_t sw, uint32_t sh, uint32_t spitch,
@@ -1334,7 +1537,7 @@ static bool acquire_output_buffers(struct xnud_drm *drm, struct drm_output *o, b
 
 	if (scanout_black) {
 		memset(o->bufs[0].map, 0, o->bufs[0].size);
-		int rc = commit_output_fb(drm, o, o->bufs[0].fb_id, o->dw, o->dh, 0, true);
+		int rc = commit_output_fb(drm, o, o->bufs[0].fb_id, o->dw, o->dh, 0, true, -1);
 		if (rc < 0) {
 			xnud_err("drm", "modeset(%s %s %ux%u@%uHz) failed: %s",
 				 drm->card_path, o->conn_name, o->dw, o->dh, o->hz, strerror(-rc));
@@ -1344,13 +1547,30 @@ static bool acquire_output_buffers(struct xnud_drm *drm, struct drm_output *o, b
 	return true;
 }
 
+static void unblank_fbcon(void)
+{
+	static const char *const paths[] = {
+		"/sys/class/graphics/fb0/blank",
+		"/sys/class/graphics/fb1/blank",
+	};
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		int fd = open(paths[i], O_WRONLY | O_CLOEXEC);
+		if (fd >= 0) {
+			(void)write(fd, "0\n", 2);
+			close(fd);
+		}
+	}
+}
+
 static void release_output_drm(struct xnud_drm *drm, struct drm_output *o, bool restore_saved)
 {
 	if (restore_saved && o->saved_crtc && drm->card_fd >= 0) {
-		(void)drmModeSetCrtc(drm->card_fd, o->saved_crtc->crtc_id,
-				     o->saved_crtc->buffer_id,
-				     o->saved_crtc->x, o->saved_crtc->y,
-				     &o->conn_id, 1, &o->saved_crtc->mode);
+		if (o->saved_crtc->mode_valid && o->saved_crtc->buffer_id != 0) {
+			(void)drmModeSetCrtc(drm->card_fd, o->saved_crtc->crtc_id,
+					     o->saved_crtc->buffer_id,
+					     o->saved_crtc->x, o->saved_crtc->y,
+					     &o->conn_id, 1, &o->saved_crtc->mode);
+		}
 		drmModeFreeCrtc(o->saved_crtc);
 		o->saved_crtc = NULL;
 	} else if (!restore_saved && o->saved_crtc) {
@@ -1372,12 +1592,24 @@ static void release_output_drm(struct xnud_drm *drm, struct drm_output *o, bool 
 	o->cursor_shown = false;
 	o->last_cursor_img_seq = 0;
 	o->last_cursor_pos_seq = 0;
+	uint32_t old_fb = o->active_fb_id;
+	uint32_t pend_fb = o->pending_fb_id;
 	o->modeset_done = false;
 	o->flip_pending = false;
 	o->active_fb_id = 0;
 	o->pending_fb_id = 0;
 	o->active_dmabuf_surf_id = 0;
 	o->pending_dmabuf_surf_id = 0;
+	if (old_fb) {
+		struct dmabuf_entry *oe = find_dmabuf_by_fb(drm, old_fb);
+		if (oe)
+			dmabuf_release_to_server(drm, oe);
+	}
+	if (pend_fb && pend_fb != old_fb) {
+		struct dmabuf_entry *pe = find_dmabuf_by_fb(drm, pend_fb);
+		if (pe)
+			dmabuf_release_to_server(drm, pe);
+	}
 }
 
 static void close_output_fb(struct xnud_drm *drm, struct drm_output *o)
@@ -1433,17 +1665,20 @@ static void release_display_resources(struct xnud_drm *drm)
 		release_output_drm(drm, &drm->outputs[u], true);
 	release_all_dmabufs(drm);
 
+	/* Drop DRM master BEFORE switching VT back to KD_TEXT so fbcon's
+	 * internal DRM master acquire (drm_fb_helper) succeeds cleanly. */
+	if (drm->drm_master && drm->card_fd >= 0) {
+		drmDropMaster(drm->card_fd);
+		drm->drm_master = false;
+	}
 	if (drm->tty_gfx && drm->tty_fd >= 0) {
 		(void)ioctl(drm->tty_fd, KDSETMODE, KD_TEXT);
 		drm->tty_gfx = false;
+		unblank_fbcon();
 	}
 	if (drm->tty_fd >= 0 && drm->tty_fd != STDIN_FILENO) {
 		close(drm->tty_fd);
 		drm->tty_fd = -1;
-	}
-	if (drm->drm_master && drm->card_fd >= 0) {
-		drmDropMaster(drm->card_fd);
-		drm->drm_master = false;
 	}
 	drm->display_ready = false;
 }
@@ -1472,6 +1707,8 @@ static bool read_fb_info_fd(int fd, bool use_bus, uint32_t unit, struct xnu_fb_i
 	return ioctl(fd, XNU_FB_GET_INFO, out) == 0;
 }
 
+static void notify_bus_flip_done(struct xnud_drm *drm, uint32_t unit);
+
 static bool present_output_dmabuf(struct xnud_drm *drm, struct drm_output *o,
 				  uint64_t now, bool force_modeset)
 {
@@ -1479,22 +1716,104 @@ static bool present_output_dmabuf(struct xnud_drm *drm, struct drm_output *o,
 		return false;
 	if (!force_modeset && o->flip_pending)
 		return false;
-	struct dmabuf_entry *e = find_dmabuf_by_surface(drm, o->want_surf_id);
-	if (!e) {
+	struct dmabuf_entry *latest = find_dmabuf_by_surface(drm, o->want_surf_id);
+	if (!latest) {
 		o->need_dmabuf_present = false;
+		o->dmabuf_wait_since_ms = 0;
+		notify_bus_flip_done(drm, o->unit);
 		return false;
+	}
+	struct dmabuf_entry *exact = (o->want_write_seq > 0)
+		? find_dmabuf_by_surface_seq(drm, o->want_surf_id, o->want_write_seq)
+		: NULL;
+	uint64_t max_w = dmabuf_max_write_seq(drm, o->want_surf_id);
+	uint64_t max_wait_ms = 3ULL * (o->frame_interval_ms ? o->frame_interval_ms : 16ULL);
+	if (o->want_write_seq > 0 && max_w > o->want_write_seq && exact != NULL) {
+		drm->dmabuf_seq_regressions++;
+		xnud_log("drm", "present seq regression surf=0x%x want W=%llu max ready W=%llu (matched exact)",
+			 o->want_surf_id, (unsigned long long)o->want_write_seq,
+			 (unsigned long long)max_w);
+	}
+	enum xnud_present_action act = xnud_present_decide(
+		o->want_write_seq, force_modeset, exact != NULL, latest != NULL,
+		max_w, o->dmabuf_wait_since_ms, now, max_wait_ms);
+	if (act == XNUD_PRES_WAIT) {
+		if (o->dmabuf_wait_since_ms == 0)
+			o->dmabuf_wait_since_ms = now;
+		return false;
+	}
+	if (act == XNUD_PRES_REGRESSION) {
+		drm->dmabuf_seq_regressions++;
+		xnud_log("drm", "present seq regression surf=0x%x want W=%llu < ready W=%llu; dropping swap",
+			 o->want_surf_id, (unsigned long long)o->want_write_seq,
+			 (unsigned long long)max_w);
+		o->need_dmabuf_present = false;
+		o->dmabuf_wait_since_ms = 0;
+		dmabuf_release_superseded(drm, o->want_surf_id);
+		notify_bus_flip_done(drm, o->unit);
+		return false;
+	}
+	if (act == XNUD_PRES_UNMATCHED_DROP) {
+		drm->dmabuf_unmatched_takes++;
+		xnud_log("drm", "present W=%llu for surf=0x%x never arrived (max ready W=%llu, waited %llums)",
+			 (unsigned long long)o->want_write_seq, o->want_surf_id,
+			 (unsigned long long)max_w,
+			 (unsigned long long)(now - o->dmabuf_wait_since_ms));
+		o->need_dmabuf_present = false;
+		o->dmabuf_wait_since_ms = 0;
+		dmabuf_release_superseded(drm, o->want_surf_id);
+		notify_bus_flip_done(drm, o->unit);
+		return false;
+	}
+	struct dmabuf_entry *e = (o->want_write_seq > 0 && exact) ? exact : latest;
+	bool do_modeset = force_modeset || !o->modeset_done;
+	if (e->fence_fd >= 0) {
+		bool use_kernel_fence = drm->use_atomic && o->props.valid &&
+					o->props.plane_in_fence_fd && !do_modeset;
+		if (do_modeset) {
+			struct pollfd pfd = { .fd = e->fence_fd, .events = POLLIN };
+			(void)poll(&pfd, 1, 500);
+			dmabuf_close_fence(drm, e);
+		} else if (!use_kernel_fence) {
+			struct pollfd pfd = { .fd = e->fence_fd, .events = POLLIN };
+			if (poll(&pfd, 1, 0) > 0) {
+				dmabuf_close_fence(drm, e);
+			} else {
+				if (o->wait_fence_fd != e->fence_fd) {
+					if (o->wait_fence_fd >= 0 && drm->epfd >= 0)
+						xnud_ep_del(drm->epfd, o->wait_fence_fd);
+					o->wait_fence_fd = e->fence_fd;
+					if (drm->epfd >= 0)
+						(void)xnud_ep_add(drm->epfd, e->fence_fd, EPOLLIN, XNUD_EP_FENCE);
+				}
+				return false;
+			}
+		}
 	}
 	/* Flush display/FBC/PSR cache on drivers (notably Intel Gen9/9.5 i915) when
 	 * re-presenting the same FB ID without an intervening flip. */
 	if (e->fb_id == o->active_fb_id && drm->card_fd >= 0)
 		(void)drmModeDirtyFB(drm->card_fd, e->fb_id, NULL, 0);
-	int rc = commit_output_fb(drm, o, e->fb_id, e->width, e->height, e->surface_id, force_modeset);
+	int pass_fence = (!do_modeset && drm->use_atomic && o->props.valid && o->props.plane_in_fence_fd)
+			 ? e->fence_fd : -1;
+	int rc = commit_output_fb(drm, o, e->fb_id, e->width, e->height, e->surface_id,
+				  force_modeset, pass_fence);
+	if (rc == -EINVAL && pass_fence >= 0) {
+		xnud_log("drm", "%s: kernel rejected IN_FENCE_FD; switching to epoll fence wait",
+			 o->conn_name);
+		o->props.plane_in_fence_fd = 0;
+		return present_output_dmabuf(drm, o, now, force_modeset);
+	}
 	if (rc == 0) {
+		if (pass_fence >= 0)
+			dmabuf_close_fence(drm, e);
 		drm->dmabuf_flips++;
 		o->last_present_ms = now;
 		o->need_dmabuf_present = false;
+		o->dmabuf_wait_since_ms = 0;
 		o->need_shm_present = false;
 		o->pipe_driven = true;
+		dmabuf_release_superseded(drm, e->surface_id);
 		if (o->use_dev && o->fb_fd >= 0) {
 			struct xnu_fb_info cur;
 			if (read_fb_info_fd(o->fb_fd, o->use_bus, o->unit, &cur)) {
@@ -1506,8 +1825,14 @@ static bool present_output_dmabuf(struct xnud_drm *drm, struct drm_output *o,
 	}
 	if (rc == -EBUSY)
 		return false;
-	/* Unexpected commit failure on this DMA-BUF; clear pending flag. */
+	/* Unexpected commit failure on this DMA-BUF; clear pending flag and wake guest. */
+	xnud_log("drm", "%s: DMA-BUF commit failed (surf=0x%x W=%llu fb=%u): %s",
+		 o->conn_name, e->surface_id, (unsigned long long)o->want_write_seq,
+		 e->fb_id, strerror(-rc));
 	o->need_dmabuf_present = false;
+	o->dmabuf_wait_since_ms = 0;
+	dmabuf_release_superseded(drm, e->surface_id);
+	notify_bus_flip_done(drm, o->unit);
 	return false;
 }
 
@@ -1547,7 +1872,7 @@ static bool present_output_shm(struct xnud_drm *drm, struct drm_output *o,
 		blit_to_drm(o->fb_map, o->fb_info.width, o->fb_info.height,
 			    o->fb_info.stride, o->bufs[idx].map,
 			    o->dw, o->dh, o->bufs[idx].pitch);
-		int rc = commit_output_fb(drm, o, o->bufs[idx].fb_id, o->dw, o->dh, 0, force_modeset);
+		int rc = commit_output_fb(drm, o, o->bufs[idx].fb_id, o->dw, o->dh, 0, force_modeset, -1);
 		if (rc == 0) {
 			o->back ^= 1;
 			drm->shm_blits++;
@@ -1575,11 +1900,17 @@ static void on_page_flip(int fd, unsigned int frame, unsigned int sec,
 	struct drm_output *o = data;
 	if (!o)
 		return;
+	uint32_t old_fb = o->active_fb_id;
 	o->flip_pending = false;
 	o->active_fb_id = o->pending_fb_id;
 	o->pending_fb_id = 0;
 	o->active_dmabuf_surf_id = o->pending_dmabuf_surf_id;
 	o->pending_dmabuf_surf_id = 0;
+	if (old_fb && old_fb != o->active_fb_id) {
+		struct dmabuf_entry *oe = find_dmabuf_by_fb(o->drm, old_fb);
+		if (oe)
+			dmabuf_release_to_server(o->drm, oe);
+	}
 	notify_bus_flip_done(o->drm, o->unit);
 }
 
@@ -1798,6 +2129,8 @@ static void close_dmabuf_conn(struct xnud_drm *drm, int fd)
 		struct dmabuf_entry *e = &drm->dmabufs[i];
 		if (e->used && !e->zombie && e->owner_fd == fd) {
 			notify_bus_dmabuf(drm, e->surface_id, false, 0, 0);
+			dmabuf_close_fence(drm, e);
+			e->server_busy = false;
 			e->zombie = true;
 			e->surface_id = 0;
 			e->owner_fd = -1;
@@ -1813,18 +2146,22 @@ static int handle_dmabuf_register(struct xnud_drm *drm, int conn_fd,
 		return -EBADF;
 	if (!drm->has_prime || drm->card_fd < 0 || !drm->drm_master || drm->suspended)
 		return -EAGAIN;
+	if (drm->dmabuf_disabled)
+		return -ENOTSUP;
 	if (!msg->surface_id || msg->width < 16 || msg->height < 16 ||
 	    msg->stride < msg->width * 4U || msg->offset > UINT32_MAX ||
 	    msg->alloc_size < (uint64_t)msg->stride * msg->height)
 		return -EINVAL;
 
-	/* Retire previous registrations for surface_id, keeping 1 sibling when PINGPONG is set. */
+	/* Retire previous registrations for surface_id, keeping up to 2 siblings (3-BO ring) when PINGPONG is set. */
 	bool pingpong = (msg->flags & XM2V_DMABUF_FLAG_PINGPONG) != 0;
 	if (!pingpong) {
 		bool retired = false;
 		for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
 			struct dmabuf_entry *e = &drm->dmabufs[i];
 			if (e->used && !e->zombie && e->surface_id == msg->surface_id) {
+				dmabuf_close_fence(drm, e);
+				e->server_busy = false;
 				e->zombie = true;
 				e->surface_id = 0;
 				retired = true;
@@ -1843,6 +2180,8 @@ static int handle_dmabuf_register(struct xnud_drm *drm, int conn_fd,
 			if (e->generation == msg->generation ||
 			    e->width != msg->width || e->height != msg->height ||
 			    e->drm_format != msg->drm_format) {
+				dmabuf_close_fence(drm, e);
+				e->server_busy = false;
 				e->zombie = true;
 				e->surface_id = 0;
 				continue;
@@ -1851,7 +2190,9 @@ static int handle_dmabuf_register(struct xnud_drm *drm, int conn_fd,
 			if (!oldest || e->ready_seq < oldest->ready_seq)
 				oldest = e;
 		}
-		if (kept >= 2 && oldest) {
+		if (kept >= 3 && oldest) {
+			dmabuf_close_fence(drm, oldest);
+			oldest->server_busy = false;
 			oldest->zombie = true;
 			oldest->surface_id = 0;
 		}
@@ -1859,8 +2200,11 @@ static int handle_dmabuf_register(struct xnud_drm *drm, int conn_fd,
 	}
 
 	uint32_t handle = 0;
-	if (drmPrimeFDToHandle(drm->card_fd, dma_fd, &handle) < 0)
-		return -errno;
+	if (drmPrimeFDToHandle(drm->card_fd, dma_fd, &handle) < 0) {
+		int e = errno;
+		note_dmabuf_import_fail(drm);
+		return -e;
+	}
 
 	uint32_t fb_id = 0;
 	uint32_t handles[4] = { handle, 0, 0, 0 };
@@ -1883,6 +2227,7 @@ static int handle_dmabuf_register(struct xnud_drm *drm, int conn_fd,
 		int e = errno;
 		struct drm_gem_close creq = { .handle = handle };
 		(void)drmIoctl(drm->card_fd, DRM_IOCTL_GEM_CLOSE, &creq);
+		note_dmabuf_import_fail(drm);
 		return -e;
 	}
 
@@ -1905,6 +2250,7 @@ static int handle_dmabuf_register(struct xnud_drm *drm, int conn_fd,
 		drmModeRmFB(drm->card_fd, fb_id);
 		struct drm_gem_close creq = { .handle = handle };
 		(void)drmIoctl(drm->card_fd, DRM_IOCTL_GEM_CLOSE, &creq);
+		note_dmabuf_import_fail(drm);
 		return -ENOTSUP;
 	}
 
@@ -1938,7 +2284,11 @@ static int handle_dmabuf_register(struct xnud_drm *drm, int conn_fd,
 	slot->gem_handle = handle;
 	slot->fb_id = fb_id;
 	slot->ready_seq = 0; /* becomes ready on XM2V_DMABUF_OP_PRESENT (or fallback by generation) */
+	slot->write_seq = 0;
+	slot->fence_fd = -1;
+	slot->server_busy = false;
 
+	drm->dmabuf_consec_fails = 0;
 	notify_bus_dmabuf(drm, msg->surface_id, true, msg->width, msg->height);
 	xnud_log("drm", "DMA-BUF imported surf=0x%x gen=%u (%ux%u stride=%u fmt=0x%08x -> fb=%u handle=%u%s)",
 		 msg->surface_id, msg->generation, msg->width, msg->height, msg->stride,
@@ -2028,6 +2378,7 @@ void xnud_drm_on_dmabuf_conn(struct xnud_drm *drm, int fd, uint32_t events)
 			.active_gen = 0,
 			.pending_gen = 0,
 		};
+		bool send_reply = true;
 		if ((size_t)r == sizeof(msg) &&
 		    msg.magic == XM2V_DMABUF_MAGIC &&
 		    msg.version == XM2V_DMABUF_VERSION) {
@@ -2045,6 +2396,8 @@ void xnud_drm_on_dmabuf_conn(struct xnud_drm *drm, int fd, uint32_t events)
 						continue;
 					if (msg.generation != 0 && e->generation != msg.generation)
 						continue;
+					dmabuf_close_fence(drm, e);
+					e->server_busy = false;
 					e->zombie = true;
 					e->surface_id = 0;
 				}
@@ -2052,22 +2405,21 @@ void xnud_drm_on_dmabuf_conn(struct xnud_drm *drm, int fd, uint32_t events)
 					notify_bus_dmabuf(drm, msg.surface_id, false, 0, 0);
 				reap_zombie_dmabufs(drm);
 				rep.status = 0;
-			} else if (msg.op == XM2V_DMABUF_OP_ACQUIRE) {
-				if (!drm->has_prime || drm->card_fd < 0 ||
-				    !drm->drm_master || drm->suspended || !drm->display_ready) {
-					rep.status = -EAGAIN;
-				} else {
-					dmabuf_busy_gens(drm, msg.surface_id,
-							 &rep.active_gen, &rep.pending_gen);
-					rep.status = 0;
-				}
 			} else if (msg.op == XM2V_DMABUF_OP_PRESENT) {
+				send_reply = false;
 				struct dmabuf_entry *e = find_dmabuf_by_surface_gen(
 					drm, msg.surface_id, msg.generation);
 				if (e) {
+					dmabuf_close_fence(drm, e);
+					if ((msg.flags & XM2V_DMABUF_FLAG_HAS_FENCE) && got_fd >= 0) {
+						e->fence_fd = got_fd;
+						got_fd = -1;
+					}
 					e->ready_seq = ++drm->dmabuf_ready_clock;
-					dmabuf_busy_gens(drm, msg.surface_id,
-							 &rep.active_gen, &rep.pending_gen);
+					e->write_seq = msg.write_seq;
+					e->server_busy = true;
+					/* Release any superseded non-active/non-pending/non-wanted BOs for this surface. */
+					dmabuf_release_superseded(drm, e->surface_id);
 					rep.status = 0;
 				} else {
 					rep.status = -ENOENT;
@@ -2079,7 +2431,42 @@ void xnud_drm_on_dmabuf_conn(struct xnud_drm *drm, int fd, uint32_t events)
 		if (got_fd >= 0)
 			close(got_fd);
 
-		(void)send(fd, &rep, sizeof(rep), MSG_NOSIGNAL);
+		if (send_reply)
+			(void)send(fd, &rep, sizeof(rep), MSG_NOSIGNAL);
+
+		if (msg.op == XM2V_DMABUF_OP_PRESENT && rep.status == 0 && !drm->suspended) {
+			uint64_t now = xnud_now_ms();
+			for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
+				struct drm_output *o = &drm->outputs[u];
+				if (!o->connected || !o->need_dmabuf_present ||
+				    o->want_surf_id != msg.surface_id)
+					continue;
+				if (!o->flip_pending)
+					(void)present_output_dmabuf(drm, o, now, !o->modeset_done);
+			}
+		}
+	}
+}
+
+void xnud_drm_on_fence_fd(struct xnud_drm *drm, int fd)
+{
+	if (!drm || fd < 0)
+		return;
+	if (drm->epfd >= 0)
+		xnud_ep_del(drm->epfd, fd);
+	for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
+		if (drm->dmabufs[i].used && drm->dmabufs[i].fence_fd == fd)
+			drm->dmabufs[i].fence_fd = -1;
+	}
+	close(fd);
+	uint64_t now = xnud_now_ms();
+	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
+		struct drm_output *o = &drm->outputs[u];
+		if (o->wait_fence_fd == fd) {
+			o->wait_fence_fd = -1;
+			if (o->connected && !drm->suspended && !o->flip_pending && o->need_dmabuf_present)
+				(void)present_output_dmabuf(drm, o, now, !o->modeset_done);
+		}
 	}
 }
 
@@ -2104,12 +2491,22 @@ void xnud_drm_on_bus_event(struct xnud_drm *drm)
 		struct drm_output *o = &drm->outputs[u];
 		if (!o->connected)
 			continue;
+		uint32_t prev_surf = o->want_surf_id;
+		bool same_wait = o->need_dmabuf_present &&
+				 o->want_surf_id == pres.surf_id[u] &&
+				 o->want_write_seq == pres.seq[u] &&
+				 o->dmabuf_wait_since_ms != 0;
 		o->want_surf_id = pres.surf_id[u];
 		o->want_surf_w = pres.width[u];
 		o->want_surf_h = pres.height[u];
+		o->want_write_seq = pres.seq[u];
 		o->need_dmabuf_present = true;
+		if (!same_wait)
+			o->dmabuf_wait_since_ms = now;
 		o->need_shm_present = false;
 		o->pipe_driven = true;
+		if (prev_surf)
+			dmabuf_release_superseded(drm, prev_surf);
 		if (!drm->suspended && !o->flip_pending)
 			(void)present_output_dmabuf(drm, o, now, !o->modeset_done);
 	}
@@ -2143,6 +2540,7 @@ struct xnud_drm *xnud_drm_create(int epfd, const struct xnud_config *cfg,
 		drm->outputs[u].drm = drm;
 		drm->outputs[u].unit = u;
 		drm->outputs[u].fb_fd = -1;
+		drm->outputs[u].wait_fence_fd = -1;
 		drm->outputs[u].active_cursor_idx = -1;
 		drm->outputs[u].can_flip = true;
 		drm->outputs[u].frame_interval_ms = 16ULL;
@@ -2152,6 +2550,7 @@ struct xnud_drm *xnud_drm_create(int epfd, const struct xnud_config *cfg,
 	for (int i = 0; i < XNUD_DMABUF_MAX; i++) {
 		drm->dmabufs[i].owner_fd = -1;
 		drm->dmabufs[i].dmabuf_fd = -1;
+		drm->dmabufs[i].fence_fd = -1;
 	}
 
 	/* Retry up to 3s for DP link retraining after rapid service restarts. */
@@ -2257,6 +2656,19 @@ bool xnud_drm_needs_secondary_poll(const struct xnud_drm *drm)
 	for (uint32_t u = 1; u < FKI_BUS_UAPI_DISPLAYS; u++) {
 		const struct drm_output *o = &drm->outputs[u];
 		if (o->connected && !o->fb_map && o->active_dmabuf_surf_id == 0)
+			return true;
+	}
+	return false;
+}
+
+bool xnud_drm_has_waiting_present(const struct xnud_drm *drm)
+{
+	if (!drm || drm->suspended)
+		return false;
+	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
+		const struct drm_output *o = &drm->outputs[u];
+		if (o->connected && o->need_dmabuf_present && !o->flip_pending &&
+		    o->want_write_seq > 0)
 			return true;
 	}
 	return false;
@@ -2458,7 +2870,11 @@ bool xnud_drm_on_tick(struct xnud_drm *drm, uint64_t now)
 		try_open_secondary_fb(drm, u);
 	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
 		struct drm_output *o = &drm->outputs[u];
-		if (!o->connected || !o->fb_map)
+		if (!o->connected)
+			continue;
+		if (o->need_dmabuf_present && !o->flip_pending)
+			(void)present_output_dmabuf(drm, o, now, false);
+		if (!o->fb_map)
 			continue;
 		if (!o->pipe_driven && now - o->last_present_ms >= o->frame_interval_ms)
 			o->need_shm_present = true;
@@ -2549,7 +2965,7 @@ void xnud_drm_on_uevent(struct xnud_drm *drm, const struct xnud_uevent *ev)
 			(void)present_output_shm(drm, o, now, true);
 		else if (!o->modeset_done) {
 			memset(o->bufs[0].map, 0, o->bufs[0].size);
-			(void)commit_output_fb(drm, o, o->bufs[0].fb_id, o->dw, o->dh, 0, true);
+			(void)commit_output_fb(drm, o, o->bufs[0].fb_id, o->dw, o->dh, 0, true, -1);
 		}
 		if (u > 0)
 			try_open_secondary_fb(drm, u);
@@ -2559,8 +2975,10 @@ void xnud_drm_on_uevent(struct xnud_drm *drm, const struct xnud_uevent *ev)
 		xnud_input_set_screen_size(drm->input, drm->outputs[0].dw, drm->outputs[0].dh);
 		xnud_input_set_multi_display(drm->input, drm->connected_count > 1);
 	}
-	if (any_changed)
+	if (any_changed) {
+		xnud_drm_dmabuf_reset(&drm->dmabuf_consec_fails, &drm->dmabuf_disabled);
 		xnud_drm_push_displays(drm);
+	}
 }
 
 void xnud_drm_suspend(struct xnud_drm *drm)
@@ -2602,11 +3020,15 @@ bool xnud_drm_resume(struct xnud_drm *drm)
 		return false;
 	}
 	drm->suspended = false;
+	xnud_drm_dmabuf_reset(&drm->dmabuf_consec_fails, &drm->dmabuf_disabled);
 	xnud_drm_push_displays(drm);
 	uint64_t now = xnud_now_ms();
 	for (uint32_t u = 0; u < FKI_BUS_UAPI_DISPLAYS; u++) {
 		drm->outputs[u].need_shm_present = false;
 		drm->outputs[u].need_dmabuf_present = false;
+		drm->outputs[u].want_surf_id = 0;
+		drm->outputs[u].want_write_seq = 0;
+		drm->outputs[u].dmabuf_wait_since_ms = 0;
 		drm->outputs[u].last_cursor_img_seq = 0;
 		drm->outputs[u].last_cursor_pos_seq = 0;
 		drm->outputs[u].cursor_shown = false;
@@ -2743,13 +3165,15 @@ void xnud_drm_format_status(const struct xnud_drm *drm, char *buf, size_t cap)
 			live_dmabufs++;
 	}
 	size_t off = (size_t)snprintf(buf, cap,
-		"%s atomic=%d prime=%d dmabuf=%d(fbs=%u,flips=%llu,shm_blits=%llu) outputs=%u [",
+		"%s atomic=%d prime=%d dmabuf=%d(fbs=%u,flips=%llu,unmatched=%llu,seq_reg=%llu,shm_blits=%llu) outputs=%u [",
 		drm->card_path,
 		drm->use_atomic ? 1 : 0,
 		drm->has_prime ? 1 : 0,
-		(drm->dmabuf_listen_fd >= 0 && drm->has_prime) ? 1 : 0,
+		(drm->dmabuf_listen_fd >= 0 && drm->has_prime && !drm->dmabuf_disabled) ? 1 : 0,
 		live_dmabufs,
 		(unsigned long long)drm->dmabuf_flips,
+		(unsigned long long)drm->dmabuf_unmatched_takes,
+		(unsigned long long)drm->dmabuf_seq_regressions,
 		(unsigned long long)drm->shm_blits,
 		drm->connected_count);
 	bool first = true;

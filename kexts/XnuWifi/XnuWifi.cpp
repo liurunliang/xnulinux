@@ -186,9 +186,17 @@ struct apple80211_version_data {
 
 struct apple80211_capability_data {
     uint32_t version;
+#ifdef XNU_MACOS15
+    uint8_t  capabilities[20];
+#else
     uint8_t  capabilities[24];
+#endif
 };
+#ifdef XNU_MACOS15
+static_assert(sizeof(apple80211_capability_data) == 0x18, "capability_data must be 24 bytes on macOS 15");
+#else
 static_assert(sizeof(apple80211_capability_data) == 0x1c, "capability_data must be 28 bytes");
+#endif
 
 struct apple80211_power_data {
     uint32_t version;
@@ -536,6 +544,140 @@ static_assert(sizeof(IO80211Controller) == 0x128, "IO80211Controller size mismat
 
 #define OK1(n) IOReturn __pv_##n(void *) override { return kIOReturnSuccess; }
 
+#ifdef XNU_MACOS15
+// Exact 657-slot (0..656), 0x130-byte IO80211InfraProtocol base stub (macOS 15 Sequoia).
+class IO80211InfraProtocol : public IO80211InfraInterface {
+    OSDeclareAbstractStructors(IO80211InfraProtocol)
+protected:
+    uint8_t fInfraPad[0x130 - sizeof(IOService)];
+public:
+    // Slots 268..269 inherited from IO80211SkywalkInterface (enable / disable).
+    // Slots 270..374 (105 slots)
+    PAD10(i, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279)
+    PAD10(i, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289)
+    PAD10(i, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299)
+    PAD10(i, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309)
+    PAD10(i, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319)
+    PAD10(i, 320, 321, 322, 323, 324, 325, 326, 327, 328, 329)
+    PAD10(i, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339)
+    PAD10(i, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349)
+    PAD10(i, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359)
+    PAD10(i, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369)
+    PAD5(i, 370, 371, 372, 373, 374)
+    // Slot 375
+    virtual IO80211Controller *getController();
+    // Slots 376..409 (34 slots)
+    PAD10(i, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385)
+    PAD10(i, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395)
+    PAD10(i, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405)
+    PAD4(i, 406, 407, 408, 409)
+    // Slot 410
+    virtual int isCommandProhibited(int cmd);
+    // Slots 411..416 (6 slots)
+    PAD5(i, 411, 412, 413, 414, 415)
+    PAD1(i, 416)
+    // Slot 417 (pure virtual in IO80211InfraProtocol on macOS 15)
+    virtual IOReturn setMacAddress(void *mloAddrs);
+    // Slot 418
+    PAD1(i, 418)
+    // Slot 419
+    virtual CCLogStream *getLogger() const;
+    // Slots 420..424 (5 slots)
+    PAD5(i, 420, 421, 422, 423, 424)
+    // Slots 425..426
+    virtual uint32_t getTxQueueDepth();
+    virtual uint32_t getRxQueueCapacity();
+    // Slots 427..430 (4 slots)
+    PAD4(i, 427, 428, 429, 430)
+    // Slots 431..439
+    virtual uint32_t getTxHeadroom();
+    virtual IOSkywalkRxCompletionQueue *getRxCompQueue();
+    virtual IOSkywalkTxCompletionQueue *getTxCompQueue();
+    virtual IOSkywalkTxSubmissionQueue *getTxSubQueue(uint32_t ac);
+    virtual IOSkywalkPacketBufferPool *getTxPacketPool();
+    virtual IOSkywalkPacketBufferPool *getRxPacketPool();
+    virtual IOReturn enableDatapath();
+    virtual IOReturn disableDatapath();
+    virtual uint32_t getNumTxQueues();
+    // Slots 440..466 (27 slots)
+    PAD10(i, 440, 441, 442, 443, 444, 445, 446, 447, 448, 449)
+    PAD10(i, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459)
+    PAD5(i, 460, 461, 462, 463, 464)
+    PAD2(i, 465, 466)
+
+    // Pure virtual protocol slots 467..656 (190 slots)
+    virtual IOReturn getCHANNEL(apple80211_channel_data *data);             // 467
+    virtual IOReturn getPOWERSAVE(apple80211_powersave_data *data);         // 468
+    virtual IOReturn getTXPOWER(apple80211_txpower_data *data);             // 469
+    virtual IOReturn getRATE(apple80211_rate_data *data);                   // 470
+    virtual IOReturn getOP_MODE(apple80211_opmode_data *data);              // 471
+    virtual IOReturn getRSSI(apple80211_rssi_data *data);                   // 472
+    virtual IOReturn getSUPPORTED_CHANNELS(apple80211_sup_channel_data *d); // 473
+    PV1(474)
+    virtual IOReturn getMCS(apple80211_mcs_data *data);                     // 475
+    PV8(476, 477, 478, 479, 480, 481, 482, 483)
+    PV1(484)
+    virtual IOReturn getCOUNTRY_CHANNELS(apple80211_sup_channel_data *d);   // 485
+    PV5(486, 487, 488, 489, 490)
+    PV1(491)
+    virtual IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *d); // 492
+    PV10(493, 494, 495, 496, 497, 498, 499, 500, 501, 502)
+    PV1(503)
+    virtual IOReturn getBEACON_INFO(apple80211_beacon_info_t *data);        // 504
+    PV1(505)
+    virtual IOReturn getNSS(apple80211_nss_data *data);                     // 506
+    virtual IOReturn getHW_ADDR(apple80211_hw_mac_address *data);           // 507
+    PV10(508, 509, 510, 511, 512, 513, 514, 515, 516, 517)
+    PV2(518, 519)
+    PV1(520)
+    virtual IOReturn getWCL_LOW_LATENCY_INFO(void *data);                   // 521
+    virtual IOReturn getWCL_BSS_INFO(apple80211_beacon_msg *data);          // 522
+    virtual IOReturn getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters *data); // 523
+    PV2(524, 525)
+    virtual IOReturn getWCL_CHANNELS_INFO(apple80211ChannelInfo *data);     // 526
+    PV2(527, 528)
+    PV1(529)
+    virtual IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *data); // 530
+    PV5(531, 532, 533, 534, 535)
+    PV2(536, 537)
+    virtual IOReturn setCIPHER_KEY(apple80211_key *data);                   // 538
+    PV1(539)
+    PV1(540) // setPOWERSAVE
+    PV5(541, 542, 543, 544, 545)
+    PV1(546)
+    PV1(547) // setCLEAR_PMKSA_CACHE
+    PV10(548, 549, 550, 551, 552, 553, 554, 555, 556, 557)
+    PV10(558, 559, 560, 561, 562, 563, 564, 565, 566, 567)
+    PV10(568, 569, 570, 571, 572, 573, 574, 575, 576, 577)
+    PV5(578, 579, 580, 581, 582)
+    virtual IOReturn setWCL_LEAVE_NETWORK(void *data);                      // 583
+    PV2(584, 585)
+    PV2(586, 587) // setWCL_LEGACY_ROAM_PROFILE_CONFIG, setWCL_ROAM_PROFILE_CONFIG
+    PV1(588)
+    virtual IOReturn setWCL_SCAN_ABORT(void *data);                         // 589
+    PV2(590, 591) // setWCL_REAL_TIME_MODE, setWCL_ARP_MODE
+    virtual IOReturn setWCL_JOIN_ABORT(void *data);                         // 592
+    PV1(593) // setWCL_TRIGGER_CC
+    virtual IOReturn setWCL_SCAN_REQ(void *data);                           // 594
+    virtual IOReturn setWCL_ASSOCIATE(void *data);                          // 595
+    PV1(596) // setWCL_QOS_PARAMS
+    virtual IOReturn setWCL_LINK_UP_DONE(void *data);                       // 597
+    PV1(598) // setWCL_SET_SCAN_HOME_AWAY_TIME
+    PV10(599, 600, 601, 602, 603, 604, 605, 606, 607, 608)
+    PV5(609, 610, 611, 612, 613)
+    PV2(614, 615)
+    PV1(616) // setINTERFACE_SETTING
+    PV2(617, 618)
+    PV1(619) // setIPV4_PARAMS
+    PV10(620, 621, 622, 623, 624, 625, 626, 627, 628, 629)
+    PV1(630)
+    PV1(631) // setIPV6_PARAMS
+    PV1(632) // setINFRA_ENUMERATED
+    PV10(633, 634, 635, 636, 637, 638, 639, 640, 641, 642)
+    PV10(643, 644, 645, 646, 647, 648, 649, 650, 651, 652)
+    PV4(653, 654, 655, 656)
+};
+#else
 // Exact 670-slot (0..669), 0x130-byte IO80211InfraProtocol base stub.
 class IO80211InfraProtocol : public IO80211InfraInterface {
     OSDeclareAbstractStructors(IO80211InfraProtocol)
@@ -667,6 +809,7 @@ public:
     PV8(661, 662, 663, 664, 665, 666, 667, 668)
     PV1(669)
 };
+#endif
 static_assert(sizeof(IO80211InfraProtocol) == 0x130, "IO80211InfraProtocol size mismatch");
 
 // ============================================================================
@@ -1017,6 +1160,7 @@ class XnuWifiController : public IO80211Controller {
     void postLqmUpdate(int16_t rssi);
     void postJoinSuccessEvents(const uint8_t bssid[6], uint8_t secFlags);
     void postJoinFailEvents(const uint8_t bssid[6]);
+    void postLinkDownEvent(IO80211SkywalkInterface *iface, const uint8_t bssid[6], uint32_t reason);
 
 public:
     bool init(OSDictionary *dict = nullptr) override;
@@ -1089,6 +1233,94 @@ public:
     IOReturn disableDatapath() override;
     uint32_t getNumTxQueues() override { return 1; }
 
+#ifdef XNU_MACOS15
+    // Implemented IO80211InfraProtocol slots (macOS 15 Sequoia, 657-slot layout)
+    IOReturn setMacAddress(void *mloAddrs) override { return kIOReturnSuccess; }
+    IOReturn getCHANNEL(apple80211_channel_data *data) override;
+    IOReturn getPOWERSAVE(apple80211_powersave_data *data) override;
+    IOReturn getTXPOWER(apple80211_txpower_data *data) override;
+    IOReturn getRATE(apple80211_rate_data *data) override;
+    IOReturn getOP_MODE(apple80211_opmode_data *data) override;
+    IOReturn getRSSI(apple80211_rssi_data *data) override;
+    IOReturn getSUPPORTED_CHANNELS(apple80211_sup_channel_data *data) override;
+    UNSUP1(474)
+    IOReturn getMCS(apple80211_mcs_data *data) override;
+    UNSUP8(476, 477, 478, 479, 480, 481, 482, 483)
+    UNSUP1(484)
+    IOReturn getCOUNTRY_CHANNELS(apple80211_sup_channel_data *data) override;
+    UNSUP5(486, 487, 488, 489, 490)
+    UNSUP1(491)
+    IOReturn getHW_SUPPORTED_CHANNELS(apple80211_sup_channel_data *data) override;
+    UNSUP10(493, 494, 495, 496, 497, 498, 499, 500, 501, 502)
+    UNSUP1(503)
+    IOReturn getBEACON_INFO(apple80211_beacon_info_t *data) override;
+    UNSUP1(505)
+    IOReturn getNSS(apple80211_nss_data *data) override;
+    IOReturn getHW_ADDR(apple80211_hw_mac_address *data) override;
+    UNSUP10(508, 509, 510, 511, 512, 513, 514, 515, 516, 517)
+    UNSUP2(518, 519)
+    UNSUP1(520)
+    IOReturn getWCL_LOW_LATENCY_INFO(void *data) override { if (data) bzero(data, 4); return kIOReturnSuccess; }
+    IOReturn getWCL_BSS_INFO(apple80211_beacon_msg *data) override;
+    IOReturn getWCL_TRAFFIC_COUNTERS(apple80211_wcl_traffic_counters *data) override;
+    UNSUP2(524, 525)
+    IOReturn getWCL_CHANNELS_INFO(apple80211ChannelInfo *data) override;
+    UNSUP2(527, 528)
+    UNSUP1(529)
+    IOReturn getWCL_EXTENDED_BSS_INFO(apple80211_extended_bss_info *data) override;
+    UNSUP5(531, 532, 533, 534, 535)
+    UNSUP2(536, 537)
+    IOReturn setCIPHER_KEY(apple80211_key *data) override;
+    UNSUP1(539)
+    OK1(540) // setPOWERSAVE
+    UNSUP5(541, 542, 543, 544, 545)
+    UNSUP1(546)
+    OK1(547) // setCLEAR_PMKSA_CACHE
+    UNSUP2(548, 549)
+    OK1(550) // setOFFLOAD_ARP
+    UNSUP5(551, 552, 553, 554, 555)
+    UNSUP2(556, 557)
+    UNSUP10(558, 559, 560, 561, 562, 563, 564, 565, 566, 567)
+    UNSUP5(568, 569, 570, 571, 572)
+    UNSUP1(573)
+    OK1(574) // setBSS_BLACKLIST
+    UNSUP2(575, 576)
+    OK1(577) // setPM_MODE
+    UNSUP5(578, 579, 580, 581, 582)
+    IOReturn setWCL_LEAVE_NETWORK(void *data) override;
+    UNSUP1(584)
+    OK1(585) // setWCL_SET_ROAM_LOCK
+    OK1(586) // setWCL_LEGACY_ROAM_PROFILE_CONFIG
+    OK1(587) // setWCL_ROAM_PROFILE_CONFIG
+    UNSUP1(588)
+    IOReturn setWCL_SCAN_ABORT(void *data) override;
+    OK1(590) // setWCL_REAL_TIME_MODE
+    OK1(591) // setWCL_ARP_MODE
+    IOReturn setWCL_JOIN_ABORT(void *data) override;
+    OK1(593) // setWCL_TRIGGER_CC
+    IOReturn setWCL_SCAN_REQ(void *data) override;
+    IOReturn setWCL_ASSOCIATE(void *data) override;
+    OK1(596) // setWCL_QOS_PARAMS
+    IOReturn setWCL_LINK_UP_DONE(void *data) override;
+    OK1(598) // setWCL_SET_SCAN_HOME_AWAY_TIME
+    UNSUP10(599, 600, 601, 602, 603, 604, 605, 606, 607, 608)
+    UNSUP4(609, 610, 611, 612)
+    OK1(613) // setWCL_CONFIG_BG_PARAMS
+    UNSUP2(614, 615)
+    OK1(616) // setINTERFACE_SETTING
+    UNSUP2(617, 618)
+    OK1(619) // setIPV4_PARAMS
+    UNSUP5(620, 621, 622, 623, 624)
+    UNSUP2(625, 626)
+    OK1(627) // setWCL_UPDATE_FAST_LANE
+    UNSUP2(628, 629)
+    UNSUP1(630)
+    OK1(631) // setIPV6_PARAMS
+    OK1(632) // setINFRA_ENUMERATED
+    UNSUP10(633, 634, 635, 636, 637, 638, 639, 640, 641, 642)
+    UNSUP10(643, 644, 645, 646, 647, 648, 649, 650, 651, 652)
+    UNSUP4(653, 654, 655, 656)
+#else
     // Implemented IO80211InfraProtocol slots
     IOReturn setMacAddress(void *mloAddrs) override { return kIOReturnSuccess; }
     IOReturn getCHANNEL(apple80211_channel_data *data) override;
@@ -1180,6 +1412,7 @@ public:
     UNSUP10(651, 652, 653, 654, 655, 656, 657, 658, 659, 660)
     UNSUP8(661, 662, 663, 664, 665, 666, 667, 668)
     UNSUP1(669)
+#endif
 };
 
 OSDefineMetaClassAndStructors(XnuWifiNub, IOService)
@@ -1530,6 +1763,20 @@ void XnuWifiController::postJoinSuccessEvents(const uint8_t bssid[6], uint8_t se
     postLqmUpdate(curRssi);
 }
 
+void XnuWifiController::postLinkDownEvent(IO80211SkywalkInterface *iface,
+                                          const uint8_t bssid[6], uint32_t reason)
+{
+    if (!iface)
+        return;
+    apple80211_link_status_ind evLink;
+    bzero(&evLink, sizeof(evLink));
+    if (bssid)
+        memcpy(evLink.bssid, bssid, 6);
+    evLink.link_up = 0;
+    evLink.reason = reason;
+    postMessageGated(iface, kMsgWclLinkStatusInd, &evLink, sizeof(evLink), true);
+}
+
 void XnuWifiController::postJoinFailEvents(const uint8_t bssid[6])
 {
     if (!fInterface)
@@ -1543,12 +1790,7 @@ void XnuWifiController::postJoinFailEvents(const uint8_t bssid[6])
     evConn.results[0].reason = 1;
     postMessageGated(fInterface, kMsgWclConnectComplete, &evConn, sizeof(evConn), true);
 
-    apple80211_link_status_ind evLink;
-    bzero(&evLink, sizeof(evLink));
-    memcpy(evLink.bssid, bssid, 6);
-    evLink.link_up = 0;
-    evLink.reason = 1;
-    postMessageGated(fInterface, kMsgWclLinkStatusInd, &evLink, sizeof(evLink), true);
+    postLinkDownEvent(fInterface, bssid, 1);
 }
 
 void XnuWifiController::handleWireMsg(uint16_t type, const uint8_t *payload, uint16_t len)
@@ -1571,18 +1813,15 @@ void XnuWifiController::handleWireMsg(uint16_t type, const uint8_t *payload, uin
             fCountryCode[1] = rsp.cc[1];
             fCountryCode[2] = '\0';
         }
-        fAssociated = (rsp.connected != 0 && rsp.ssid_len > 0);
-        if (fAssociated) {
-            fCurSsidLen = rsp.ssid_len <= 32 ? rsp.ssid_len : 32;
-            memcpy(fCurSsid, rsp.ssid, fCurSsidLen);
-            memcpy(fCurBssid, rsp.bssid, 6);
-            fCurSecFlags = rsp.sec_flags;
-            fCurChannel = rsp.channel ? rsp.channel : 36;
-            fCurRssi = rsp.rssi ? rsp.rssi : -48;
-            fCurRateMbps = rsp.rate_mbps ? rsp.rate_mbps : 433;
-            fCurBeaconLen = buildBeaconMsg(&fCurBeacon, fCurSsid, fCurSsidLen,
-                                           fCurBssid, fCurChannel, fCurRssi, fCurSecFlags);
-        }
+        /* Always start in unassociated WCL S0(LINK_DOWN) at boot; airportd associates cleanly
+         * via setWCL_ASSOCIATE -> kWireJoinRsp (instant no-op join on already_conn hosts). */
+        fAssociated = false;
+        fJoinPending = false;
+        fCurSsidLen = 0;
+        fCurBeaconLen = 0;
+        fCurChannel = rsp.channel ? rsp.channel : 36;
+        fCurRssi = rsp.rssi ? rsp.rssi : -48;
+        fCurRateMbps = rsp.rate_mbps ? rsp.rate_mbps : 433;
         fInitReceived = true;
         IOLockUnlock(fStateLock);
         IOLog("XnuWifi: host init MAC=%02x:%02x:%02x:%02x:%02x:%02x power=%d cc=%s assoc=%d ch=%u\n",
@@ -1594,13 +1833,24 @@ void XnuWifiController::handleWireMsg(uint16_t type, const uint8_t *payload, uin
         if (len < 1)
             return;
         bool pwr = (payload[0] != 0);
+        bool wasAssociated = false;
+        uint8_t prevBssid[6] = {};
         IOLockLock(fStateLock);
+        wasAssociated = fAssociated;
+        memcpy(prevBssid, fCurBssid, 6);
         fPower = pwr;
-        if (!pwr)
+        if (!pwr) {
             fAssociated = false;
+            fJoinPending = false;
+            fCurSsidLen = 0;
+            fCurBeaconLen = 0;
+        }
         IOLockUnlock(fStateLock);
-        if (fInterface)
+        if (fInterface) {
+            if (!pwr && wasAssociated)
+                postLinkDownEvent(fInterface, prevBssid, 3); // WLAN_REASON_DEAUTH_LEAVING
             postMessageGated(fInterface, kMsgPowerChanged, nullptr, 0, true);
+        }
         break;
     }
     case kWireScanAp: {
@@ -1642,6 +1892,8 @@ void XnuWifiController::handleWireMsg(uint16_t type, const uint8_t *payload, uin
                                            fCurBssid, fCurChannel, fCurRssi, fCurSecFlags);
         } else {
             fAssociated = false;
+            fCurSsidLen = 0;
+            fCurBeaconLen = 0;
         }
         IOLockUnlock(fStateLock);
         IOLog("XnuWifi: join %s ssid='%.*s' ch=%u rssi=%d sec=0x%02x\n",
@@ -1658,7 +1910,11 @@ void XnuWifiController::handleWireMsg(uint16_t type, const uint8_t *payload, uin
             return;
         WireLinkInd ind;
         memcpy(&ind, payload, sizeof(ind));
+        bool wasAssociated = false;
+        uint8_t prevBssid[6] = {};
         IOLockLock(fStateLock);
+        wasAssociated = fAssociated;
+        memcpy(prevBssid, fCurBssid, 6);
         fAssociated = (ind.up != 0);
         if (fAssociated) {
             if (ind.ssid_len > 0) {
@@ -1672,14 +1928,27 @@ void XnuWifiController::handleWireMsg(uint16_t type, const uint8_t *payload, uin
             if (ind.rate_mbps) fCurRateMbps = ind.rate_mbps;
             fCurBeaconLen = buildBeaconMsg(&fCurBeacon, fCurSsid, fCurSsidLen,
                                            fCurBssid, fCurChannel, fCurRssi, fCurSecFlags);
+        } else {
+            fJoinPending = false;
+            fCurSsidLen = 0;
+            fCurBeaconLen = 0;
         }
         IOLockUnlock(fStateLock);
         if (fInterface) {
-            apple80211_link_status_ind ev;
-            bzero(&ev, sizeof(ev));
-            memcpy(ev.bssid, ind.bssid, 6);
-            ev.link_up = ind.up ? 1 : 0;
-            postMessageGated(fInterface, kMsgWclLinkStatusInd, &ev, sizeof(ev), true);
+            if (ind.up != 0) {
+                apple80211_link_status_ind ev;
+                bzero(&ev, sizeof(ev));
+                memcpy(ev.bssid, ind.bssid, 6);
+                ev.link_up = 1;
+                postMessageGated(fInterface, kMsgWclLinkStatusInd, &ev, sizeof(ev), true);
+            } else if (wasAssociated) {
+                bool indBssidValid = false;
+                for (int i = 0; i < 6; i++) {
+                    if (ind.bssid[i] != 0)
+                        indBssidValid = true;
+                }
+                postLinkDownEvent(fInterface, indBssidValid ? ind.bssid : prevBssid, 3);
+            }
         }
         break;
     }
@@ -1893,7 +2162,9 @@ IOReturn XnuWifiController::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
     data->capabilities[8]  = 0x01;
     data->capabilities[9]  = 0x0a; // Base + WPA3-SAE (AppleBCMWLANCore flag 0x41 -> +0x0d |= 0x08)
     data->capabilities[12] = 0x08; // SAE-H2E (AppleBCMWLANCore flag 0x64 -> +0x10 |= 0x08)
+#ifndef XNU_MACOS15
     data->capabilities[20] = 0x01; // Extended RSN AKMs (IO80211BSSBeacon::setCardCap +0x18)
+#endif
     return kIOReturnSuccess;
 }
 
@@ -1915,16 +2186,27 @@ IOReturn XnuWifiController::setPOWER(IO80211SkywalkInterface *iface, apple80211_
     if (!data)
         return kIOReturnBadArgument;
     bool newPwr = (data->power_state[0] != 0);
+    bool wasAssociated = false;
+    uint8_t prevBssid[6] = {};
     IOLockLock(fStateLock);
+    wasAssociated = fAssociated;
+    memcpy(prevBssid, fCurBssid, 6);
     fPower = newPwr;
-    if (!newPwr)
+    if (!newPwr) {
         fAssociated = false;
+        fJoinPending = false;
+        fCurSsidLen = 0;
+        fCurBeaconLen = 0;
+    }
     IOLockUnlock(fStateLock);
 
     uint8_t p = newPwr ? 1 : 0;
     sendWireMsg(kWireSetPower, &p, sizeof(p));
-    if (iface)
+    if (iface) {
+        if (!newPwr && wasAssociated)
+            postLinkDownEvent(iface, prevBssid, 3);
         postMessageGated(iface, kMsgPowerChanged, nullptr, 0, true);
+    }
     return kIOReturnSuccess;
 }
 
@@ -2527,15 +2809,13 @@ IOReturn XnuWifiInterface::setWCL_LEAVE_NETWORK(void *)
     memcpy(bssid, fController->fCurBssid, 6);
     fController->fAssociated = false;
     fController->fJoinPending = false;
+    fController->fCurSsidLen = 0;
+    fController->fCurBeaconLen = 0;
     IOLockUnlock(fController->fStateLock);
 
     IOLog("XnuWifi: leave network\n");
     fController->sendWireMsg(kWireLeaveReq, nullptr, 0);
-    apple80211_link_status_ind ev;
-    bzero(&ev, sizeof(ev));
-    memcpy(ev.bssid, bssid, 6);
-    ev.link_up = 0;
-    fController->postMessageGated(this, kMsgWclLinkStatusInd, &ev, sizeof(ev), true);
+    fController->postLinkDownEvent(this, bssid, 3);
     return kIOReturnSuccess;
 }
 

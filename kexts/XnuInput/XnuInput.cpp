@@ -236,12 +236,20 @@ class XnuInput : public IOService {
   IOLock *fKeyLock = nullptr;
   IOLock *fDrainLock = nullptr;
   bool fEventDriven = false;
+  bool fDirty = false;
+  bool fButtonsOrKeysDirty = false;
+  IOBufferMemoryDescriptor *fKbdReport = nullptr;
+  IOBufferMemoryDescriptor *fCsmrReport = nullptr;
+  IOBufferMemoryDescriptor *fMouseReport = nullptr;
+  IOBufferMemoryDescriptor *fTabletReport = nullptr;
   static constexpr uint32_t kKeyRingSize = 128;
   uint64_t fKeyRing[kKeyRingSize] = {};
   uint32_t fKeyHead = 0, fKeyTail = 0;
 
   XnuHIDDevice *makeDevice(Kind kind);
-  void event(const Event &e);
+  void emitReport(XnuHIDDevice *device, IOBufferMemoryDescriptor *desc, const void *data, size_t len);
+  void flushPending();
+  void event(const Event &e, bool batchMode = false);
   void report();
   void pushKey(uint16_t code, uint32_t value);
   void drainEvents();
@@ -321,6 +329,22 @@ void XnuInput::free()
     linux64_event_unregister(LINUX64_EVENT_BIT_INPUT);
     fEventDriven = false;
   }
+  if (fTabletReport) {
+    fTabletReport->release();
+    fTabletReport = nullptr;
+  }
+  if (fMouseReport) {
+    fMouseReport->release();
+    fMouseReport = nullptr;
+  }
+  if (fCsmrReport) {
+    fCsmrReport->release();
+    fCsmrReport = nullptr;
+  }
+  if (fKbdReport) {
+    fKbdReport->release();
+    fKbdReport = nullptr;
+  }
   if (fDrainLock) {
     IOLockFree(fDrainLock);
     fDrainLock = nullptr;
@@ -386,11 +410,16 @@ bool XnuInput::start(IOService *provider)
       linuxToHid[hidToLinux[usage]] = static_cast<uint8_t>(usage);
   fKeyLock = IOLockAlloc();
   fDrainLock = IOLockAlloc();
+  fKbdReport = IOBufferMemoryDescriptor::withCapacity(8, kIODirectionNone);
+  fCsmrReport = IOBufferMemoryDescriptor::withCapacity(2, kIODirectionNone);
+  fMouseReport = IOBufferMemoryDescriptor::withCapacity(5, kIODirectionNone);
+  fTabletReport = IOBufferMemoryDescriptor::withCapacity(7, kIODirectionNone);
   fKeyboard = makeDevice(Kind::keyboard);
   fTablet = makeDevice(Kind::tablet);
   fMouse = makeDevice(Kind::mouse);
   fConsumer = makeDevice(Kind::consumer);
-  if (!fKeyLock || !fDrainLock || !fKeyboard || !fTablet || !fMouse || !fConsumer) {
+  if (!fKeyLock || !fDrainLock || !fKbdReport || !fCsmrReport || !fMouseReport || !fTabletReport ||
+      !fKeyboard || !fTablet || !fMouse || !fConsumer) {
     IOLog("XnuInput: cannot start HID devices (kbd %p, tab %p, mouse %p, csmr %p)\n",
           fKeyboard, fTablet, fMouse, fConsumer);
     return false;
@@ -414,20 +443,49 @@ bool XnuInput::start(IOService *provider)
   return true;
 }
 
-void XnuInput::event(const Event &e)
+void XnuInput::emitReport(XnuHIDDevice *device, IOBufferMemoryDescriptor *desc, const void *data, size_t len)
+{
+  if (!device || !desc || !data || len == 0)
+    return;
+  desc->setLength(len);
+  void *buf = desc->getBytesNoCopy();
+  if (!buf)
+    return;
+  memcpy(buf, data, len);
+  device->handleReport(desc);
+}
+
+void XnuInput::flushPending()
+{
+  if (!fDirty)
+    return;
+  fDirty = false;
+  fButtonsOrKeysDirty = false;
+  report();
+  for (int i = 0; i < 3 && (fRelX || fRelY || fWheel || fHWheel); i++)
+    report();
+}
+
+void XnuInput::event(const Event &e, bool batchMode)
 {
   if (e.type == evSyn) {
-    if (e.code == synReport)
-      report();
+    if (e.code == synReport && !batchMode) {
+      fDirty = true;
+      flushPending();
+    }
     return;
   }
   if (e.type == evKey && e.code < 0x100) {
     if (e.value == 2)   // autorepeat: macOS repeats on its own
       return;
+    if (batchMode && fButtonsOrKeysDirty)
+      flushPending();
     uint16_t cbit = consumerBitForKey(e.code);
     if (cbit) {
       fConsumerBits = e.value ? static_cast<uint16_t>(fConsumerBits | cbit)
                               : static_cast<uint16_t>(fConsumerBits & ~cbit);
+      fDirty = true;
+      fButtonsOrKeysDirty = true;
       return;
     }
     pushKey(e.code, static_cast<uint32_t>(e.value));
@@ -445,6 +503,8 @@ void XnuInput::event(const Event &e)
           break;
         }
     }
+    fDirty = true;
+    fButtonsOrKeysDirty = true;
   } else if (e.type == evKey) {
     uint8_t mask = 0;
     if (e.code == btnLeft) mask = 1;
@@ -452,27 +512,41 @@ void XnuInput::event(const Event &e)
     else if (e.code == btnMiddle) mask = 4;
     else if (e.code == btnSide) mask = 8;
     else if (e.code == btnExtra) mask = 16;
-    if (mask)
+    if (mask) {
+      if (batchMode && fButtonsOrKeysDirty)
+        flushPending();
       fButtons = e.value ? fButtons | mask : fButtons & ~mask;
+      fDirty = true;
+      fButtonsOrKeysDirty = true;
+    }
   } else if (e.type == evAbs) {
+    if (batchMode && fDirty && fLastPointerRel)
+      flushPending();
     if (e.code == absX) {
       fX = e.value;
       fLastPointerRel = false;
+      fDirty = true;
     } else if (e.code == absY) {
       fY = e.value;
       fLastPointerRel = false;
+      fDirty = true;
     }
   } else if (e.type == evRel) {
-    if (e.code == relX) {
-      fRelX += e.value;
+    if (e.code == relX || e.code == relY) {
+      if (batchMode && fDirty && !fLastPointerRel)
+        flushPending();
+      if (e.code == relX)
+        fRelX += e.value;
+      else
+        fRelY += e.value;
       fLastPointerRel = true;
-    } else if (e.code == relY) {
-      fRelY += e.value;
-      fLastPointerRel = true;
+      fDirty = true;
     } else if (e.code == relWheel) {
       fWheel += e.value;
+      fDirty = true;
     } else if (e.code == relHWheel) {
       fHWheel += e.value;
+      fDirty = true;
     }
   }
 }
@@ -484,10 +558,7 @@ void XnuInput::report()
   memcpy(keyboard + 2, fKeys, sizeof(fKeys));
   if (memcmp(keyboard, fLastKeyboard, sizeof(keyboard))) {
     memcpy(fLastKeyboard, keyboard, sizeof(keyboard));
-    if (IOBufferMemoryDescriptor *r = IOBufferMemoryDescriptor::withBytes(keyboard, sizeof(keyboard), kIODirectionNone)) {
-      fKeyboard->handleReport(r);
-      r->release();
-    }
+    emitReport(fKeyboard, fKbdReport, keyboard, sizeof(keyboard));
   }
 
   if (fConsumerBits != fLastConsumerBits) {
@@ -496,22 +567,19 @@ void XnuInput::report()
       static_cast<uint8_t>(fConsumerBits & 0xffU),
       static_cast<uint8_t>((fConsumerBits >> 8) & 0xffU),
     };
-    if (IOBufferMemoryDescriptor *r = IOBufferMemoryDescriptor::withBytes(csmr, sizeof(csmr), kIODirectionNone)) {
-      fConsumer->handleReport(r);
-      r->release();
-    }
+    emitReport(fConsumer, fCsmrReport, csmr, sizeof(csmr));
   }
 
   int8_t wheel = clamp8(fWheel);
   int8_t hwheel = clamp8(fHWheel);
-  fWheel = 0;
-  fHWheel = 0;
+  fWheel -= wheel;
+  fHWheel -= hwheel;
 
   if (fLastPointerRel) {
     int8_t dx = clamp8(fRelX);
     int8_t dy = clamp8(fRelY);
-    fRelX = 0;
-    fRelY = 0;
+    fRelX -= dx;
+    fRelY -= dy;
     uint8_t mouseBtns = static_cast<uint8_t>(fButtons & 0x1fU);
     if (dx || dy || wheel || hwheel || mouseBtns != fLastMouseBtns) {
       fLastMouseBtns = mouseBtns;
@@ -522,10 +590,7 @@ void XnuInput::report()
         static_cast<uint8_t>(wheel),
         static_cast<uint8_t>(hwheel),
       };
-      if (IOBufferMemoryDescriptor *r = IOBufferMemoryDescriptor::withBytes(mouse, sizeof(mouse), kIODirectionNone)) {
-        fMouse->handleReport(r);
-        r->release();
-      }
+      emitReport(fMouse, fMouseReport, mouse, sizeof(mouse));
     }
   } else {
     uint16_t x = clamp15(fX), y = clamp15(fY);
@@ -539,10 +604,7 @@ void XnuInput::report()
     if (fFirstTablet || wheel || hwheel || memcmp(tablet, fLastTablet, sizeof(tablet))) {
       fFirstTablet = false;
       memcpy(fLastTablet, tablet, sizeof(tablet));
-      if (IOBufferMemoryDescriptor *r = IOBufferMemoryDescriptor::withBytes(tablet, sizeof(tablet), kIODirectionNone)) {
-        fTablet->handleReport(r);
-        r->release();
-      }
+      emitReport(fTablet, fTabletReport, tablet, sizeof(tablet));
     }
   }
 }
@@ -557,10 +619,11 @@ void XnuInput::drainEvents()
     if (bytes < 8)
       break;
     for (long i = 0; i + 8 <= bytes; i += 8)
-      event(fEvents[i / 8]);
+      event(fEvents[i / 8], true);
     if (bytes < static_cast<long>(sizeof(fEvents)))
       break;
   }
+  flushPending();
   IOLockUnlock(fDrainLock);
 }
 
@@ -581,7 +644,7 @@ void XnuInput::pollThread(void *self, wait_result_t)
       return;
     }
     for (long i = 0; i + 8 <= bytes; i += 8)
-      input->event(input->fEvents[i / 8]);
+      input->event(input->fEvents[i / 8], true);
     if (bytes >= 8) {
       quiet = 0;
       if (bytes >= static_cast<long>(sizeof(input->fEvents)))
@@ -589,6 +652,7 @@ void XnuInput::pollThread(void *self, wait_result_t)
     } else if (quiet < fastPollTicks) {
       ++quiet;
     }
+    input->flushPending();
     IOSleep(quiet < fastPollTicks ? fastPollMs : idlePollMs);
   }
 }

@@ -34,6 +34,28 @@
 #include <string.h>
 
 extern "C" long linux64_bus_op(struct linux64_bus_req *q);
+#if defined(__x86_64__)
+extern "C" {
+extern unsigned long linux64_hook;
+}
+#endif
+
+static bool xnuSmcTagHostMmio(uint64_t base, uint64_t size, IOPhysicalAddress *out)
+{
+  if (!base || !size || base + size < base)
+    return false;
+#if defined(__x86_64__)
+  if (linux64_hook) {
+    if (base + size > LINUX64_X86_HOST_PA_LIMIT ||
+        linux64_x86_is_guest_hpa_range(base, size))
+      return false;
+    *out = (IOPhysicalAddress)(base | LINUX64_X86_HOST_PA_TAG | LINUX64_X86_HOST_PA_UC);
+    return true;
+  }
+#endif
+  *out = (IOPhysicalAddress)base;
+  return true;
+}
 
 union IOACPIAddress {
   UInt64 addr64;
@@ -469,12 +491,14 @@ static bool xnuSmcParseMmioArg(uint64_t *base, uint64_t *size)
 static bool xnuSmcProbeT2(uint64_t base, uint64_t size, uint8_t *ldkn,
                           uint32_t *keyCount, const char **why)
 {
-  if (!base || !size || size < kSmcMmioMinSize) {
+  IOPhysicalAddress taggedBase = 0;
+  if (!base || !size || size < kSmcMmioMinSize ||
+      !xnuSmcTagHostMmio(base, size, &taggedBase)) {
     *why = "no usable MMIO window";
     return false;
   }
   IOMemoryDescriptor *desc =
-      IOMemoryDescriptor::withPhysicalAddress(base, (IOByteCount)size, kIODirectionInOut);
+      IOMemoryDescriptor::withPhysicalAddress(taggedBase, (IOByteCount)size, kIODirectionInOut);
   if (!desc) {
     *why = "MMIO descriptor allocation failed";
     return false;
@@ -983,10 +1007,12 @@ bool XnuSmcNub::start(IOService *provider)
   // the SMC MMIO key window (VirtualSMC publishes the same pair), so only a
   // working T2 window is handed over; otherwise AppleSMC stays on PMIO and
   // the emulated protocol below answers on 0x300.
-  bool haveMmio = !emulated && mmioBase;
+  IOPhysicalAddress taggedMmioBase = 0;
+  bool haveMmio = !emulated && mmioBase &&
+      xnuSmcTagHostMmio(mmioBase, mmioSize, &taggedMmioBase);
   IODeviceMemory *pmioMem = IODeviceMemory::withRange(kSmcPortBase, kSmcPortSize);
   IODeviceMemory *mmioMem = haveMmio
-      ? IODeviceMemory::withRange((IOPhysicalAddress)mmioBase, (IOPhysicalLength)mmioSize)
+      ? IODeviceMemory::withRange(taggedMmioBase, (IOPhysicalLength)mmioSize)
       : nullptr;
   if (!pmioMem || (haveMmio && !mmioMem)) {
     IOLog("XnuSmcNub: failed to create device memory descriptions\n");
