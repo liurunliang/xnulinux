@@ -9,7 +9,7 @@ Linux lends XNU its memory, timers, files, network, display, audio, input and GP
 (`fki.ko`).
 
 With a stock Linux kernel, `insmod xnu.ko` boots a macOS system disk made by Apple's own installer directly to the
-desktop — **macOS 27** on arm64 Linux and **Intel macOS 26.7.3 (Tahoe)** on x86_64 Linux: loginwindow, WindowServer,
+desktop — **macOS 27** on arm64 Linux and **Intel macOS 26.7.3 (Tahoe) / macOS 15.8.3 (Sequoia)** on x86_64 Linux: loginwindow, WindowServer,
 Dock, Finder, Safari and Chrome.
 
 ![macOS and Linux userspace side by side](docs/images/macos-and-linux.jpg)
@@ -187,12 +187,30 @@ strict AMFI (`AMFI=on`), tight SIP (`lp-sip0=0x800`), and native split RO System
 
 ### x86_64 Linux (Intel macOS 26.7.3 Tahoe)
 
-All build steps run directly on x86_64 Linux without a macOS build host. Quick overview (see
-[`docs/x86_64.md`](docs/x86_64.md) for the complete pipeline, Intel Mac SMC/APFS notes, and options):
+**Option A — Prepackaged host installer (`.deb` with DKMS or portable `.tar.zst`)**:
 
-1. Build toolchain, XNU, rootfs, 11 native kexts, linked `kc-x86_64.bin`, macOS userland components (`XnuCpuMetal.bundle`, `XnuAudio.driver`, `xnu-clip-agent`), and a native multi-volume APFS image:
+End-user archives are built cleanly by GitHub Actions on tagged releases (`vX.Y.Z`, via `.github/workflows/release.yml`) or locally with `python3 scripts/x86-package-dist.py`. They contain only open-source host runtime tools, DKMS module sources (`fki-ko/` + `xnu-ko/`), the open-source kernel kit (`kernel.macho` + 13 native kexts), and guest plugins (`XnuCpuMetal.bundle`, `XnuAudio.driver`, `XnuHostBar.app`, `xnu-clip-agent`, `xnu-bluetool`, transient `xnu-apfs-helper`) — zero Apple binaries and zero prebuilt `.ko` files. On the target host:
+
+```bash
+# Install Debian/Ubuntu .deb (or unpack the portable .tar.zst and run: sudo ./install.sh install)
+sudo apt install ./xnulinux_0.6.0_amd64.deb
+
+# Download & CNKL-verify Intel macOS 26.7.3 InstallAssistant.pkg, extract KCs/rootfs,
+# link /lib/firmware/xnu/kc-x86_64.bin locally, merge TrustCache, and build Split APFS:
+sudo xnulinux setup --fetch-apple    # or --pkg InstallAssistant.pkg, or --apfs DISK_OR_IMG
+
+# Verify host readiness and boot macOS:
+xnulinux status
+xnulinux start --open-viewer          # or: xnulinux start --drm / sudo xnulinux direct enable
+```
+
+Build those clean-room archives locally from source with `python3 scripts/x86-package-dist.py`.
+
+**Option B — From-source developer pipeline** (no macOS build host needed; see [`docs/x86_64.md`](docs/x86_64.md) for all options):
+
+1. Build toolchain, XNU, rootfs, 13 native kexts, linked `kc-x86_64.bin`, macOS userland components (`XnuCpuMetal.bundle`, `XnuAudio.driver`, `XnuHostBar.app`, `xnu-clip-agent`, `xnu-bluetool`), and a native multi-volume APFS image:
    `scripts/x86-xnu-fetch.py` → `scripts/x86-xnu-build-toolchain.py` → `scripts/x86-xnu-build.py` → `scripts/x86-mk-rootfs.py` → `scripts/x86-build-kexts.py` → `scripts/x86-kclink.py` → `scripts/x86-build-metal-bundle.sh` → `scripts/x86-setup-desktop.py` → `scripts/x86-mk-apfs.py` (or `scripts/x86-prep-apfs.sh` for an existing Intel Mac APFS install).
-2. Add a standalone GRUB entry once (`scripts/x86-boot.sh install-grub`), reboot into it, verify with `scripts/x86-boot.sh check`, then launch:
+2. Optional `scripts/x86-boot.sh install-grub` for a static RAM carve-out or `LA57` (`no5lvl`) CPUs (stock 4-level kernels work without GRUB edits), verify with `scripts/x86-boot.sh check`, then launch:
    - Windowed viewer: `sudo scripts/x86-boot.sh` + `python3 tools/hosted/xnu-viewer.py`
    - Direct fullscreen DRM/KMS + Retina HiDPI: `DISPLAY_MODE=drm sudo -E scripts/x86-boot.sh`
    - Runtime USB/disk hotplug: `sudo scripts/x86-boot.sh disk-attach /dev/sdX`
@@ -201,7 +219,7 @@ All build steps run directly on x86_64 Linux without a macOS build host. Quick o
 
 | Document | Topic |
 |---|---|
-| [`docs/x86_64.md`](docs/x86_64.md) | Intel macOS 26.7.3 (Tahoe) on x86_64 Linux: architecture, 11 native kexts, FKI v5 channels, DRM/KMS HiDPI, CoreAudio, Power, Clipboard, Hotplug Disks, NFSv4, Intel Mac SMC/T2, APFS, build & deployment |
+| [`docs/x86_64.md`](docs/x86_64.md) | Intel macOS 26.7.3 (Tahoe) on x86_64 Linux: architecture, 13 native kexts, FKI channels, DRM/KMS HiDPI, CoreAudio, Power, Clipboard, Hotplug Disks, NFSv4, Intel Mac SMC/T2, APFS, packaging & CLI |
 | [`docs/hosted-service.md`](docs/hosted-service.md) | Shipping xnulinux as a hosted service and user-side Apple payload installation |
 | [`docs/production.md`](docs/production.md) | PoC-to-production roadmap, Venus GPU bridge status, and performance measurements |
 | [`docs/free-kc.md`](docs/free-kc.md) | Linking a kernel collection without a full XNU build |
@@ -216,17 +234,17 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI. 
 
 | Path | License | What |
 |---|---|---|
-| `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels (CPUs, memory, faults, hostcall, FKI v5 byte channels `/dev/xnu-chan{0,1}`, `/dev/xnu-{fb,audio,clip,extdisk,input,console}`, power telemetry); `linux/` is a minimal in-tree driver of the FKI v0 subset only |
+| `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels (CPUs, memory, faults, hostcall, FKI v6 device bus `/dev/fki-bus`, 8-slot SHM, 16 byte channels `/dev/xnu-chan{0..15}`, `/dev/xnu-{fb,audio,clip,extdisk,input,console,hostcall}`, power telemetry); `linux/` is a minimal in-tree driver of the FKI v0 subset only |
 | `xnu-ko/` | APSL-2.0 | `xnu.ko`: loads XNU's kernel collection and runs it; calls Linux only through `fki_*` |
 | `xnu-patches/`, `xnu-patches-x86_64/` | APSL-2.0 | The `LINUX64` machine layer and arm64/x86_64 XNU patches, plus shared `linux64_abi.h` headers |
-| `kexts/` | APSL-2.0 | Native hosted kexts (`XnuCPU`, `XnuDisk`/`XnuExtDisk`, `XnuFramebuffer`, `XnuDrm`, `XnuCpuMetal`, `XnuSmcNub`, `XnuAudio`, `XnuPower`, `XnuClipboard`, `XnuChan`, `XnuWifi`, `XnuEAN`, `XnuSysCfg`) |
+| `kexts/` | APSL-2.0 | Native hosted kexts (`XnuBus`, `XnuCPU`, `XnuDisk`/`XnuExtDisk`, `XnuFramebuffer`, `XnuDrm`, `XnuCpuMetal`, `XnuSmcNub`, `XnuAudio`, `XnuPower`, `XnuClipboard`, `XnuChan`, `XnuWifi`, `XnuEAN`, `XnuSysCfg`) |
 | `kexts/XnuDisplay/`, `kexts/XnuEthernet/`, `kexts/XnuInput/` | BSD-2-Clause-Patent | Derived from [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)'s kexts |
 | `gpu/xnu-cpu-metal/` | GPL-2.0-or-later | The Metal plugin over metal2vulkan (GPL-2.0-or-later); `XnuCpuMetalShim.h` is BSD-2-Clause-Patent (from [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)) |
 | `gpu/xnu-m2v-remote/` | GPL-2.0-or-later | The Metal plugin's renderer on another machine or local Vulkan host (`xm2v-server` / `xm2v-relay`) |
 | `gpu/xnu-drm/` | GPL-2.0-only, MIT | `xnudrmd` (the Linux end of the DRM bridge) is GPL; the protocol header and `darwin/` (built into Mesa) are MIT |
 | `gpu/venus/` | GPL-2.0-only; patches MIT | Build scripts and tests; the patches to Mesa and virglrenderer are under their upstream license (MIT) |
 | `gpu/xnu-cpu-metal/patches/` | upstream's | Patches to Mesa (MIT) and metal2vulkan (GPL-2.0-or-later) |
-| `scripts/`, `tools/`, `tests/`, `docs/` | GPL-2.0-only (shm headers MIT) | Build, disk, boot, APFS probe, DRM kiosk, audio/clipboard/extdisk daemons, tests, documentation (`tools/hosted/xnu_{audio,clip}_shm.h` are MIT) |
+| `scripts/`, `tools/`, `tests/`, `docs/` | GPL-2.0-only (headers MIT) | `xnulinux` CLI, build/kit/packaging/Apple-fetch scripts, `xnud`, DRM kiosk, audio/clipboard/extdisk daemons, tests, docs (`tools/hosted/xnu_{audio_shm,clip_shm,hostctl_proto}.h` are MIT) |
 
 `xnu.ko` is on the XNU side of the line: it runs XNU's code in its own address space, so it is APSL-2.0 like XNU, and
 Linux reports it as a non-GPL module (`MODULE_LICENSE("Proprietary")`, which taints the kernel as ZFS does). It must not

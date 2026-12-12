@@ -60,6 +60,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Every source file has an SPDX-License-Identifier
         run: |
-          missing=$(git ls-files '*.c' '*.h' '*.cpp' '*.mm' '*.m' '*.rs' '*.S' '*.s' '*.sh' '*.py' '*.metal' '*.comp' '*Makefile' |
+          missing=$(git ls-files '*.c' '*.h' '*.cpp' '*.mm' '*.m' '*.rs' '*.S' '*.s' '*.sh' '*.py' '*.metal' '*.comp' '*Makefile' \
+            'scripts/xnulinux' 'tools/appliance/*-init' '.github/workflows/*.yml' |
             while read -r f; do head -3 "$f" | grep -q SPDX-License-Identifier || echo "$f"; done)
           [ -z "$missing" ] || { echo "no SPDX-License-Identifier:"; echo "$missing"; exit 1; }

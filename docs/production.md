@@ -17,7 +17,7 @@ What the PoC did to get each step running, and what replaces it. Ordered by what
 | Now | Replace with |
 |---|---|
 | Done: `linux64_abi.h` shared by both sides: named calls (`enum linux64_call`), one request struct per call, `LINUX64_ABI_VERSION`; xnu.ko logs a call it does not know and goes on | Check the version at load (XNU exports it) |
-| Done: console input is a character device from fki.ko (`/dev/xnu-chan0`, FKI v5 byte channel 0; x86_64 also exposes `/dev/xnu-{console,input,fb,audio,clip,extdisk}`), which a host program talks to like any device. On arm64, input events and the framebuffer are still host files (`input_in=`, `fb_dump=`) | Character devices for arm64 input/framebuffer too (framebuffer with mmap) |
+| Done: console input is a character device from fki.ko (`/dev/xnu-chan0`; x86_64 also uses the FKI v6 device bus `/dev/fki-bus` with 16 channels `/dev/xnu-chan{0..15}` and `/dev/xnu-{console,input,fb,audio,clip,extdisk,hostcall}`), which a host program talks to like any device. On arm64, input events and the framebuffer are still host files (`input_in=`, `fb_dump=`) | Character devices for arm64 input/framebuffer too (framebuffer with mmap) |
 | Module parameters from bring-up (`mode`, `kmax`, `idle_max`, `ramdisk`, `hostdisk`; `stop` is gone, `kmax`/`idle_max` default to no limit) | Drop the rest; the run ends when XNU halts |
 
 ## 3. Boot and the system disk
@@ -34,10 +34,10 @@ What the PoC did to get each step running, and what replaces it. Ordered by what
 
 | Now | Replace with |
 |---|---|
-| ~30 scripts; the boot runs from `xnulinux-boot.sh` (builds, checks, retries, GPU bridge; the bisecting `vm-m2-kbisect.sh` is gone); several have fixed `sleep`s and host-specific defaults | One driver (`xnulinux` CLI): `build`, `disk`, `boot`, `console`, `screenshot`, `test`; configuration in one file |
+| Done: `xnulinux-boot.sh` runs arm64 boots (`mk-macvm-disk.sh` etc.); on **x86_64**, unified [`scripts/xnulinux`](../scripts/xnulinux) drives `fetch`, `setup`, `status`, `start`/`stop`, `console`, `disk`, `share`, `service`, and `direct` over `/etc/xnulinux-x86.conf` | Fold arm64 boot/disk commands into the same `xnulinux` CLI |
 | HFS+ route scripts (`mk-fulldisk.sh`, `vm-sysdisk-*`, `vm-mk-sysdisk.sh`, `vm-m2-*`, `run-poc.sh`) | Removed (done: APFS route only) |
 | `tools/hosted/tests/t*.sh`, `af*.sh`: one-off probes (removed) | A test suite with expected results: boot to desktop, Safari/Chrome page load (screenshot compare), `xcodebuild` of a pinned project, Metal unit tests |
-| Done: CI (`.github/workflows/modules.yml`) builds fki.ko and xnu.ko on arm64 Ubuntu against the newest generic kernel headers and checks every source file for an SPDX line; `xnu-ko-loader.yml` runs xnu.ko's loader in user space under AddressSanitizer on images the test makes (`xnu-ko/test/run.sh`) | Also: XNU + collection build (x86_64 Linux works with the DroidVM toolchain), GPU plugin host tests on macOS |
+| Done: CI builds arm64 + x86_64 modules (`modules.yml`, `modules-kernels.yml`), SPDX headers, ASan loader checks (`xnu-ko-loader.yml`), arm64 XNU (`xnu-kernel.yml`), and clean-room **x86_64** XNU + 13 kexts + guest plugins + `.deb`/`.tar.zst` packages + release automation (`x86-dist.yml`, `release.yml`) | Arm64 kit packaging CI and macOS-side Metal GPU host tests |
 
 ## 5. GPU
 

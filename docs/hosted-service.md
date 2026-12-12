@@ -51,6 +51,15 @@ The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) wit
 The kernel's segment slots are laid out for one macOS build (today 27.2, `26B123`, `kernelcache.release.vma2`). Each
 macOS build we support gets its own kit, and `link.sh` refuses any other kernelcache.
 
+### 2.2a The x86_64 kit, DKMS source package, and `xnulinux` CLI
+
+For `x86_64` Linux (Intel macOS 26.7.3), `scripts/x86-kit.py package` and `scripts/x86-package-dist.py` (built automatically in CI via [`.github/workflows/x86-dist.yml`](../.github/workflows/x86-dist.yml) and published on version tags via [`.github/workflows/release.yml`](../.github/workflows/release.yml)) produce a Debian/Ubuntu `.deb` (with DKMS) and a portable `.tar.zst` bundle enforcing the same clean-room separation:
+
+- **Host layer (`/usr/src/xnulinux-<ver>/`, `/usr/bin/xnulinux`, `/usr/libexec/xnulinux/`)**: `fki-ko` (`GPL-2.0-only`) and `xnu-ko` (`APSL-2.0`) ship strictly as clean source compiled on the target host via DKMS (never prebuilt `.ko` files), alongside host daemons (`xnud`, `xm2v-server` linked with `-Wl,-rpath,$ORIGIN` beside `libxnu_m2v.so`, `xm2v-relay`, `xnu-drm-kiosk`, `xnu-audiod`, `xnu-clipd`, `xnu-extdisk`) and the unified `xnulinux` CLI.
+- **Kernel kit (`/usr/share/xnulinux/kit/x86_64/`)**: source-built `kernel.macho`, the 13 native kexts (`kexts/*/*.o` with kit-relative `objects.json`), and `kit.json` recording expected Apple `BootKernelExtensions.kc` / `SystemKernelExtensions.kc` SHA-256 hashes (`scripts/x86-kit.py` + `scripts/x86-kclink.py`).
+- **Guest plugins (`/usr/share/xnulinux/guest/x86_64/`)**: open-source Mach-O artifacts (`XnuCpuMetal.bundle`, `XnuAudio.driver`, `XnuHostBar.app`, `xnu-clip-agent`, `xnu-bluetool`, plus the transient `xnu-apfs-helper` kept outside the runtime Static TrustCache).
+- **User-side provisioning**: on the target Linux host, `sudo xnulinux setup --fetch-apple` (or `--pkg` / `--apfs`) fetches and `CNKL`-verifies Apple's `InstallAssistant.pkg` via `scripts/x86-apple-fetch.py`, links `/lib/firmware/xnu/kc-x86_64.bin`, merges `/lib/firmware/xnu/macos26-os.tc`, and creates the Split APFS volume group locally without shipping any Apple binary.
+
 ### 2.3 The PureDarwin system disk
 
 - `scripts/puredarwin-root.sh` takes the root file system from PureDarwin's `image-arm64-virt-minimal`, and
@@ -145,10 +154,10 @@ Apple's installer (`tart` or another Virtualization.framework installer).
 | Gap | Effect on the service |
 |---|---|
 | PureDarwin's userland `libcorecrypto` is PureDarwin's unaudited interim fork (§2.3) | replace it on the PureDarwin disk before offering it for anything that keeps secrets |
-| Making the macOS disk needs a Mac with Xcode and `tart` (`mk-macvm-disk.sh`) | users need a Mac to make their macOS disk; a Linux disk maker (from the IPSW's APFS images) would remove that. Check `tart`'s own license for commercial use, or use another Virtualization.framework installer. The PureDarwin disk needs none: `mk-puredarwin-disk.sh` makes it on the Linux host (`mkfs.hfsplus`) as well |
-| One kit per macOS build, fixed segment slots | each macOS release needs a new kit before users can update |
-| AMFI relaxed (`amfi_get_out_of_my_way=1`) and SIP partly off (`lp-sip0`); the OS cryptex merged into the system volume | the hosted macOS is less locked down than a real Mac. State this in the service's documentation (`docs/production.md` §3) |
+| Making the macOS disk needs a Mac with Xcode and `tart` (`mk-macvm-disk.sh`, **arm64**) | arm64 users currently need a Mac to make their macOS disk (`mk-macvm-disk.sh`). On **x86_64**, `scripts/x86-mk-rootfs.py`, `scripts/x86-setup-desktop.py`, and `scripts/x86-mk-apfs.py` build a Split APFS Volume Group cleanly on Linux from `InstallAssistant.pkg` (`xnulinux setup --fetch-apple`); PureDarwin also builds on Linux (`mk-puredarwin-disk.sh`) |
+| One kit per macOS build, fixed segment slots | each macOS release needs a new kit before users can update (27.2 `26B123` on arm64; 26.7.3 `25G342` on x86_64) |
+| AMFI relaxed (`amfi_get_out_of_my_way=1`) and SIP partly off (`lp-sip0`); the OS cryptex merged into the system volume (**arm64**) | hosted arm64 macOS is less locked down than a real Mac (`docs/production.md` §3). On **x86_64**, `AMFI=on` + v2 Static TrustCache (`x86-trustcache.py`) and Split RO System + RW Data APFS Volume Groups (`lp-sip0=0x800` / `0x802`) are already enabled |
 | The keystore is fresh at every boot | FileVault-style data protection does not persist across reboots |
-| GPU bridge: virtio-gpu (Venus), or virglrenderer on the host's own Vulkan driver (tested on a DGX Spark) | Mac hosts and the DGX Spark get the host GPU; other bare-metal hosts are untested |
+| GPU bridge: virtio-gpu (Venus), virglrenderer (`xnudrmd_virgl`), or x86_64 host Vulkan (`xm2v-server`) | Mac hosts and DGX Spark use `xnudrmd`; x86_64 hosts use `XnuCpuMetal.bundle` → `xm2v-relay` → `xm2v-server` on AMD RADV, Intel ANV, NVIDIA, or Lavapipe |
 | Bare-metal arm64 hosts need their own static carve-out (`mem=`, `carve_base`) | one layout per arm64 host model. On **x86_64**, stock 4-level kernels allocate discontiguous 4 KiB paged guest RAM dynamically via `fki_pmem` with thin provisioning, bidirectional ballooning, and a Linux `shrinker` (`memmap=` optional) |
-| `xnu.ko` built on the host at boot | needs kernel headers and a compiler on the host. Package it as DKMS |
+| arm64 `xnu.ko` built on the host at boot (`xnulinux-boot.sh`) | arm64 needs kernel headers and a compiler on boot unless packaged as DKMS. **x86_64** already ships `fki-ko/` + `xnu-ko/` via DKMS in `.deb` and `.tar.zst` (§2.2a) |

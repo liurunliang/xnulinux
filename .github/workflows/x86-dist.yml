@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Clean-room x86_64 build and distribution packaging (.deb + DKMS and .tar.zst) on Ubuntu 24.04.
+# Builds XNU, 13 native kexts, guest plugins, host daemons, and xnu-m2v-bridge strictly from public
+# sources — zero Apple binaries, no prebuilt *.ko modules, and no cache of fetched SDK/KDK inputs.
+name: x86-dist
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - .github/workflows/x86-dist.yml
+      - xnu-patches-x86_64/**
+      - xnu-patches/include/**
+      - kexts/**
+      - fki-ko/**
+      - xnu-ko/**
+      - tools/xnud/**
+      - tools/hosted/**
+      - tools/direct/**
+      - gpu/xnu-m2v-remote/**
+      - gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/**
+      - gpu/xnu-cpu-metal/src/xnu-m2v-bridge/**
+      - gpu/xnu-cpu-metal/patches/metal2vulkan/**
+      - gpu/xnu-cpu-metal/scripts/fetch-sources.sh
+      - scripts/x86-*
+      - scripts/x86_host_util.py
+      - scripts/xnulinux
+      - scripts/install-service.sh
+      - scripts/vm-net-up.sh
+      - scripts/apfs-probe.py
+      - LICENSE
+      - LICENSES/**
+  pull_request:
+    paths:
+      - .github/workflows/x86-dist.yml
+      - xnu-patches-x86_64/**
+      - xnu-patches/include/**
+      - kexts/**
+      - fki-ko/**
+      - xnu-ko/**
+      - tools/xnud/**
+      - tools/hosted/**
+      - tools/direct/**
+      - gpu/xnu-m2v-remote/**
+      - gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/**
+      - gpu/xnu-cpu-metal/src/xnu-m2v-bridge/**
+      - gpu/xnu-cpu-metal/patches/metal2vulkan/**
+      - gpu/xnu-cpu-metal/scripts/fetch-sources.sh
+      - scripts/x86-*
+      - scripts/x86_host_util.py
+      - scripts/xnulinux
+      - scripts/install-service.sh
+      - scripts/vm-net-up.sh
+      - scripts/apfs-probe.py
+      - LICENSE
+      - LICENSES/**
+  workflow_call:
+    inputs:
+      version:
+        description: Package version (tag vX.Y.Z or X.Y.Z)
+        required: false
+        type: string
+        default: '0.6.0'
+      upload_artifact:
+        description: Upload clean-room packages as a workflow artifact
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  x86-package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PKG_VERSION: ${{ inputs.version || '0.6.0' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host
+        run: |
+          uname -srm; nproc; free -g | sed -n 2p; df -h / "$HOME" | sed -n '2,3p'
+
+      - name: Host dependencies and kernel headers
+        run: |
+          sudo apt-get update -qq
+          pkg=$(apt-cache search --names-only '^linux-headers-[0-9.]+-[0-9]+-generic$' | awk '{print $1}' | sort -V | tail -1)
+          echo "headers: $pkg"
+          # p7zip-full was replaced by 7zip on newer Ubuntu releases; install it only where available
+          P7ZIP=
+          apt-cache policy p7zip-full 2>/dev/null | grep -q 'Candidate: [0-9]' && P7ZIP=p7zip-full
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            "$pkg" build-essential autoconf automake libtool pkg-config cmake ninja-build \
+            bison flex m4 unifdef tcsh pax perl file patch cpio xz-utils zstd dpkg-dev binutils \
+            libbsd-dev libmd-dev uuid-dev libssl-dev zlib1g-dev libdrm-dev libasound2-dev \
+            libpulse-dev llvm-19 clang-19 lld-19 7zip $P7ZIP >/dev/null
+          test -d "/usr/src/$pkg"
+          echo "KDIR=/usr/src/$pkg" >> "$GITHUB_ENV"
+
+      - name: Rust toolchain
+        run: |
+          command -v rustup >/dev/null 2>&1 || { echo "rustup not found on runner" >&2; exit 1; }
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          rustup default 1.100.0
+          rustc --version
+
+      - name: Fetch pinned public sources
+        run: |
+          python3 scripts/x86-xnu-fetch.py
+          bash gpu/xnu-cpu-metal/scripts/fetch-sources.sh --m2v-only
+
+      - name: Build cross-toolchain, XNU, 13 kexts, guest plugins, and m2v bridge
+        run: |
+          python3 scripts/x86-xnu-build-toolchain.py
+          python3 scripts/x86-xnu-build.py
+          python3 scripts/x86-build-kexts.py
+          bash scripts/x86-build-metal-bundle.sh
+          cargo build --release --manifest-path gpu/xnu-cpu-metal/src/xnu-m2v-bridge/Cargo.toml
+
+      - name: Package clean-room .deb and .tar.zst
+        run: |
+          python3 scripts/x86-package-dist.py --version "$PKG_VERSION" --out-dir build/dist
+          ls -lh build/dist
+
+      - name: Verify archives, staged install, and DKMS module build
+        run: |
+          VER="${PKG_VERSION#[vV]}"
+          (cd build/dist && sha256sum -c SHA256SUMS)
+
+          DEB="build/dist/xnulinux_${VER}_amd64.deb"
+          TAR="build/dist/xnulinux-${VER}-x86_64.tar.zst"
+          test -f "$DEB" && test -f "$TAR"
+
+          dpkg-deb -I "$DEB"
+          deb_bad=$(dpkg-deb -c "$DEB" | awk '{print $NF}' |
+            grep -E '(\.(ko|kc|tc|trustcache|apfs|hfs|pkg|dmg|ipsw)$|/(Boot|System)KernelExtensions\.kc$|/kc-x86_64\.bin$)' || true)
+          [ -z "$deb_bad" ] || { echo "forbidden files in deb:"; echo "$deb_bad"; exit 1; }
+
+          VERIFY="$RUNNER_TEMP/verify"
+          DEST="$RUNNER_TEMP/dest"
+          DKMS_BUILD="$RUNNER_TEMP/dkms-build"
+          rm -rf "$VERIFY" "$DEST" "$DKMS_BUILD"
+          mkdir -p "$VERIFY" "$DEST"
+          tar --zstd -xf "$TAR" -C "$VERIFY"
+
+          BUNDLE="$VERIFY/xnulinux-${VER}-x86_64"
+          "$BUNDLE/install.sh" install --destdir "$DEST" --no-dkms
+          "$BUNDLE/install.sh" status --destdir "$DEST"
+          "$DEST/usr/bin/xnulinux" --help >/dev/null
+
+          python3 - "$DEST/usr/share/xnulinux/kit/x86_64/kit.json" <<'PY'
+          import json, re, sys
+          meta = json.load(open(sys.argv[1]))
+          assert meta["macos_build"] == "25G342", meta["macos_build"]
+          assert len(meta["native"]) == 13, len(meta["native"])
+          for k in ("boot_kc_sha256", "sys_kc_sha256"):
+              assert re.fullmatch(r"[0-9a-f]{64}", meta[k] or ""), (k, meta.get(k))
+          print("kit.json verified:", meta["macos_version"], meta["macos_build"], len(meta["native"]), "kexts")
+          PY
+
+          readelf -d "$DEST/usr/libexec/xnulinux/xm2v-server" | grep -E 'RPATH|RUNPATH' | grep -F '[$ORIGIN]'
+          if readelf -d "$DEST/usr/libexec/xnulinux/xm2v-server" | grep -q '/home/'; then
+            echo "xm2v-server RPATH/RUNPATH leaks /home/" >&2
+            exit 1
+          fi
+
+          cp -a "$DEST/usr/src/xnulinux-${VER}" "$DKMS_BUILD"
+          make -C "$KDIR" M="$DKMS_BUILD/fki-ko" modules
+          make -C "$KDIR" M="$DKMS_BUILD/xnu-ko" KBUILD_EXTRA_SYMBOLS="$DKMS_BUILD/fki-ko/Module.symvers" modules
+          test "$(modinfo -F license "$DKMS_BUILD/fki-ko/fki.ko")" = GPL
+          test "$(modinfo -F license "$DKMS_BUILD/xnu-ko/xnu.ko")" = Proprietary
+          bad=$(nm -u "$DKMS_BUILD/xnu-ko/xnu.ko" | awk '{print $NF}' | sed 's/@.*//' |
+            grep -Ev '^(fki_.*|__fentry__|__x86_return_thunk|__stack_chk_fail|__stack_chk_guard|_mcount|param_ops_.*|module_layout|memcpy|memset|memmove|memcmp)$' || true)
+          [ -z "$bad" ] || { echo "non-FKI imports in DKMS xnu.ko:"; echo "$bad"; exit 1; }
+
+          "$BUNDLE/install.sh" uninstall --destdir "$DEST" --no-dkms
+
+      - name: Upload clean-room packages
+        if: inputs.upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xnulinux-x86_64-dist
+          path: |
+            build/dist/xnulinux_*_amd64.deb
+            build/dist/xnulinux-*-x86_64.tar.zst
+            build/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

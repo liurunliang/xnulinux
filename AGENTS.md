@@ -44,8 +44,10 @@ where it differs.
   fields, shims or scripts for a case nothing uses yet.
 - Keep tests deterministic: stand-in commands (`tests/scripts/lib.sh`) and fixed inputs, never sleeps, retries or longer
   timeouts to hide a race. A flaky check is fixed at its uncontrolled input, not rerun until green.
-- Run the checks of what you change before a pull request: `bash tests/scripts/run.sh` for scripts, the module builds
-  (`.github/workflows/modules.yml`) for `fki-ko/` and `xnu-ko/`, `xnu-ko/test/run.sh` for `xnu-ko/`.
+- Run the checks of what you change before a pull request: `bash tests/scripts/run.sh` for scripts,
+  `python3 -m unittest discover -s tests/tools` for tools/packaging, the module builds
+  (`.github/workflows/modules.yml`) and `.github/workflows/x86-dist.yml` for `fki-ko/` / `xnu-ko/` / x86_64 kit paths, and
+  `xnu-ko/test/run.sh` for `xnu-ko/`.
 - A change to what the hosted system shows (the display, rendering, a kext's visible output) comes with before-and-after
   screenshots of the same scene in the pull request.
 - The repository is public. Examples use made-up accounts (`lin@example.com`); never commit credentials, personal email

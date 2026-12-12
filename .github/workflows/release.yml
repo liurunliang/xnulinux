@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Tag-triggered (v*) and manual dry-run GitHub Release pipeline for clean-room x86_64 packages.
+name: release
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Package version for dry-run artifact build (e.g. 0.6.0)
+        required: false
+        type: string
+        default: '0.6.0'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/x86-dist.yml
+    with:
+      version: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '0.6.0' }}
+      upload_artifact: true
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download clean-room artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: xnulinux-x86_64-dist
+          path: dist
+
+      - name: Verify release payload
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#[vV]}"
+          (cd dist && sha256sum -c SHA256SUMS)
+          test -f "dist/xnulinux_${VER}_amd64.deb"
+          test -f "dist/xnulinux-${VER}-x86_64.tar.zst"
+          test -f "dist/SHA256SUMS"
+          count=$(find dist -maxdepth 1 -type f | wc -l)
+          test "$count" -eq 3
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#[vV]}"
+          DEB="xnulinux_${VER}_amd64.deb"
+          TAR="xnulinux-${VER}-x86_64.tar.zst"
+          PRERELEASE=
+          case "$VER" in
+            *-*) PRERELEASE=--prerelease ;;
+          esac
+
+          {
+            echo "## xnulinux $TAG (x86_64 / Intel macOS 26.7.3 Build 25G342)"
+            echo
+            echo "### Quick Install (Debian / Ubuntu)"
+            echo '```bash'
+            echo "sha256sum -c SHA256SUMS"
+            echo "sudo apt install ./$DEB"
+            echo "sudo xnulinux setup --fetch-apple   # or --pkg InstallAssistant.pkg / --apfs DISK_OR_IMG"
+            echo "xnulinux status"
+            echo "xnulinux start --open-viewer        # or: xnulinux start --drm"
+            echo '```'
+            echo
+            echo "### Portable Bundle (Other x86_64 Distros)"
+            echo '```bash'
+            echo "tar --zstd -xf $TAR"
+            echo "sudo ./xnulinux-${VER}-x86_64/install.sh install"
+            echo "sudo xnulinux setup --fetch-apple"
+            echo '```'
+            echo
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat dist/SHA256SUMS
+            echo '```'
+            echo
+            echo "### License & Clean-Room Notice"
+            echo "- \`fki.ko\` (GPL-2.0-only) and \`xnu.ko\` (APSL-2.0) are shipped strictly as DKMS sources and compiled locally against your running kernel — zero prebuilt \`.ko\` binaries are distributed."
+            echo "- Zero Apple binaries (\`BootKernelExtensions.kc\`, \`SystemKernelExtensions.kc\`, Static TrustCaches, macOS disk images, or \`InstallAssistant.pkg\`) are included. \`xnulinux setup\` downloads/extracts Apple components directly on the user's machine and links \`kc-x86_64.bin\` against SHA-256-verified \`kit.json\`."
+          } > "$RUNNER_TEMP/release-notes.md"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --verify-tag \
+              --title "xnulinux $TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              $PRERELEASE
+          fi
